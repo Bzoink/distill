@@ -997,13 +997,16 @@ static bool fetch_sync_request(Engine *engine, const char *url, DBuffer *body,
         curl_easy_setopt(easy, CURLOPT_XFERINFOFUNCTION, curl_transfer_progress);
         curl_easy_setopt(easy, CURLOPT_XFERINFODATA, engine);
     }
-    struct curl_slist *headers = default_request_headers(
-        document_request ? NULL : engine->source_url, NULL, document_request);
-    char *header_line = NULL;
+    struct curl_slist *provider_headers = NULL;
     if (extra_header && *extra_header && extra_value && *extra_value) {
-        header_line = d_cat3(extra_header, ": ", extra_value);
-        headers = curl_slist_append(headers, header_line);
+        provider_headers = curl_slist_append(provider_headers, "Accept: application/json");
+        char *header_line = d_cat3(extra_header, ": ", extra_value);
+        provider_headers = curl_slist_append(provider_headers, header_line);
+        free(header_line);
     }
+    struct curl_slist *headers = default_request_headers(
+        document_request ? NULL : engine->source_url, provider_headers, document_request);
+    curl_slist_free_all(provider_headers);
     curl_easy_setopt(easy, CURLOPT_HTTPHEADER, headers);
     curl_easy_setopt(easy, CURLOPT_CONNECTTIMEOUT_MS, connection_timeout_ms(engine));
     curl_easy_setopt(easy, CURLOPT_TIMEOUT_MS, timeout_ms);
@@ -1021,7 +1024,6 @@ static bool fetch_sync_request(Engine *engine, const char *url, DBuffer *body,
         *effective_url = final_url ? d_strdup(final_url) : d_strdup(url);
     }
     curl_slist_free_all(headers);
-    free(header_line);
     curl_easy_cleanup(easy);
     if (status) *status = code;
     if (transport) *transport = result;
@@ -1106,6 +1108,31 @@ static bool search_json_to_html(const char *json, size_t length, const DEngineRe
     JS_FreeContext(ctx);
     JS_FreeRuntime(runtime);
     return ok;
+}
+
+static char *search_json_error_code(const char *json, size_t length, char **detail_out)
+{
+    if (detail_out) *detail_out = NULL;
+    JSRuntime *runtime = JS_NewRuntime();
+    if (!runtime) return NULL;
+    JSContext *ctx = JS_NewContext(runtime);
+    if (!ctx) { JS_FreeRuntime(runtime); return NULL; }
+    JSValue root = JS_ParseJSON(ctx, json, length, "<search-error>");
+    char *code = NULL;
+    if (!JS_IsException(root)) {
+        JSValue error = JS_GetPropertyStr(ctx, root, "error");
+        char *value = search_json_field(ctx, error, "code");
+        if (*value) code = value;
+        else free(value);
+        value = search_json_field(ctx, error, "detail");
+        if (*value && detail_out) *detail_out = value;
+        else free(value);
+        JS_FreeValue(ctx, error);
+        JS_FreeValue(ctx, root);
+    } else JS_FreeValue(ctx, root);
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(runtime);
+    return code;
 }
 
 static void request_vec_push(RequestVec *vec, Request *request)
@@ -4495,13 +4522,26 @@ static int run_page(const DEngineRequest *request)
         DBuffer normalized;
         dbuf_init(&normalized);
         if (status >= 400) {
+            char *provider_detail = NULL;
+            char *provider_code = search_json_error_code(html.data ? html.data : "", html.length,
+                                                         &provider_detail);
             if (status == 401 || status == 403)
                 note("search provider rejected its credentials (HTTP %ld); check the configured key\n", status);
             else if (status == 429)
                 note("search provider rate limit or quota reached (HTTP 429)\n");
             else if (status >= 500)
                 note("search provider is unavailable (HTTP %ld); try again later\n", status);
+            else if (provider_code)
+                note("search provider returned HTTP %ld (%s)%s%s\n", status, provider_code,
+                     provider_detail ? ": " : "; check the provider configuration",
+                     provider_detail ? provider_detail : "");
             else note("search provider returned HTTP %ld; check its endpoint configuration\n", status);
+            if (status == 422 && d_eq(provider_code, "VALIDATION"))
+                note("search request auth settings: header=%s, credential=%s\n",
+                     request->search_auth_header && *request->search_auth_header ? "present" : "missing",
+                     request->search_credential && *request->search_credential ? "present" : "missing");
+            free(provider_code);
+            free(provider_detail);
             dbuf_free(&html); dbuf_free(&normalized); free(effective_url);
             engine_cleanup(&engine);
 #ifdef DISTILL_RENDER
