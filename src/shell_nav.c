@@ -200,6 +200,7 @@ DNavOutcome d_nav_service(DShellNav *nav)
 
 const char *d_nav_final_url(const DShellNav *nav)
 {
+    if (d_address_is_search(nav->url)) return nav->url;
     return nav->location && d_page_uri_allowed(nav->location) ? nav->location : nav->url;
 }
 

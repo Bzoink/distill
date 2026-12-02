@@ -2853,7 +2853,7 @@ static void app_begin_load(App *app, const char *uri, const char *method,
         return;
     }
     media_release(app);
-    if (!page_uri_allowed(uri)) {
+    if (!d_address_is_search(uri) && !page_uri_allowed(uri)) {
         set_status(app, "Navigation blocked: use an http(s), file, or local path URL");
         return;
     }

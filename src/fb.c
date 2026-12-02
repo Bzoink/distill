@@ -667,7 +667,7 @@ static void start_navigation(const char *url, const char *method, const char *bo
 
 static void navigate(const char *url, const char *method, const char *body, bool https_guessed)
 {
-    if (!d_page_uri_allowed(url)) {
+    if (!d_address_is_search(url) && !d_page_uri_allowed(url)) {
         set_status("Blocked: not an address a page can be loaded from");
         return;
     }
