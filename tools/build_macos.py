@@ -73,7 +73,7 @@ def main():
             "Run bin/distill-tui for the terminal reader, or bin/distill for the\n"
             "command-line interface.\n\n"
             "This build uses Homebrew libraries at runtime. Install them with:\n"
-            "  brew install libunibreak libpng jpeg-turbo libwebp freetype harfbuzz gtk+3\n",
+            "  brew install libunibreak libpng jpeg-turbo webp freetype harfbuzz gtk+3\n",
             encoding="utf-8",
         )
         archive = args.output_dir / package_name

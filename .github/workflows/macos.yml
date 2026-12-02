@@ -17,7 +17,7 @@ jobs:
         with:
           python-version: "3.x"
       - name: Install build dependencies
-        run: brew install cmake ninja pkgconf libunibreak libpng jpeg-turbo libwebp freetype harfbuzz gtk+3
+        run: brew install cmake ninja pkgconf libunibreak libpng jpeg-turbo webp freetype harfbuzz gtk+3
       - name: Build and package Distill
         run: python3 tools/build_macos.py
       - name: Upload macOS package
