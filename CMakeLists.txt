@@ -211,7 +211,7 @@ target_compile_definitions(distill-platform PRIVATE
     ${DISTILL_PLATFORM_DEFINES})
 set(DISTILL_STAGED_DATA "${CMAKE_BINARY_DIR}/share/distill")
 file(MAKE_DIRECTORY "${DISTILL_STAGED_DATA}")
-foreach(entry "fonts|external/fonts" "profiles|profiles" "welcome.html|share/welcome.html")
+foreach(entry "fonts|external/fonts" "profiles|profiles" "search-engines|share/search-engines" "welcome.html|share/welcome.html")
     string(REPLACE "|" ";" pair "${entry}")
     list(GET pair 0 staged_name)
     list(GET pair 1 staged_source)
@@ -628,6 +628,7 @@ endif()
 install(DIRECTORY profiles/ DESTINATION ${CMAKE_INSTALL_DATADIR}/distill/profiles
         FILES_MATCHING PATTERN "*.json")
 install(FILES share/welcome.html DESTINATION ${CMAKE_INSTALL_DATADIR}/distill)
+install(DIRECTORY share/search-engines DESTINATION ${CMAKE_INSTALL_DATADIR}/distill)
 # The bundled faces (SIL OFL, with their licence), so an installed reader
 # draws in the same type as a build tree.
 install(DIRECTORY external/fonts/ DESTINATION ${CMAKE_INSTALL_DATADIR}/distill/fonts)

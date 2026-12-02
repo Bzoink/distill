@@ -30,6 +30,7 @@
 #include "media_transfer.h"
 #include "reader_cells.h"
 #include "settings.h"
+#include "search.h"
 #include "shell_nav.h"
 #include "term_image.h"
 #include "tui_screen.h"
@@ -122,6 +123,7 @@ typedef struct {
     int zoom;
     char *engine;
     char *session_file;
+    int search_cycle;
 
     DShellNav nav;
     Prompt prompt;
@@ -1369,6 +1371,7 @@ static const HelpGroup help_groups[] = {
                   {"d", "save"},
                   {"Esc", "close"}}},
     {"Distill", {{"t", "change the theme"},
+                 {"e", "change the search engine"},
                  {"?", "these keys"},
                  {"q", "quit"}}},
 };
@@ -1730,6 +1733,26 @@ static void reload(void)
     if (page) start_navigation(page->url, NULL, NULL, false, D_NAV_RELOAD);
 }
 
+static void search_engine_next(void)
+{
+    DSearchProviders providers = d_search_providers_load();
+    if (!providers.count) { d_search_providers_free(&providers); return; }
+    if (tui.search_cycle < 0 || (size_t)tui.search_cycle >= providers.count) {
+        const DSearchProvider *selected = d_search_selected(&providers);
+        tui.search_cycle = 0;
+        for (size_t i = 0; selected && i < providers.count; ++i)
+            if (!strcmp(providers.items[i].id, selected->id)) tui.search_cycle = (int)i;
+    }
+    tui.search_cycle = (tui.search_cycle + 1) % (int)providers.count;
+    const DSearchProvider *provider = &providers.items[tui.search_cycle];
+    if (!provider->configured)
+        set_status("Add credentials to %s; Wiby remains selected",
+                   provider->config_path ? provider->config_path : "the provider config file");
+    else if (d_search_select(provider->id)) set_status("Search engine: %s", provider->name);
+    else set_status("Could not save search engine selection");
+    d_search_providers_free(&providers);
+}
+
 static void page_key(const struct tb_event *event)
 {
     int page = view_height() - 1 > 1 ? view_height() - 1 : 1;
@@ -1797,6 +1820,7 @@ static void page_key(const struct tb_event *event)
         reload();
         break;
     }
+    case 'e': search_engine_next(); break;
     case '?': tui.help = true; tui.help_scroll = 0; break;
     case 'q': tui.quit = true; break;
     default: break;
@@ -1927,6 +1951,7 @@ int main(int argc, char **argv)
     }
     tui.transport_row = -1;
     tui.page.focus = -1;
+    tui.search_cycle = -1;
     tui.nav = (DShellNav){0};
     d_app_history_init(&tui.history);
     char *start = NULL;

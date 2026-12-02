@@ -143,13 +143,25 @@ hunting` becomes a search; `3.14` is a version number rather than a host;
 loopback names get `http`, having no certificate to present. `--self-test`
 covers each of these cases, and caught the version-number one.
 
-Search goes to DuckDuckGo's HTML endpoint, chosen on measured behaviour rather
-than preference. It is server-rendered, needs no JavaScript, and wraps results
-in a `result` class, which is the signal the extractor's `search-results`
-shape keys on. On the same query it produced 27 structured result records
-where Mojeek, Brave, Ecosia, Startpage and SearX produced none, and Marginalia
-rate-limited the request. `DISTILL_SEARCH_URL` overrides it; the encoded query
-is appended to whatever it is set to.
+Address-bar searches use the selected provider. Wiby is the no-key default.
+On first launch, Distill installs Brave Search and Marginalia starter
+configurations in the `search-engines/` folder beside `settings.ini` (normally
+`~/.config/distill/search-engines/` on Linux). Those providers appear
+in the Settings menu before their keys are entered; selecting one without a
+usable key explains which file to edit and keeps Wiby selected. The selected
+usable provider is saved in `settings.ini`. JSON responses are mapped to
+validated result links and snippets. Search API credentials stay in private
+configuration and engine request files, not in the address or process
+arguments.
+
+Brave's starter config uses its Search API endpoint and subscription-token
+header. Marginalia's starter config uses its current API and `API-Key` header;
+its public test key is rate-limited, and users should check the key's terms.
+The provider APIs and response mappings are documented in
+[`SEARCH_PLAN.md`](../src/documents/SEARCH_PLAN.md).
+
+Directly opening DuckDuckGo or Google remains a normal page navigation. If
+those sites return verification pages, Distill offers a browser handoff.
 
 DuckDuckGo hands out results as `/l/?uddg=<target>` redirects, and that
 endpoint does not resolve here — it answers 400 without its token and returns

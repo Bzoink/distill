@@ -180,6 +180,7 @@ struct Engine {
     int progress_percent;
     const char *progress_phase;
     const char *challenge;
+    char *external_search;
     TimerVec timers;
     ListenerVec listeners;
     RequestVec requests;
@@ -396,6 +397,39 @@ static char *url_path(const char *url)
     if (!start) return d_strdup("/");
     const char *end = strpbrk(start, "?#");
     return d_strndup(start, end ? (size_t)(end - start) : strlen(start));
+}
+
+static bool google_country_code(const char *code)
+{
+    return strlen(code) == 2 && code[0] >= 'a' && code[0] <= 'z' &&
+           code[1] >= 'a' && code[1] <= 'z';
+}
+
+static bool google_web_url(const char *url)
+{
+    if (!is_http_url(url)) return false;
+    char *host = url_cookie_domain(url);
+    char *lower = d_lower(host);
+    const char *name = d_starts(lower, "www.") ? lower + 4 : lower;
+    bool google = false;
+    if (d_starts(name, "google.")) {
+        const char *suffix = name + 7;
+        google = d_eq(suffix, "com") || google_country_code(suffix) ||
+                 (d_starts(suffix, "co.") && google_country_code(suffix + 3)) ||
+                 (d_starts(suffix, "com.") && google_country_code(suffix + 4));
+    }
+    free(lower);
+    free(host);
+    return google;
+}
+
+static bool google_page_url(const char *url, const char *page)
+{
+    if (!google_web_url(url)) return false;
+    char *path = url_path(url);
+    bool match = d_eq(path, page);
+    free(path);
+    return match;
 }
 
 static char *normalize_path(const char *path)
@@ -887,7 +921,8 @@ static bool transport_tls_refused(CURLcode result)
 static bool fetch_sync_request(Engine *engine, const char *url, DBuffer *body,
                                long *status, char **effective_url,
                                const char *request_method, const char *request_data,
-                               CURLcode *transport)
+                               CURLcode *transport, const char *extra_header,
+                               const char *extra_value)
 {
     dbuf_init(body);
     char *path = file_from_url(url);
@@ -946,7 +981,10 @@ static bool fetch_sync_request(Engine *engine, const char *url, DBuffer *body,
     CURL *easy = curl_easy_init();
     if (!easy) return false;
     curl_easy_setopt(easy, CURLOPT_URL, url);
-    curl_easy_setopt(easy, CURLOPT_FOLLOWLOCATION, 1L);
+    /* A provider key is sent as a custom header. Do not forward it through a
+       redirect to a different endpoint or host. */
+    curl_easy_setopt(easy, CURLOPT_FOLLOWLOCATION,
+                     extra_header && *extra_header ? 0L : 1L);
     curl_easy_setopt(easy, CURLOPT_WRITEFUNCTION, curl_write);
     curl_easy_setopt(easy, CURLOPT_WRITEDATA, body);
     configure_curl_common(engine, easy, engine->source_url == url ? NULL : engine->source_url);
@@ -961,6 +999,11 @@ static bool fetch_sync_request(Engine *engine, const char *url, DBuffer *body,
     }
     struct curl_slist *headers = default_request_headers(
         document_request ? NULL : engine->source_url, NULL, document_request);
+    char *header_line = NULL;
+    if (extra_header && *extra_header && extra_value && *extra_value) {
+        header_line = d_cat3(extra_header, ": ", extra_value);
+        headers = curl_slist_append(headers, header_line);
+    }
     curl_easy_setopt(easy, CURLOPT_HTTPHEADER, headers);
     curl_easy_setopt(easy, CURLOPT_CONNECTTIMEOUT_MS, connection_timeout_ms(engine));
     curl_easy_setopt(easy, CURLOPT_TIMEOUT_MS, timeout_ms);
@@ -978,6 +1021,7 @@ static bool fetch_sync_request(Engine *engine, const char *url, DBuffer *body,
         *effective_url = final_url ? d_strdup(final_url) : d_strdup(url);
     }
     curl_slist_free_all(headers);
+    free(header_line);
     curl_easy_cleanup(easy);
     if (status) *status = code;
     if (transport) *transport = result;
@@ -987,7 +1031,81 @@ static bool fetch_sync_request(Engine *engine, const char *url, DBuffer *body,
 static bool fetch_sync(Engine *engine, const char *url, DBuffer *body,
                        long *status, char **effective_url)
 {
-    return fetch_sync_request(engine, url, body, status, effective_url, NULL, NULL, NULL);
+    return fetch_sync_request(engine, url, body, status, effective_url, NULL, NULL, NULL, NULL, NULL);
+}
+
+static void search_html_escape(DBuffer *out, const char *text, bool attribute)
+{
+    for (const char *p = text ? text : ""; *p; ++p) {
+        if (*p == '&') dbuf_puts(out, "&amp;");
+        else if (*p == '<') dbuf_puts(out, "&lt;");
+        else if (*p == '>') dbuf_puts(out, "&gt;");
+        else if (*p == '"' && attribute) dbuf_puts(out, "&quot;");
+        else if (*p == '\'' && attribute) dbuf_puts(out, "&#39;");
+        else dbuf_append(out, p, 1);
+    }
+}
+
+static JSValue search_json_path(JSContext *ctx, JSValueConst root, const char *path)
+{
+    JSValue current = JS_DupValue(ctx, root);
+    char *copy = d_strdup(path ? path : "");
+    char *part = copy;
+    while (part && *part) {
+        char *dot = strchr(part, '.');
+        if (dot) *dot = '\0';
+        JSValue next = JS_GetPropertyStr(ctx, current, part);
+        JS_FreeValue(ctx, current);
+        current = next;
+        part = dot ? dot + 1 : NULL;
+    }
+    free(copy);
+    return current;
+}
+
+static char *search_json_field(JSContext *ctx, JSValueConst object, const char *key)
+{
+    JSValue value = JS_GetPropertyStr(ctx, object, key ? key : "");
+    const char *text = JS_IsUndefined(value) || JS_IsNull(value) ? NULL : JS_ToCString(ctx, value);
+    char *copy = text ? d_strdup(text) : d_strdup("");
+    if (text) JS_FreeCString(ctx, text);
+    JS_FreeValue(ctx, value);
+    return copy;
+}
+
+static bool search_json_to_html(const char *json, size_t length, const DEngineRequest *request,
+                                DBuffer *html)
+{
+    JSRuntime *runtime = JS_NewRuntime();
+    if (!runtime) return false;
+    JSContext *ctx = JS_NewContext(runtime);
+    if (!ctx) { JS_FreeRuntime(runtime); return false; }
+    JSValue root = JS_ParseJSON(ctx, json, length, "<search-response>");
+    bool ok = !JS_IsException(root);
+    JSValue results = ok ? search_json_path(ctx, root, request->search_results_path) : JS_UNDEFINED;
+    if (ok && !JS_IsArray(results)) ok = false;
+    dbuf_puts(html, "<!doctype html><html><body><main><h1>Search results</h1>");
+    for (uint32_t i = 0; ok && i < 100; ++i) {
+        JSValue item = JS_GetPropertyUint32(ctx, results, i);
+        if (JS_IsUndefined(item)) { JS_FreeValue(ctx, item); break; }
+        char *title = search_json_field(ctx, item, request->search_title_field);
+        char *url = search_json_field(ctx, item, request->search_url_field);
+        char *snippet = search_json_field(ctx, item, request->search_snippet_field);
+        if ((d_starts(url, "https://") || d_starts(url, "http://")) && *title) {
+            dbuf_puts(html, "<article class=\"result\"><h2><a href=\"");
+            search_html_escape(html, url, true);
+            dbuf_puts(html, "\">"); search_html_escape(html, title, false);
+            dbuf_puts(html, "</a></h2><p>"); search_html_escape(html, snippet, false);
+            dbuf_puts(html, "</p></article>");
+        }
+        free(title); free(url); free(snippet); JS_FreeValue(ctx, item);
+    }
+    dbuf_puts(html, "</main></body></html>");
+    JS_FreeValue(ctx, results);
+    JS_FreeValue(ctx, root);
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(runtime);
+    return ok;
 }
 
 static void request_vec_push(RequestVec *vec, Request *request)
@@ -2229,6 +2347,42 @@ static void dispatch_load_if_ready(Engine *engine)
    served size, so the larger limit applies. */
 #define DISTILL_CHALLENGE_SERVED_BYTES 131072
 #define DISTILL_CHALLENGE_SETTLED_BYTES 1048576
+
+static const char *google_search_challenge(const char *url, const char *original,
+                                           const char *html, size_t length)
+{
+    if (!google_web_url(url)) return NULL;
+    char *path = url_path(url);
+    bool captcha = d_starts(path, "/sorry/") && google_page_url(original, "/search");
+    bool search = d_eq(path, "/search");
+    free(path);
+    if (captcha) return "google-unusual-traffic";
+
+    if (!search || !html || length > DISTILL_CHALLENGE_SETTLED_BYTES) return NULL;
+    const char *noscript = strstr(html, "<noscript");
+    if (!noscript) return NULL;
+    const char *end = strstr(noscript, "</noscript>");
+    const char *retry = strstr(noscript, "/httpservice/retry/enablejs?");
+    return end && retry && retry < end ? "google-search-interstitial" : NULL;
+}
+
+static char *duckduckgo_challenge_url(const char *url, const char *html, size_t length)
+{
+    if (!is_http_url(url) || !html || length > DISTILL_CHALLENGE_SERVED_BYTES ||
+        !strstr(html, "id=\"challenge-form\"") || !strstr(html, "/anomaly.js?") ||
+        !strstr(html, "anomaly-modal"))
+        return NULL;
+
+    char *host = url_cookie_domain(url);
+    bool duckduckgo = d_ieq(host, "html.duckduckgo.com") || d_ieq(host, "lite.duckduckgo.com") ||
+                     d_ieq(host, "duckduckgo.com") || d_ieq(host, "www.duckduckgo.com");
+    free(host);
+    if (!duckduckgo) return NULL;
+
+    const char *query = strpbrk(url, "?#");
+    if (!query || *query != '?') return d_strdup("https://duckduckgo.com/");
+    return d_cat2("https://duckduckgo.com/", query);
+}
 
 static const char *challenge_kind(const char *data, size_t length, size_t limit)
 {
@@ -3677,6 +3831,8 @@ static char *reader_template(Engine *engine, const char *json, const char *theme
     if (link_index) dbuf_puts(&output, " class=\"link-index\"");
     dbuf_puts(&output, "><h1>");
     const char *heading = *main_heading ? main_heading : (*title ? title : "Untitled page");
+    bool duckduckgo_challenge = d_eq(engine->challenge, "duckduckgo");
+    if (engine->external_search) heading = duckduckgo_challenge ? "DuckDuckGo" : "Google Search";
     append_html_escaped(&output, heading);
     dbuf_puts(&output, "</h1>");
     JSValue diagnostics = JS_GetPropertyStr(engine->context, parsed, "diagnostics");
@@ -3685,7 +3841,17 @@ static char *reader_template(Engine *engine, const char *json, const char *theme
         dbuf_puts(&output, "<p class=\"eyebrow\" role=\"status\">Main content may be incomplete.</p>");
     free(content_status);
     JS_FreeValue(engine->context, diagnostics);
-    if (main_found) {
+    if (engine->external_search) {
+        dbuf_puts(&output, duckduckgo_challenge
+            ? "<p>DuckDuckGo requested verification before showing search results.</p><p>"
+            : "<p>Google requires a full browser to show results for this search.</p><p>");
+        const char *label = duckduckgo_challenge ? "Open DuckDuckGo in browser" : "Open Google Search in browser";
+        append_media_action(&output, "distill-open:", engine->external_search, label, true);
+        dbuf_puts(&output, "</p>");
+    } else if (d_eq(shape_kind, "search-results") && google_page_url(engine->source_url, "/search")) {
+        append_json_results(engine, results, &output);
+        append_json_forms(engine, forms, &output);
+    } else if (main_found) {
         dbuf_puts(&output, "<section class=\"main-content\">");
         bool inline_images = append_json_blocks(engine, main_blocks, &output, false);
         dbuf_puts(&output, "</section>");
@@ -3958,6 +4124,7 @@ static void engine_cleanup(Engine *engine)
     if (engine->share) curl_share_cleanup(engine->share);
     free(engine->session_path);
     free(engine->script_cookies);
+    free(engine->external_search);
     free(engine->source_url); free(engine->base_url);
     *engine = (Engine){0};
 }
@@ -4273,7 +4440,8 @@ static int run_page(const DEngineRequest *request)
     report_progress(&engine, PROGRESS_FETCH_START, "fetch");
     bool loaded = fetch_sync_request(&engine, engine.source_url, &html, &status,
                                      &effective_url, request_method, request_data,
-                                     &transport);
+                                     &transport, request->search_auth_header,
+                                     request->search_credential);
     /* The shell guesses https:// for a bare hostname typed in the address bar,
        the way a browser does, and says so by passing --https-optional. A host
        with no TLS service at all never opens the connection, so there is no
@@ -4310,7 +4478,8 @@ static int run_page(const DEngineRequest *request)
         free(engine.base_url);
         engine.base_url = d_strdup(engine.source_url);
         loaded = fetch_sync_request(&engine, engine.source_url, &html, &status,
-                                    &effective_url, request_method, request_data, NULL);
+                                    &effective_url, request_method, request_data, NULL,
+                                    request->search_auth_header, request->search_credential);
     }
     if (!loaded) {
         note("unable to load %s (status %ld)\n", engine.source_url, status);
@@ -4321,6 +4490,36 @@ static int run_page(const DEngineRequest *request)
 #endif
         free(effective_url);
         return 2;
+    }
+    if (request->search_json) {
+        DBuffer normalized;
+        dbuf_init(&normalized);
+        if (status >= 400) {
+            if (status == 401 || status == 403)
+                note("search provider rejected its credentials (HTTP %ld); check the configured key\n", status);
+            else if (status == 429)
+                note("search provider rate limit or quota reached (HTTP 429)\n");
+            else if (status >= 500)
+                note("search provider is unavailable (HTTP %ld); try again later\n", status);
+            else note("search provider returned HTTP %ld; check its endpoint configuration\n", status);
+            dbuf_free(&html); dbuf_free(&normalized); free(effective_url);
+            engine_cleanup(&engine);
+#ifdef DISTILL_RENDER
+            free(owned_font_dir);
+#endif
+            return 2;
+        }
+        if (!search_json_to_html(html.data ? html.data : "", html.length, request, &normalized)) {
+            note("search provider returned invalid JSON or did not match its configured results fields\n");
+            dbuf_free(&html); dbuf_free(&normalized); free(effective_url);
+            engine_cleanup(&engine);
+#ifdef DISTILL_RENDER
+            free(owned_font_dir);
+#endif
+            return 2;
+        }
+        dbuf_free(&html);
+        html = normalized;
     }
     /* Keep the served representation alive for the whole run. Page scripts
        are allowed to replace the body or leave an error shell behind, and a
@@ -4399,8 +4598,14 @@ static int run_page(const DEngineRequest *request)
         initial_html = d_strdup(document);
         free(document);
     }
-    engine.challenge = challenge_kind(html.data, html.length,
-                                      DISTILL_CHALLENGE_SERVED_BYTES);
+    engine.challenge = google_search_challenge(engine.source_url, input, html.data, html.length);
+    if (engine.challenge) {
+        engine.external_search = d_strdup(google_page_url(input, "/search") ? input : engine.source_url);
+    } else {
+        engine.external_search = duckduckgo_challenge_url(engine.source_url, html.data, html.length);
+        engine.challenge = engine.external_search ? "duckduckgo" :
+            challenge_kind(html.data, html.length, DISTILL_CHALLENGE_SERVED_BYTES);
+    }
     if (engine.challenge) {
         note("challenge page detected (%s) for %s; skipping script execution\n",
                 engine.challenge, engine.source_url);
@@ -4501,9 +4706,9 @@ static int run_page(const DEngineRequest *request)
             else
                 settled_json = run_extraction(&engine, serialized, true);
         } else {
-            settled_json = run_extraction(&engine, serialized, true);
+            settled_json = run_extraction(&engine, serialized, !engine.external_search);
             ExtractionCandidate settled_candidate = score_extraction(&engine, settled_json);
-            if (!settled_candidate.useful || settled_candidate.error_like)
+            if (!engine.external_search && (!settled_candidate.useful || settled_candidate.error_like))
                 initial_json = run_extraction(&engine, initial_html, true);
         }
         selected_json = select_extraction(&engine, initial_json, settled_json, scripts_failed);

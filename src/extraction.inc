@@ -124,6 +124,12 @@ static const HideRules *hide_rules_for(lxb_dom_node_t *root)
     hide_rules.root = root;
     NodeVec styles = find_selector(root, "style");
     for (size_t i = 0; i < styles.length; ++i) {
+        /* A JavaScript fallback can carry a stylesheet for its own screen.
+           Applying those rules to the full page can hide the live content. */
+        lxb_dom_node_t *parent = styles.items[i]->parent;
+        while (parent && !(is_element(parent) && parent->local_name == LXB_TAG_NOSCRIPT))
+            parent = parent->parent;
+        if (parent) continue;
         char *css = node_text(styles.items[i]);
         char *cursor = css;
         while (*cursor) {
@@ -230,12 +236,39 @@ static size_t visible_text_chars(lxb_dom_node_t *root, const char *selector)
    paragraph text, while a real article carries thousands. */
 #define DISTILL_PROSE_FLOOR 600
 
-static ExtractShape shape_for(lxb_dom_node_t *root)
+static bool google_search_form(lxb_dom_node_t *root, lxb_dom_node_t *form)
 {
+    char *action = attr_value(lxb_dom_interface_element(form), "action");
+    bool search = d_eq(action, "/search") || google_page_url(action, "/search");
+    free(action);
+    if (!search || hidden_node(root, form)) return false;
+    NodeVec fields = find_selector(form, "[name=q]");
+    bool found = false;
+    for (size_t i = 0; i < fields.length && !found; ++i) {
+        lxb_dom_node_t *field = fields.items[i];
+        found = (selector_match(field, "input") || selector_match(field, "textarea")) &&
+                !selector_match(field, "input[type=hidden]") && !hidden_node(root, field);
+    }
+    free(fields.items);
+    return found;
+}
+
+static ExtractShape shape_for(lxb_dom_node_t *root, bool google_home, size_t google_results)
+{
+    if (google_results)
+        return (ExtractShape){d_strdup("search-results"), .95, d_strdup("linked Google result headings")};
+
+    NodeVec forms = find_selector(root, "form");
+    if (google_home) {
+        for (size_t i = 0; i < forms.length; ++i) {
+            if (!google_search_form(root, forms.items[i])) continue;
+            free(forms.items);
+            return (ExtractShape){d_strdup("form"), .95, d_strdup("Google search form")};
+        }
+    }
     NodeVec articles = find_selector(root, "article");
     NodeVec mains = find_selector(root, "main");
     NodeVec tables = find_selector(root, "table");
-    NodeVec forms = find_selector(root, "form");
     NodeVec images = find_selector(root, "img");
     NodeVec videos = find_selector(root, "video");
     NodeVec iframes = find_selector(root, "iframe");
@@ -1931,6 +1964,89 @@ static char *search_json(Engine *engine, lxb_dom_node_t *root, size_t *rejected)
     free(links.items); dbuf_puts(&out, "]"); return dbuf_take(&out);
 }
 
+static char *google_result_target(const char *url)
+{
+    if (!google_page_url(url, "/url")) return d_strdup(url);
+
+    const char *query = strpbrk(url, "?#");
+    if (!query || *query != '?') return NULL;
+    for (const char *param = query + 1; *param;) {
+        size_t length = strcspn(param, "&#");
+        size_t key = d_starts(param, "url=") ? 4 : d_starts(param, "q=") ? 2 : 0;
+        if (key && length > key) {
+            char *encoded = d_strndup(param + key, length - key);
+            char *target = d_xmalloc(length - key + 1);
+            size_t decoded = percent_decode(target, encoded);
+            free(encoded);
+            if (strlen(target) == decoded && is_http_url(target) &&
+                strcspn(target, " \t\r\n") == decoded)
+                return target;
+            free(target);
+        }
+        if (param[length] != '&') break;
+        param += length + 1;
+    }
+    return NULL;
+}
+
+static char *google_result_snippet(lxb_dom_node_t *root, lxb_dom_node_t *heading,
+                                   lxb_dom_node_t *region)
+{
+    for (lxb_dom_node_t *node = heading->parent; node && node != region; node = node->parent) {
+        if (!selector_match(node, ".MjjYud") && !selector_match(node, ".Ww4FFb") &&
+            !selector_match(node, ".g"))
+            continue;
+        NodeVec snippets = find_selector(node, ".VwiC3b");
+        char *snippet = snippets.length == 1 && !hidden_node(root, snippets.items[0])
+                            ? compact_text(snippets.items[0]) : d_strdup("");
+        free(snippets.items);
+        return snippet;
+    }
+    return d_strdup("");
+}
+
+static char *google_results_json(Engine *engine, lxb_dom_node_t *root, size_t *count)
+{
+    NodeVec regions = find_selector(root, "#rso");
+    DBuffer out;
+    dbuf_init(&out);
+    dbuf_puts(&out, "[");
+    /* Google exposes result titles as level-three headings. Limit the walk
+       to the results region to keep navigation and filter links out. */
+    for (size_t r = 0; r < regions.length; ++r) {
+        lxb_dom_node_t *region = regions.items[r];
+        NodeVec headings = find_selector(region, "h3");
+        for (size_t i = 0; i < headings.length; ++i) {
+            lxb_dom_node_t *heading = headings.items[i];
+            if (hidden_node(root, heading)) continue;
+            lxb_dom_node_t *link = heading->parent;
+            while (link && link != region && !selector_match(link, "a[href]")) link = link->parent;
+            if (link == region || !link) continue;
+
+            char *href = attr_value(lxb_dom_interface_element(link), "href");
+            char *resolved = safe_uri(engine, href, NULL);
+            free(href);
+            char *url = google_result_target(resolved);
+            free(resolved);
+            char *title = compact_text(heading);
+            if (url && is_http_url(url) && !google_page_url(url, "/search") && *title) {
+                char *snippet = google_result_snippet(root, heading, region);
+                char *qt = json_quote(title), *qu = json_quote(url), *qs = json_quote(snippet);
+                if (*count) dbuf_puts(&out, ",");
+                ++*count;
+                dbuf_printf(&out, "{\"title\":%s,\"url\":%s,\"snippet\":%s}", qt, qu, qs);
+                free(qt); free(qu); free(qs); free(snippet);
+            }
+            free(url);
+            free(title);
+        }
+        free(headings.items);
+    }
+    free(regions.items);
+    dbuf_puts(&out, "]");
+    return dbuf_take(&out);
+}
+
 static void append_form_options_json(lxb_dom_node_t *select, DBuffer *out)
 {
     NodeVec options = find_selector(select, "option");
@@ -1980,7 +2096,9 @@ static char *forms_json(Engine *engine, lxb_dom_node_t *root, size_t *rejected)
                 char *placeholder = attr_value(field, "placeholder");
                 char *id = attr_value(field, "id"); char *label = d_strdup(""); NodeVec labels = find_selector(root, "label");
                 for (size_t l = 0; l < labels.length; ++l) { char *for_id = attr_value(lxb_dom_interface_element(labels.items[l]), "for"); if ((*id && d_eq(id, for_id)) || labels.items[l] == fields.items[f]->parent) { free(label); label = compact_text(labels.items[l]); free(for_id); break; } free(for_id); }
-                free(labels.items); free(id); if (!first_field) dbuf_puts(&out, ","); first_field = false;
+                free(labels.items); free(id);
+                if (!*label) { free(label); label = attr_value(field, "aria-label"); }
+                if (!first_field) dbuf_puts(&out, ","); first_field = false;
                 char *ql = json_quote(label), *qn = json_quote(name), *qt = json_quote(type), *qv = json_quote(value), *qc = json_quote(caption), *qp = json_quote(placeholder);
                 dbuf_printf(&out, "{\"label\":%s,\"name\":%s,\"type\":%s,\"value\":%s,\"caption\":%s,\"placeholder\":%s,\"checked\":%s,\"disabled\":%s,\"required\":%s,\"options\":", ql, qn, qt, qv, qc, qp,
                             has_attr(field, "checked") ? "true" : "false",
@@ -2720,7 +2838,11 @@ static char *run_extraction(Engine *engine, const char *serialized, bool include
         }
     }
     free(all_elements.items);
-    ExtractShape shape = shape_for(root); ReadabilityFields readability = {0}; size_t rejected = 0;
+    size_t google_results = 0;
+    char *search = google_page_url(engine->source_url, "/search")
+                       ? google_results_json(engine, root, &google_results) : NULL;
+    ExtractShape shape = shape_for(root, google_page_url(engine->source_url, "/"), google_results);
+    ReadabilityFields readability = {0}; size_t rejected = 0;
     MainContentProfile profile = {0};
     main_content_profile_load(engine, engine->source_url, &profile);
     /* Locate the requested item before anything renders, so the block list can
@@ -2759,7 +2881,10 @@ static char *run_extraction(Engine *engine, const char *serialized, bool include
     lxb_dom_node_t *content_root = main_found && item.article_only ? item.nodes.items[0] : root;
     char *content = sanitize_content(readability.content);
     char *tables = table_json(content_root);
-    char *search = search_json(engine, content_root, &rejected);
+    if (!google_results) {
+        free(search);
+        search = search_json(engine, content_root, &rejected);
+    }
     char *forms = forms_json(engine, content_root, &rejected);
     char *videos = videos_json(engine, content_root, &rejected);
     char *audio = audio_json(engine, content_root, &rejected);

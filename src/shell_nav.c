@@ -2,9 +2,11 @@
 
 #include "shell_nav.h"
 
+#include "address.h"
 #include "dfs.h"
 #include "engine_request.h"
 #include "form_submit.h"
+#include "search.h"
 
 #include <stdio.h>
 
@@ -37,7 +39,54 @@ bool d_nav_start(DShellNav *nav, const DNavOptions *options, const char *url,
     char number[16];
     DRequestFile request;
     d_request_file_init(&request);
-    d_request_file_add(&request, "url", url);
+    char *search_url = NULL;
+    const char *fetch_url = url;
+    if (d_address_is_search(url)) {
+        const char *id_start = url + strlen("distill-search://");
+        const char *id_end = strchr(id_start, '/');
+        const char *query_start = strstr(url, "?q=");
+        if (!id_end || !query_start) {
+            *error = d_strdup("Invalid search request");
+            d_fs_remove(template_path); free(template_path);
+            if (body_path) { d_fs_remove(body_path); free(body_path); }
+            return false;
+        }
+        char *id = d_strndup(id_start, (size_t)(id_end - id_start));
+        DSearchProviders providers = d_search_providers_load();
+        const DSearchProvider *provider = d_search_provider_find(&providers, id);
+        if (!provider || !provider->configured) {
+            char message[512];
+            snprintf(message, sizeof(message), "Add credentials to %s, then select this search engine",
+                     provider && provider->config_path ? provider->config_path : "its .ini file");
+            *error = d_strdup(message);
+            free(id); d_search_providers_free(&providers);
+            d_fs_remove(template_path); free(template_path);
+            if (body_path) { d_fs_remove(body_path); free(body_path); }
+            return false;
+        }
+        char *encoded = d_strdup(query_start + 3);
+        for (char *at = encoded; *at; ++at) if (*at == '+') *at = ' ';
+        char *query = d_uri_unescape(encoded);
+        free(encoded);
+        if (!query) query = d_strdup("");
+        char *query_value = d_form_encode(query);
+        char *join = strchr(provider->endpoint, '?') ? "&" : "?";
+        char *param = d_cat3(join, provider->query_parameter ? provider->query_parameter : "q", "=");
+        char *prefix = d_cat2(provider->endpoint, param);
+        search_url = d_cat2(prefix, query_value);
+        fetch_url = search_url;
+        if (d_eq(provider->type, "json")) d_request_file_add(&request, "search-json", NULL);
+        if (provider->auth_header) d_request_file_add(&request, "search-auth-header", provider->auth_header);
+        if (provider->credential) d_request_file_add(&request, "search-credential", provider->credential);
+        if (provider->results_path) d_request_file_add(&request, "search-results-path", provider->results_path);
+        if (provider->title_field) d_request_file_add(&request, "search-title-field", provider->title_field);
+        if (provider->url_field) d_request_file_add(&request, "search-url-field", provider->url_field);
+        if (provider->snippet_field) d_request_file_add(&request, "search-snippet-field", provider->snippet_field);
+        free(prefix); free(param); free(query_value); free(query); free(id);
+        d_search_providers_free(&providers);
+    }
+    d_request_file_add(&request, "url", fetch_url);
+    free(search_url);
     d_request_file_add(&request, "template", template_path);
     d_request_file_add(&request, "theme", options->theme);
     snprintf(number, sizeof(number), "%d", options->zoom);

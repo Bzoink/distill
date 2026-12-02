@@ -18,6 +18,7 @@
 #include "datadir.h"
 #include "distill_version.h"
 #include "page.h"
+#include "search.h"
 
 #include <cairo.h>
 #include <gtk/gtk.h>
@@ -3161,6 +3162,42 @@ static GtkWidget *make_sections_button(App *app)
     return button;
 }
 
+static void search_engine_changed(GtkCheckMenuItem *item, gpointer opaque)
+{
+    if (!gtk_check_menu_item_get_active(item)) return;
+    App *app = opaque;
+    const char *id = g_object_get_data(G_OBJECT(item), "distill-search-id");
+    const char *path = g_object_get_data(G_OBJECT(item), "distill-search-config");
+    bool configured = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(item), "distill-search-configured"));
+    if (!configured) {
+        char *message = g_strdup_printf("Add credentials to %s; Wiby remains selected",
+                                         path && *path ? path : "the provider config file");
+        set_status(app, message);
+        g_free(message);
+        DSearchProviders providers = d_search_providers_load();
+        const DSearchProvider *selected = d_search_selected(&providers);
+        if (selected) {
+            d_search_select(selected->id);
+            GtkWidget *menu = gtk_widget_get_parent(GTK_WIDGET(item));
+            GList *choices = gtk_container_get_children(GTK_CONTAINER(menu));
+            for (GList *at = choices; at; at = at->next) {
+                const char *choice_id = g_object_get_data(G_OBJECT(at->data), "distill-search-id");
+                if (choice_id && !strcmp(choice_id, selected->id))
+                    gtk_check_menu_item_set_active(GTK_CHECK_MENU_ITEM(at->data), TRUE);
+            }
+            g_list_free(choices);
+        }
+        d_search_providers_free(&providers);
+        return;
+    }
+    if (!d_search_select(id)) set_status(app, "Could not save search engine selection");
+    else {
+        char *message = g_strdup_printf("Search engine: %s", gtk_menu_item_get_label(GTK_MENU_ITEM(item)));
+        set_status(app, message);
+        g_free(message);
+    }
+}
+
 static GtkWidget *make_settings_button(App *app)
 {
     static const char *theme_ids[] = {"warm", "night", "paper"};
@@ -3170,6 +3207,29 @@ static GtkWidget *make_settings_button(App *app)
     GtkWidget *external = gtk_menu_item_new_with_label("Open externally");
     g_signal_connect(external, "activate", G_CALLBACK(external_clicked), app);
     gtk_menu_shell_append(GTK_MENU_SHELL(menu), external);
+
+    DSearchProviders search_providers = d_search_providers_load();
+    const DSearchProvider *selected_search = d_search_selected(&search_providers);
+    GtkWidget *search_item = gtk_menu_item_new_with_label("Search engine");
+    GtkWidget *search_menu = gtk_menu_new();
+    GSList *search_group = NULL;
+    for (size_t i = 0; i < search_providers.count; ++i) {
+        const DSearchProvider *provider = &search_providers.items[i];
+        GtkWidget *choice = gtk_radio_menu_item_new_with_label(search_group, provider->name);
+        search_group = gtk_radio_menu_item_get_group(GTK_RADIO_MENU_ITEM(choice));
+        g_object_set_data_full(G_OBJECT(choice), "distill-search-id", g_strdup(provider->id), g_free);
+        g_object_set_data_full(G_OBJECT(choice), "distill-search-config",
+                               g_strdup(provider->config_path ? provider->config_path : ""), g_free);
+        g_object_set_data(G_OBJECT(choice), "distill-search-configured",
+                          GINT_TO_POINTER(provider->configured));
+        if (selected_search && !strcmp(provider->id, selected_search->id))
+            gtk_check_menu_item_set_active(GTK_CHECK_MENU_ITEM(choice), TRUE);
+        g_signal_connect(choice, "activate", G_CALLBACK(search_engine_changed), app);
+        gtk_menu_shell_append(GTK_MENU_SHELL(search_menu), choice);
+    }
+    gtk_menu_item_set_submenu(GTK_MENU_ITEM(search_item), search_menu);
+    gtk_menu_shell_append(GTK_MENU_SHELL(menu), search_item);
+    d_search_providers_free(&search_providers);
 
     GtkWidget *export_item = gtk_menu_item_new_with_label("Export page");
     GtkWidget *export_menu = gtk_menu_new();
@@ -3492,7 +3552,7 @@ static bool expect_guess(const char *input, bool expected)
 
 static bool run_address_bar_self_test(void)
 {
-    const char *search = DISTILL_DEFAULT_SEARCH_URL;
+    const char *search = "distill-search://wiby/?q=";
     char *kingfisher = g_strconcat(search, "kingfisher+hunting", NULL);
     char *bare = g_strconcat(search, "kingfisher", NULL);
     char *punctuated = g_strconcat(search, "what+is+a+c%2B%2B+lambda%3F", NULL);

@@ -154,6 +154,13 @@ int d_engine_args_parse(DEngineArgs *args, int argc, const char *const *argv, ch
         else if (d_eq(t[i], "--request-method") && more) r->request_method = t[++i];
         else if (d_eq(t[i], "--request-data") && more) request_data = t[++i];
         else if (d_eq(t[i], "--request-data-file") && more) request_data_file = t[++i];
+        else if (d_eq(t[i], "--search-auth-header") && more) r->search_auth_header = t[++i];
+        else if (d_eq(t[i], "--search-credential") && more) r->search_credential = t[++i];
+        else if (d_eq(t[i], "--search-results-path") && more) r->search_results_path = t[++i];
+        else if (d_eq(t[i], "--search-title-field") && more) r->search_title_field = t[++i];
+        else if (d_eq(t[i], "--search-url-field") && more) r->search_url_field = t[++i];
+        else if (d_eq(t[i], "--search-snippet-field") && more) r->search_snippet_field = t[++i];
+        else if (d_eq(t[i], "--search-json")) r->search_json = true;
         else if (d_eq(t[i], "--session-file") && more) r->session_file = t[++i];
         else if (d_eq(t[i], "--script-cap-ms") && more) r->cap_ms = strtoull(t[++i], NULL, 10);
         else if (d_eq(t[i], "--memory-limit-mb") && more) r->memory_mb = strtoull(t[++i], NULL, 10);

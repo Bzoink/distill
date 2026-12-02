@@ -32,6 +32,7 @@
 #include "render.h"
 #include "settings.h"
 #include "shell_nav.h"
+#include "search.h"
 
 #include <limits.h>
 #include <math.h>
@@ -89,14 +90,14 @@ typedef enum {
 
 /* The desktop's two menu buttons and their submenus, in its order. */
 typedef enum {
-    MENU_NONE, MENU_SECTIONS, MENU_SETTINGS, MENU_EXPORT, MENU_THEME, MENU_ZOOM, MENU_START,
+    MENU_NONE, MENU_SECTIONS, MENU_SETTINGS, MENU_EXPORT, MENU_THEME, MENU_ZOOM, MENU_START, MENU_SEARCH,
 } MenuId;
 
 typedef enum {
-    ITEM_SUBMENU, ITEM_SECTION, ITEM_OPEN_EXTERNAL, ITEM_EXPORT, ITEM_THEME, ITEM_ZOOM, ITEM_START,
+    ITEM_SUBMENU, ITEM_SECTION, ITEM_OPEN_EXTERNAL, ITEM_EXPORT, ITEM_THEME, ITEM_ZOOM, ITEM_START, ITEM_SEARCH,
 } ItemKind;
 
-enum { MENU_ITEMS_MAX = 8 };
+enum { MENU_ITEMS_MAX = 32 };
 
 typedef struct {
     const char *label;
@@ -176,6 +177,7 @@ static struct {
     bool has_page;
     DAppHistory history;
     char *theme;
+    DSearchProviders search_providers;
     int zoom;
     char *engine;
     char *session_file;
@@ -1500,7 +1502,7 @@ static void activate_focus(void)
 /* The desktop's sections and settings menus, item for item. The keys do
    what they did before; the menus are the way to find them. */
 
-static const char *const menu_names[] = {"", "sections", "settings", "export", "theme", "zoom", "start"};
+static const char *const menu_names[] = {"", "sections", "settings", "export", "theme", "zoom", "start", "search"};
 
 static size_t menu_items(MenuId menu, MenuItem *items)
 {
@@ -1520,6 +1522,7 @@ static size_t menu_items(MenuId menu, MenuItem *items)
         ITEM("Theme", "t", ITEM_SUBMENU, MENU_THEME, true, -1);
         ITEM("Zoom", "+ \xe2\x88\x92", ITEM_SUBMENU, MENU_ZOOM, true, -1);
         ITEM("Start page", NULL, ITEM_SUBMENU, MENU_START, true, -1);
+        ITEM("Search engine", NULL, ITEM_SUBMENU, MENU_SEARCH, true, -1);
         break;
     case MENU_EXPORT:
         ITEM("As HTML\xe2\x80\xa6", NULL, ITEM_EXPORT, 0, true, -1);
@@ -1539,6 +1542,15 @@ static size_t menu_items(MenuId menu, MenuItem *items)
         ITEM("Use the welcome page", NULL, ITEM_START, 1, true, -1);
         ITEM("Start blank", NULL, ITEM_START, 2, true, -1);
         break;
+    case MENU_SEARCH: {
+        const DSearchProvider *selected = d_search_selected(&fb.search_providers);
+        for (size_t i = 0; i < fb.search_providers.count && n < MENU_ITEMS_MAX; ++i) {
+            const DSearchProvider *provider = &fb.search_providers.items[i];
+            ITEM(provider->name, NULL, ITEM_SEARCH, (int)i, true,
+                 selected && !strcmp(provider->id, selected->id));
+        }
+        break;
+    }
     default: break;
     }
 #undef ITEM
@@ -1606,6 +1618,15 @@ static void menu_run(const MenuItem *item)
     case ITEM_THEME: set_theme((size_t)item->arg); break;
     case ITEM_ZOOM: set_zoom(zoom_levels[item->arg]); break;
     case ITEM_START: set_start_page(item->arg); break;
+    case ITEM_SEARCH: {
+        const DSearchProvider *provider = &fb.search_providers.items[item->arg];
+        if (!provider->configured) {
+            set_status("Add credentials to %s; Wiby remains selected",
+                       provider->config_path ? provider->config_path : "the provider config file");
+        } else if (d_search_select(provider->id)) set_status("Search engine: %s", provider->name);
+        else set_status("Could not save search engine selection");
+        break;
+    }
     default: break;
     }
 }
@@ -3350,6 +3371,7 @@ int main(int argc, char **argv)
     d_app_history_init(&fb.history);
     char *start = NULL;
     load_settings(&start);
+    fb.search_providers = d_search_providers_load();
     fb.engine = engine_path();
     fb.font_dir = shell_font_dir();
     char *directory = d_fs_private_directory(NULL, "distill-fb");
@@ -3448,6 +3470,7 @@ int main(int argc, char **argv)
         fprintf(stderr, "distill-fb: %s was not empty on exit\n", run_directory);
     free(fb.engine);
     free(fb.theme);
+    d_search_providers_free(&fb.search_providers);
     free(fb.status);
     d_measure_finish("fb", NULL);
     return status;

@@ -2,6 +2,7 @@
 
 #include "cutil.h"
 #include "form_submit.h"
+#include "search.h"
 
 
 static bool has_scheme(const char *uri, const char *scheme)
@@ -119,13 +120,22 @@ char *d_address_resolve(const char *raw, bool *https_guessed)
         free(text);
         return url;
     }
-    const char *engine = getenv("DISTILL_SEARCH_URL");
-    if (!engine || !*engine) engine = DISTILL_DEFAULT_SEARCH_URL;
+    DSearchProviders providers = d_search_providers_load();
+    const DSearchProvider *provider = d_search_selected(&providers);
+    const char *id = provider ? provider->id : "wiby";
     char *query = d_form_encode(text);
-    char *url = d_cat2(engine, query);
+    char *prefix = d_cat3("distill-search://", id, "/?q=");
+    char *url = d_cat2(prefix, query);
+    free(prefix);
+    d_search_providers_free(&providers);
     free(query);
     free(text);
     return url;
+}
+
+bool d_address_is_search(const char *uri)
+{
+    return uri && d_starts(uri, "distill-search://");
 }
 
 static int hex_value(char c)

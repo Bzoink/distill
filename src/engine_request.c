@@ -34,6 +34,7 @@ char *d_request_file_write(DRequestFile *request)
             path = NULL;
         }
     }
+    if (request->text.data) memset(request->text.data, 0, request->text.capacity);
     dbuf_free(&request->text);
     return path;
 }

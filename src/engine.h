@@ -45,6 +45,15 @@ typedef struct {
     const char *request_method;
     const char *request_data;
     const char *session_file;
+    /* A search request is generated from a provider config in the shell and
+       carried here so keys never enter argv or the visible page URL. */
+    const char *search_auth_header;
+    const char *search_credential;
+    const char *search_results_path;
+    const char *search_title_field;
+    const char *search_url_field;
+    const char *search_snippet_field;
+    bool search_json;
     bool https_optional;
     bool progress;                  /* report progress and location */
 

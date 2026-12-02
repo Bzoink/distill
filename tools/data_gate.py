@@ -15,8 +15,10 @@ ROOT = Path(__file__).resolve().parents[1]
 REQUIRED_FILES = (
     "welcome.html",
     "fonts/DejaVuSans-Regular.ttf",
+    "search-engines/brave.ini",
+    "search-engines/marginalia.ini",
 )
-REQUIRED_DIRECTORIES = ("fonts", "profiles")
+REQUIRED_DIRECTORIES = ("fonts", "profiles", "search-engines")
 
 
 def check(root):
