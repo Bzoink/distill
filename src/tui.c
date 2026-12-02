@@ -75,7 +75,7 @@ typedef struct {
     bool *checked;
 } Page;
 
-typedef enum { PROMPT_NONE, PROMPT_ADDRESS, PROMPT_FIELD, PROMPT_SAVE_AS } PromptKind;
+typedef enum { PROMPT_NONE, PROMPT_ADDRESS, PROMPT_FIND, PROMPT_FIELD, PROMPT_SAVE_AS } PromptKind;
 typedef struct {
     PromptKind kind;
     char label[160];
@@ -144,6 +144,9 @@ typedef struct {
     size_t external_count;
 
     char *status;
+    char *find_query;
+    struct { int row, start, end; } *find_matches;
+    size_t find_count, find_current;
     bool quit;
 } Tui;
 
@@ -408,6 +411,11 @@ static int view_height(void)
 
 static void page_free_state(Page *page)
 {
+    if (page == &tui.page) {
+        free(tui.find_matches);
+        tui.find_matches = NULL;
+        tui.find_count = tui.find_current = 0;
+    }
     if (page->layout) {
         for (size_t i = 0; i < page->layout->control_count; ++i) free(page->values[i]);
         reader_layout_free(page->layout);
@@ -1172,6 +1180,9 @@ static void draw_page(void)
         int row = tui.page.scroll + y - PAPER_HEAD;
         if (row < 0) continue;
         if (row >= layout->rows) break;
+        size_t match_index = 0;
+        while (match_index < tui.find_count && tui.find_matches[match_index].row < row)
+            ++match_index;
         for (int x = 0; x < layout->columns && x < tui.width; ++x) {
             ReaderCell *cell = reader_layout_cell(layout, row, x);
             if (!cell->width) continue;
@@ -1179,11 +1190,102 @@ static void draw_page(void)
             bool focused = (focused_link >= 0 && cell->link == focused_link) ||
                            (focused_control >= 0 && cell->control == focused_control);
             Look look = look_for(cell->role, cell->attrs, in_column, focused);
+            while (match_index < tui.find_count && tui.find_matches[match_index].row == row &&
+                   x >= tui.find_matches[match_index].end) ++match_index;
+            if (match_index < tui.find_count && tui.find_matches[match_index].row == row &&
+                x >= tui.find_matches[match_index].start && x < tui.find_matches[match_index].end) {
+                    look.attrs |= D_SCREEN_REVERSE;
+                    if (match_index == tui.find_current) look.attrs |= D_SCREEN_BOLD;
+            }
             size_t length = 0;
             const char *text = reader_cell_text(layout, cell, &length);
             if (length) d_screen_put(&tui.screen, x, top + y, text, length, cell->width, look.fg, look.bg, look.attrs);
             else d_screen_put(&tui.screen, x, top + y, " ", 1, 1, look.fg, look.bg, look.attrs);
         }
+    }
+}
+
+static unsigned char find_fold(unsigned char value)
+{
+    return value >= 'A' && value <= 'Z' ? (unsigned char)(value + ('a' - 'A')) : value;
+}
+
+static void find_move(int direction)
+{
+    if (!tui.find_count) return;
+    if (direction < 0)
+        tui.find_current = tui.find_current ? tui.find_current - 1 : tui.find_count - 1;
+    else tui.find_current = (tui.find_current + 1) % tui.find_count;
+    int row = tui.find_matches[tui.find_current].row;
+    tui.page.scroll = row;
+    clamp_scroll();
+    snprintf(tui.prompt.label, sizeof(tui.prompt.label), "Find %zu/%zu: ",
+             tui.find_current + 1, tui.find_count);
+}
+
+static void find_rebuild(const char *query)
+{
+    free(tui.find_query);
+    tui.find_query = d_strdup(query ? query : "");
+    free(tui.find_matches);
+    tui.find_matches = NULL;
+    tui.find_count = tui.find_current = 0;
+    ReaderLayout *layout = tui.page.layout;
+    size_t query_length = strlen(tui.find_query);
+    if (layout && query_length) {
+        size_t byte_capacity = (size_t)layout->columns * 4 + 1;
+        char *row_text = d_xmalloc(byte_capacity);
+        int *start_column = d_xmalloc(byte_capacity * sizeof(*start_column));
+        int *end_column = d_xmalloc(byte_capacity * sizeof(*end_column));
+        bool *starts_cluster = d_xcalloc(byte_capacity, sizeof(*starts_cluster));
+        for (int row = 0; row < layout->rows; ++row) {
+            size_t length = 0;
+            for (int x = 0; x < layout->columns; ++x) {
+                ReaderCell *cell = reader_layout_cell(layout, row, x);
+                if (!cell->width) continue;
+                size_t cluster_length = 0;
+                const char *cluster = reader_cell_text(layout, cell, &cluster_length);
+                if (!cluster_length) { cluster = " "; cluster_length = 1; }
+                if (length + cluster_length >= byte_capacity) break;
+                memcpy(row_text + length, cluster, cluster_length);
+                starts_cluster[length] = true;
+                for (size_t b = 0; b < cluster_length; ++b) {
+                    start_column[length + b] = x;
+                    end_column[length + b] = x + (cell->width ? cell->width : 1);
+                }
+                length += cluster_length;
+            }
+            while (length && row_text[length - 1] == ' ') --length;
+            row_text[length] = '\0';
+            for (size_t at = 0; at + query_length <= length; ++at) {
+                if (!starts_cluster[at]) continue;
+                size_t j = 0;
+                while (j < query_length && row_text[at + j] &&
+                       find_fold((unsigned char)row_text[at + j]) ==
+                           find_fold((unsigned char)tui.find_query[j])) ++j;
+                if (j != query_length) continue;
+                tui.find_matches = d_xrealloc(tui.find_matches,
+                    (tui.find_count + 1) * sizeof(*tui.find_matches));
+                tui.find_matches[tui.find_count].row = row;
+                tui.find_matches[tui.find_count].start = start_column[at];
+                tui.find_matches[tui.find_count].end = end_column[at + query_length - 1];
+                ++tui.find_count;
+                at += query_length - 1;
+            }
+            memset(starts_cluster, 0, byte_capacity * sizeof(*starts_cluster));
+        }
+        free(row_text); free(start_column); free(end_column); free(starts_cluster);
+    }
+    if (tui.prompt.kind == PROMPT_FIND) {
+        if (tui.find_count) {
+            tui.find_current = 0;
+            snprintf(tui.prompt.label, sizeof(tui.prompt.label), "Find 1/%zu: ", tui.find_count);
+            tui.page.scroll = tui.find_matches[0].row;
+            clamp_scroll();
+        } else snprintf(tui.prompt.label, sizeof(tui.prompt.label), "Find: ");
+    } else if (tui.find_count) {
+        tui.page.scroll = tui.find_matches[0].row;
+        clamp_scroll();
     }
 }
 
@@ -1285,7 +1387,8 @@ static void draw_prompt(int y)
 static void draw_status(void)
 {
     int y = tui.height - 1;
-    if (tui.prompt.kind == PROMPT_FIELD || tui.prompt.kind == PROMPT_SAVE_AS) { draw_prompt(y); return; }
+    if (tui.prompt.kind == PROMPT_FIND || tui.prompt.kind == PROMPT_FIELD ||
+        tui.prompt.kind == PROMPT_SAVE_AS) { draw_prompt(y); return; }
     Look bar = bar_look();
     d_screen_fill(&tui.screen, 0, y, tui.width, bar.fg, bar.bg, bar.attrs);
     char text[1100];
@@ -1357,6 +1460,8 @@ static const HelpGroup help_groups[] = {
                           {"Enter", "follow, press, edit"},
                           {"Esc", "let go of it"}}},
     {"Going places", {{"o Ctrl-L", "address or search"},
+                      {"Ctrl-F / Ctrl-G", "find / next match"},
+                      {"Ctrl-Shift-G", "previous match"},
                       {"Backspace H", "back"},
                       {"L", "forward"},
                       {"r F5", "reload"},
@@ -1598,7 +1703,10 @@ static void prompt_commit(bool submit, bool advance)
 {
     const char *text = d_line_edit_text(&tui.prompt.edit);
     PromptKind kind = tui.prompt.kind;
-    if (kind == PROMPT_ADDRESS) {
+    if (kind == PROMPT_FIND) {
+        find_rebuild(text);
+        find_move(1);
+    } else if (kind == PROMPT_ADDRESS) {
         bool guessed = false;
         char *url = d_address_resolve(text, &guessed);
         prompt_close();
@@ -1633,6 +1741,21 @@ static void prompt_commit(bool submit, bool advance)
 static void prompt_key(const struct tb_event *event)
 {
     DLineEdit *edit = &tui.prompt.edit;
+    if (tui.prompt.kind == PROMPT_FIND) {
+        if (event->key == TB_KEY_ESC) { prompt_close(); return; }
+        if (event->key == TB_KEY_ENTER) { prompt_commit(true, false); return; }
+        if (event->key == TB_KEY_BACKSPACE || event->key == TB_KEY_BACKSPACE2) d_line_edit_backspace(edit);
+        else if (event->key == TB_KEY_DELETE) d_line_edit_delete(edit);
+        else if (event->key == TB_KEY_ARROW_LEFT) d_line_edit_left(edit);
+        else if (event->key == TB_KEY_ARROW_RIGHT) d_line_edit_right(edit);
+        else if (event->key == TB_KEY_HOME || event->key == TB_KEY_CTRL_A) d_line_edit_home(edit);
+        else if (event->key == TB_KEY_END || event->key == TB_KEY_CTRL_E) d_line_edit_end(edit);
+        else if (event->key == TB_KEY_CTRL_W) d_line_edit_delete_word(edit);
+        else if (event->key == TB_KEY_CTRL_U) d_line_edit_kill_before(edit);
+        else if (event->ch) d_line_edit_insert_codepoint(edit, event->ch);
+        find_rebuild(d_line_edit_text(edit));
+        return;
+    }
     switch (event->key) {
     case TB_KEY_ESC: prompt_close(); return;
     case TB_KEY_ENTER: prompt_commit(true, false); return;
@@ -1768,11 +1891,20 @@ static void page_key(const struct tb_event *event)
         return;
     }
     if (audio_key(event)) return;
+    if (event->key == TB_KEY_CTRL_F) {
+        prompt_open(PROMPT_FIND, "Find: ", tui.find_query ? tui.find_query : "", false);
+        d_line_edit_end(&tui.prompt.edit);
+        find_rebuild(d_line_edit_text(&tui.prompt.edit));
+        return;
+    }
+    if (event->key == TB_KEY_CTRL_G) {
+        find_move((event->mod & TB_MOD_SHIFT) ? -1 : 1);
+        return;
+    }
     switch (event->key) {
     case TB_KEY_ARROW_DOWN: scroll_by(1); return;
     case TB_KEY_ARROW_UP: scroll_by(-1); return;
-    case TB_KEY_PGDN:
-    case TB_KEY_CTRL_F: scroll_by(page); return;
+    case TB_KEY_PGDN: scroll_by(page); return;
     case TB_KEY_PGUP:
     case TB_KEY_CTRL_B: scroll_by(-page); return;
     case TB_KEY_HOME: tui.page.scroll = 0; return;
@@ -1916,6 +2048,7 @@ static void handle(const struct tb_event *event)
         cell_pixels();
         d_screen_resize(&tui.screen, tui.width, tui.height);
         if (tui.has_page) relayout(&tui.page);
+        if (tui.find_query && *tui.find_query) find_rebuild(tui.find_query);
         tui.viewer.drawn = false;
         return;
     }
@@ -2044,6 +2177,8 @@ int main(int argc, char **argv)
         fprintf(stderr, "distill-tui: %s was not empty on exit\n", run_directory);
     free(tui.engine);
     free(tui.theme);
+    free(tui.find_query);
+    free(tui.find_matches);
     free(tui.status);
     d_measure_finish("tui", NULL);
     return 0;

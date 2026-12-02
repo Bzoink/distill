@@ -81,6 +81,16 @@ typedef struct {
     size_t run, offset;   /* byte offset within a text run */
 } DTextPoint;
 
+typedef struct {
+    size_t run;
+    size_t start, end;   /* byte offsets within a text run */
+} DTextMatch;
+
+/* Case-insensitive ASCII search within laid-out text runs. UTF-8 bytes outside
+   ASCII compare exactly, and matches never begin inside a code point. */
+size_t d_text_find_matches(const DTextBox *boxes, size_t count, const char *query,
+                           DTextMatch *matches, size_t capacity);
+
 int d_text_point_compare(DTextPoint a, DTextPoint b);
 /* The nearest run, in document coordinates. Requires at least one run. */
 size_t d_text_nearest_run(const DTextBox *boxes, size_t count, double x, double y);

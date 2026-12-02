@@ -2688,6 +2688,44 @@ int d_text_point_compare(DTextPoint a, DTextPoint b)
     return 0;
 }
 
+static unsigned char find_fold(unsigned char value)
+{
+    return value >= 'A' && value <= 'Z' ? (unsigned char)(value + ('a' - 'A')) : value;
+}
+
+static bool find_match_at(const char *text, const char *query, size_t query_length)
+{
+    for (size_t i = 0; i < query_length; ++i) {
+        if (!text[i] || find_fold((unsigned char)text[i]) != find_fold((unsigned char)query[i]))
+            return false;
+    }
+    return true;
+}
+
+size_t d_text_find_matches(const DTextBox *boxes, size_t count, const char *query,
+                           DTextMatch *matches, size_t capacity)
+{
+    if (!boxes || !query || !*query) return 0;
+    size_t query_length = strlen(query), found = 0;
+    for (size_t run = 0; run < count; ++run) {
+        const char *text = boxes[run].text;
+        size_t length = strlen(text);
+        for (size_t at = 0; at + query_length <= length;) {
+            if (((unsigned char)text[at] & 0xc0) != 0x80 &&
+                find_match_at(text + at, query, query_length)) {
+                if (matches && found < capacity)
+                    matches[found] = (DTextMatch){run, at, at + query_length};
+                ++found;
+                at += query_length;
+            } else {
+                ++at;
+                while (at < length && ((unsigned char)text[at] & 0xc0) == 0x80) ++at;
+            }
+        }
+    }
+    return found;
+}
+
 size_t d_text_nearest_run(const DTextBox *boxes, size_t count, double x, double y)
 {
     size_t best = 0;

@@ -79,7 +79,7 @@ typedef struct {
     Palette palette;
 } Page;
 
-typedef enum { PROMPT_NONE, PROMPT_ADDRESS, PROMPT_SAVE_AS, PROMPT_EXPORT_HTML, PROMPT_EXPORT_MARKDOWN } PromptKind;
+typedef enum { PROMPT_NONE, PROMPT_ADDRESS, PROMPT_FIND, PROMPT_SAVE_AS, PROMPT_EXPORT_HTML, PROMPT_EXPORT_MARKDOWN } PromptKind;
 
 typedef enum {
     ACTION_NONE, ACTION_BACK, ACTION_FORWARD, ACTION_RELOAD, ACTION_ADDRESS, ACTION_MENU,
@@ -175,6 +175,9 @@ static struct {
 
     Page page;
     PageSelection selection;
+    char *find_query;
+    DTextMatch *find_matches;
+    size_t find_count, find_current;
     bool has_page;
     DAppHistory history;
     char *theme;
@@ -624,6 +627,9 @@ static bool show_page_file(const char *url, const char *template_path)
     if (!html) return false;
     stop_editing();
     clear_page_selection();
+    free(fb.find_matches);
+    fb.find_matches = NULL;
+    fb.find_count = fb.find_current = 0;
     page_free(&fb.page);
     fb.page.url = d_strdup(url);
     fb.page.html = html;
@@ -1841,6 +1847,81 @@ static void draw_page_selection(void)
     d_render_del_clip(fb.screen);
 }
 
+static void find_update(bool first)
+{
+    free(fb.find_matches);
+    fb.find_matches = NULL;
+    fb.find_count = fb.find_current = 0;
+    const DTextBox *boxes = NULL;
+    size_t count = fb.has_page && fb.page.doc ? d_page_text_runs(fb.page.doc, &boxes) : 0;
+    const char *query = fb.prompt == PROMPT_FIND ? d_line_edit_text(&fb.prompt_edit)
+                                                 : (fb.find_query ? fb.find_query : "");
+    if (fb.prompt == PROMPT_FIND) {
+        free(fb.find_query);
+        fb.find_query = d_strdup(query);
+        query = fb.find_query;
+    }
+    fb.find_count = d_text_find_matches(boxes, count, query, NULL, 0);
+    if (fb.find_count) {
+        fb.find_matches = d_xmalloc(fb.find_count * sizeof(*fb.find_matches));
+        d_text_find_matches(boxes, count, query, fb.find_matches, fb.find_count);
+        if (first || fb.find_current >= fb.find_count) fb.find_current = 0;
+        const DTextMatch *match = &fb.find_matches[fb.find_current];
+        if (match->run < count) scroll_to(boxes[match->run].y - line_step());
+        set_status("Find: %zu of %zu", fb.find_current + 1, fb.find_count);
+    } else {
+        fb.find_current = 0;
+        set_status("%s", *query ? "No matches" : "Find on this page");
+    }
+    fb.dirty = true;
+}
+
+static void find_step(int direction)
+{
+    if (!fb.find_count) { find_update(true); return; }
+    if (direction < 0)
+        fb.find_current = fb.find_current ? fb.find_current - 1 : fb.find_count - 1;
+    else fb.find_current = (fb.find_current + 1) % fb.find_count;
+    const DTextBox *boxes = NULL;
+    size_t count = d_page_text_runs(fb.page.doc, &boxes);
+    const DTextMatch *match = &fb.find_matches[fb.find_current];
+    if (match->run < count) scroll_to(boxes[match->run].y - line_step());
+    set_status("Find: %zu of %zu", fb.find_current + 1, fb.find_count);
+    fb.dirty = true;
+}
+
+static void draw_find_matches(void)
+{
+    if (!fb.find_matches || !fb.page.doc) return;
+    const DTextBox *boxes = NULL;
+    size_t count = d_page_text_runs(fb.page.doc, &boxes);
+    int top = view_top(), height = view_height();
+    d_render_set_clip(fb.screen, (DRenderRect){0, top, fb.mode.width, height});
+    for (size_t i = 0; i < fb.find_count; ++i) {
+        const DTextMatch *match = &fb.find_matches[i];
+        if (match->run >= count) continue;
+        const DTextBox *box = &boxes[match->run];
+        int y = box->y - fb.page.scroll;
+        if (y >= height || y + box->height <= 0) continue;
+        int from = d_page_text_x_at(fb.page.doc, match->run, match->start);
+        int to = d_page_text_x_at(fb.page.doc, match->run, match->end);
+        if (to > from)
+            fill(fb.screen, box->x + from, top + y, to - from, box->height,
+                 with_alpha(i == fb.find_current ? (DRenderColor){255, 145, 55, 255}
+                                                 : (DRenderColor){255, 218, 75, 255},
+                            i == fb.find_current ? 180 : 110));
+    }
+    d_render_del_clip(fb.screen);
+}
+
+static void open_find(void)
+{
+    prompt_open(PROMPT_FIND, "Find: ", fb.find_query ? fb.find_query : "");
+    find_update(true);
+    d_line_edit_end(&fb.prompt_edit);
+    fb.dirty = true;
+}
+
 static void draw_scrollbar(void)
 {
     int most = max_scroll();
@@ -2012,7 +2093,7 @@ static void draw_top_bar(void)
     if (field_w > fb.ui_px * 4) {
         int field_h = height - fb.ui_px * 2 / 3;
         DRenderRect field = {field_x, middle - field_h / 2, field_w, field_h};
-        bool editing = fb.prompt == PROMPT_ADDRESS;
+        bool editing = fb.prompt == PROMPT_ADDRESS || fb.prompt == PROMPT_FIND;
         fill(fb.screen, field.x, field.y, field.width, field.height, p->main_bg);
         d_render_stroke(fb.screen, field, editing ? 2 : 1, editing ? p->link : p->border);
         DRenderRect inner = {field.x + pad, field.y, field.width - 2 * pad, field.height};
@@ -2335,6 +2416,8 @@ static const HelpGroup help_groups[] = {
                           {"type", "into a focused field"},
                           {"Esc", "let go of it"}}},
     {"Going places", {{"o  Ctrl-L", "address or search"},
+                      {"Ctrl-F / Ctrl-G", "find / next match"},
+                      {"Ctrl-Shift-G", "previous match"},
                       {"Backspace  H", "back"},
                       {"L", "forward"},
                       {"r F5", "reload"},
@@ -2445,6 +2528,7 @@ static void render(void)
             d_render_blit(fb.screen, 0, top, &pixels);
         }
         draw_page_selection();
+        draw_find_matches();
         draw_scrollbar();
     } else {
         fill(fb.screen, 0, top, fb.mode.width, view_height(), p->page_bg);
@@ -2657,7 +2741,12 @@ static void edit_key(DLineEdit *edit, const DEvent *event, bool lines)
 static void prompt_commit(void)
 {
     const char *text = d_line_edit_text(&fb.prompt_edit);
-    if (fb.prompt == PROMPT_ADDRESS) {
+    if (fb.prompt == PROMPT_FIND) {
+        free(fb.find_query);
+        fb.find_query = d_strdup(text);
+        find_update(false);
+        find_step(1);
+    } else if (fb.prompt == PROMPT_ADDRESS) {
         bool guessed = false;
         char *url = d_address_resolve(text, &guessed);
         prompt_close();
@@ -2751,8 +2840,11 @@ static void prompt_key(const DEvent *event)
     fb.dirty = true;
     if (event->key == D_KEY_ESCAPE) prompt_close();
     else if (event->key == D_KEY_ENTER) prompt_commit();
-    else if (fb.prompt == PROMPT_ADDRESS) address_key(event);
-    else edit_key(&fb.prompt_edit, event, false);
+    else {
+        if (fb.prompt == PROMPT_ADDRESS || fb.prompt == PROMPT_FIND) address_key(event);
+        else edit_key(&fb.prompt_edit, event, false);
+        if (fb.prompt == PROMPT_FIND) find_update(true);
+    }
 }
 
 static void popup_key(const DEvent *event)
@@ -2944,7 +3036,8 @@ static void page_key(const DEvent *event)
         address_command(D_EDIT_SELECT_ALL);
         return;
     }
-    if (is_ctrl(event, 'f')) { scroll_by(page); return; }
+    if (is_ctrl(event, 'f')) { open_find(); return; }
+    if (is_ctrl(event, 'g')) { find_step(event->mods & D_MOD_SHIFT ? -1 : 1); return; }
     if (is_ctrl(event, 'b')) { scroll_by(-page); return; }
     if (event->key != D_KEY_CHAR || (event->mods & D_MOD_CTRL)) return;
     switch (event->codepoint) {
@@ -3506,6 +3599,8 @@ int main(int argc, char **argv)
         fprintf(stderr, "distill-fb: %s was not empty on exit\n", run_directory);
     free(fb.engine);
     free(fb.theme);
+    free(fb.find_query);
+    free(fb.find_matches);
     d_search_providers_free(&fb.search_providers);
     free(fb.status);
     d_measure_finish("fb", NULL);

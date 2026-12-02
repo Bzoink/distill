@@ -255,6 +255,11 @@ struct App {
     DTextPoint selection_anchor;
     DTextPoint selection_focus;
     bool has_selection;
+    DTextMatch *find_matches;
+    size_t find_count, find_current;
+    GtkWidget *find_bar;
+    GtkWidget *find_entry;
+    GtkWidget *find_status;
     bool selecting;
     bool dragged;
     double press_x;
@@ -1234,6 +1239,94 @@ static void ensure_text_boxes(App *app)
     app->text_count = d_page_text_runs(app->document, &app->text_boxes);
 }
 
+static void find_update(App *app, bool first)
+{
+    g_free(app->find_matches);
+    app->find_matches = NULL;
+    app->find_count = app->find_current = 0;
+    ensure_text_boxes(app);
+    const char *query = gtk_entry_get_text(GTK_ENTRY(app->find_entry));
+    app->find_count = d_text_find_matches(app->text_boxes, app->text_count, query, NULL, 0);
+    if (app->find_count) {
+        app->find_matches = g_new(DTextMatch, app->find_count);
+        d_text_find_matches(app->text_boxes, app->text_count, query,
+                            app->find_matches, app->find_count);
+        if (!first && app->find_current < app->find_count) {
+            /* Preserve the current result while live typing only when possible. */
+        } else app->find_current = 0;
+        const DTextMatch *match = &app->find_matches[app->find_current];
+        if (app->vertical_adjustment && match->run < app->text_count)
+            gtk_adjustment_set_value(app->vertical_adjustment,
+                                     app->text_boxes[match->run].y > 32
+                                         ? app->text_boxes[match->run].y - 32 : 0);
+        char status[48];
+        snprintf(status, sizeof(status), "%zu of %zu", app->find_current + 1, app->find_count);
+        gtk_label_set_text(GTK_LABEL(app->find_status), status);
+    } else {
+        app->find_current = 0;
+        gtk_label_set_text(GTK_LABEL(app->find_status), *query ? "No matches" : "");
+    }
+    if (app->drawing_area) gtk_widget_queue_draw(app->drawing_area);
+}
+
+static void find_step(App *app, int direction)
+{
+    if (!app->find_count) { find_update(app, true); return; }
+    if (direction < 0)
+        app->find_current = app->find_current ? app->find_current - 1 : app->find_count - 1;
+    else app->find_current = (app->find_current + 1) % app->find_count;
+    const DTextMatch *match = &app->find_matches[app->find_current];
+    if (app->vertical_adjustment && match->run < app->text_count)
+        gtk_adjustment_set_value(app->vertical_adjustment,
+                                 app->text_boxes[match->run].y > 32
+                                     ? app->text_boxes[match->run].y - 32 : 0);
+    char status[48];
+    snprintf(status, sizeof(status), "%zu of %zu", app->find_current + 1, app->find_count);
+    gtk_label_set_text(GTK_LABEL(app->find_status), status);
+    gtk_widget_queue_draw(app->drawing_area);
+}
+
+static void find_entry_changed(GtkEditable *editable, gpointer opaque)
+{
+    (void)editable;
+    find_update(opaque, true);
+}
+
+static void find_entry_activate(GtkEntry *entry, gpointer opaque)
+{
+    (void)entry;
+    find_step(opaque, 1);
+}
+
+static void find_previous_clicked(GtkButton *button, gpointer opaque)
+{
+    (void)button;
+    find_step(opaque, -1);
+}
+
+static void find_next_clicked(GtkButton *button, gpointer opaque)
+{
+    (void)button;
+    find_step(opaque, 1);
+}
+
+static void find_close(App *app)
+{
+    gtk_widget_hide(app->find_bar);
+    gtk_widget_grab_focus(app->event_box);
+    g_clear_pointer(&app->find_matches, g_free);
+    app->find_count = app->find_current = 0;
+    gtk_widget_queue_draw(app->drawing_area);
+}
+
+static void find_open(App *app)
+{
+    gtk_widget_show(app->find_bar);
+    gtk_widget_grab_focus(app->find_entry);
+    gtk_editable_select_region(GTK_EDITABLE(app->find_entry), 0, -1);
+    find_update(app, true);
+}
+
 static void clear_selection(App *app)
 {
     if (!app->has_selection) return;
@@ -1344,6 +1437,23 @@ static void draw_selection(App *app, cairo_t *cairo)
     cairo_fill(cairo);
 }
 
+static void draw_find_matches(App *app, cairo_t *cairo)
+{
+    if (!app->find_matches || !app->document || !app->text_boxes) return;
+    for (size_t i = 0; i < app->find_count; ++i) {
+        const DTextMatch *match = &app->find_matches[i];
+        if (match->run >= app->text_count) continue;
+        const DTextBox *box = &app->text_boxes[match->run];
+        int from = d_page_text_x_at(app->document, match->run, match->start);
+        int to = d_page_text_x_at(app->document, match->run, match->end);
+        if (to <= from) continue;
+        if (i == app->find_current) cairo_set_source_rgba(cairo, 1.0, 0.52, 0.12, 0.72);
+        else cairo_set_source_rgba(cairo, 1.0, 0.82, 0.20, 0.48);
+        cairo_rectangle(cairo, box->x + from, box->y, to - from, box->height);
+        cairo_fill(cairo);
+    }
+}
+
 static gboolean draw_page(GtkWidget *widget, cairo_t *cairo, gpointer opaque)
 {
     App *app = opaque;
@@ -1355,6 +1465,7 @@ static gboolean draw_page(GtkWidget *widget, cairo_t *cairo, gpointer opaque)
         cairo_set_source_surface(cairo, app->surface, 0, app->surface_top);
         cairo_paint(cairo);
         draw_selection(app, cairo);
+        draw_find_matches(app, cairo);
     } else {
         cairo_set_source_rgb(cairo, 0.82, 0.79, 0.73);
         cairo_select_font_face(cairo, "sans", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_NORMAL);
@@ -2725,6 +2836,9 @@ static void build_document(App *app, const char *template)
     app->text_boxes = NULL;
     app->text_count = 0;
     app->text_collected = false;
+    g_clear_pointer(&app->find_matches, g_free);
+    app->find_count = app->find_current = 0;
+    if (app->find_status) gtk_label_set_text(GTK_LABEL(app->find_status), "");
     app->has_selection = false;
     app->selecting = false;
     int page_height = PAGE_HEIGHT;
@@ -3365,6 +3479,7 @@ static void app_destroy(GtkWidget *widget, gpointer opaque)
     clear_controls(app);
     app->text_boxes = NULL;
     app->text_count = 0;
+    g_clear_pointer(&app->find_matches, g_free);
     if (app->form_css_provider) {
         GdkScreen *screen = gtk_widget_get_screen(app->window);
         if (screen)
@@ -3451,6 +3566,30 @@ static void app_activate(GtkApplication *application, gpointer opaque)
     gtk_box_pack_start(GTK_BOX(toolbar), app->section_button, FALSE, FALSE, 0);
     app->settings_button = make_settings_button(app);
     gtk_box_pack_start(GTK_BOX(toolbar), app->settings_button, FALSE, FALSE, 0);
+
+    app->find_bar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    gtk_widget_set_margin_start(app->find_bar, 8);
+    gtk_widget_set_margin_end(app->find_bar, 8);
+    gtk_widget_set_margin_bottom(app->find_bar, 6);
+    app->find_entry = gtk_entry_new();
+    gtk_entry_set_placeholder_text(GTK_ENTRY(app->find_entry), "Find on this page");
+    gtk_widget_set_hexpand(app->find_entry, TRUE);
+    app->find_status = gtk_label_new("");
+    GtkWidget *find_previous = gtk_button_new_with_label("Previous");
+    GtkWidget *find_next = gtk_button_new_with_label("Next");
+    GtkWidget *find_close_button = gtk_button_new_with_label("Close");
+    gtk_box_pack_start(GTK_BOX(app->find_bar), app->find_entry, TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(app->find_bar), app->find_status, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(app->find_bar), find_previous, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(app->find_bar), find_next, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(app->find_bar), find_close_button, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(root), app->find_bar, FALSE, FALSE, 0);
+    g_signal_connect(app->find_entry, "changed", G_CALLBACK(find_entry_changed), app);
+    g_signal_connect(app->find_entry, "activate", G_CALLBACK(find_entry_activate), app);
+    g_signal_connect(find_previous, "clicked", G_CALLBACK(find_previous_clicked), app);
+    g_signal_connect(find_next, "clicked", G_CALLBACK(find_next_clicked), app);
+    g_signal_connect_swapped(find_close_button, "clicked", G_CALLBACK(find_close), app);
+    gtk_widget_hide(app->find_bar);
     select_zoom(app, saved_zoom);
     update_form_style(app, saved_theme, saved_zoom);
     select_theme_id(app, saved_theme);
