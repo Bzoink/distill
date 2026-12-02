@@ -724,7 +724,7 @@ Done. Every gate passes:
 - **Audio.** miniaudio's implementation and its devices moved into the Linux
   audio backend. The audio core now only decodes, and hands PCM to `daudio`.
 
-**The GTK shell** moved to `src/platform/linux/app.c`. GLib is its
+**The GTK shell** moved to `src/platform/gtk/app.c`. GLib is its
 platform: it spawns, watches and handles files through GLib. So it is Linux
 code rather than portable code converted to our interfaces, which fits the
 open decision about whether it survives. It is the one target built without

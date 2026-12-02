@@ -1,0 +1,30 @@
+name: macOS build
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+      - name: Install build dependencies
+        run: brew install cmake ninja pkgconf libunibreak libpng jpeg-turbo libwebp freetype harfbuzz gtk+3
+      - name: Build and package Distill
+        run: python3 tools/build_macos.py
+      - name: Upload macOS package
+        uses: actions/upload-artifact@v4
+        with:
+          name: distill-macos
+          path: |
+            build/releases/*.zip
+            build/releases/*.sha256
+          if-no-files-found: error

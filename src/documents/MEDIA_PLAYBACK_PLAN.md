@@ -115,7 +115,7 @@ do not exist and proposed work that is already done.
 
 **Already present, and not to be rebuilt:**
 
-- **External hand-off.** `open_external` in [src/platform/linux/app.c](../platform/linux/app.c) spawns
+- **External hand-off.** `open_external` in [src/platform/gtk/app.c](../platform/gtk/app.c) spawns
   `xdg-open` with an argument vector and no shell, gated by
   `external_uri_allowed`, covered by `--self-test`. The first draft's proposed
   "safe argument-vector launch" is this, already written.

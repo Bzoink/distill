@@ -106,6 +106,8 @@ if(WIN32)
     configure_file(src/platform/windows/distill.rc.in "${DISTILL_WINDOWS_RESOURCES}" @ONLY)
     set_source_files_properties("${DISTILL_WINDOWS_RESOURCES}" PROPERTIES
                                 OBJECT_DEPENDS "${DISTILL_WINDOWS_ICON};${DISTILL_WINDOWS_MANIFEST}")
+elseif(APPLE)
+    set(DISTILL_DEFAULT_PLATFORM macos)
 else()
     set(DISTILL_DEFAULT_PLATFORM linux)
 endif()
@@ -566,7 +568,7 @@ endif()
 # Cairo or X11. distill-fb-x11 is the development build, the same sources
 # with a window sink. distill-fb-defect is the stride gate's negative control:
 # its blit ignores both strides, and check.py --fb must see it.
-if(DISTILL_HAVE_RENDERER)
+if(DISTILL_HAVE_RENDERER AND NOT DISTILL_PLATFORM STREQUAL "macos")
     distill_manifest_sources(distill-fb DISTILL_FB_SOURCES)
     distill_manifest_includes(distill-fb DISTILL_FB_INCLUDES)
     set(DISTILL_FB_LIBRARIES
@@ -599,7 +601,7 @@ if(DISTILL_HAVE_RENDERER)
     )
     install(TARGETS distill-fb RUNTIME DESTINATION bin)
 
-    if(NOT WIN32)
+    if(NOT WIN32 AND NOT DISTILL_PLATFORM STREQUAL "macos")
         add_executable(distill-fb-defect ${DISTILL_FB_SOURCES})
         target_include_directories(distill-fb-defect PRIVATE ${DISTILL_FB_INCLUDES})
         target_compile_definitions(distill-fb-defect PRIVATE DISTILL_DISPLAY_DEFECT=1)
@@ -634,8 +636,8 @@ install(DIRECTORY share/search-engines DESTINATION ${CMAKE_INSTALL_DATADIR}/dist
 install(DIRECTORY external/fonts/ DESTINATION ${CMAKE_INSTALL_DATADIR}/distill/fonts)
 
 # The GTK desktop shell. GLib is its platform -- it spawns, watches and
-# files through GLib -- so it lives with the Linux backends rather than in the
-# portable core. Whether it stays is an open decision (muroxi_compat.md).
+# files through GLib -- so it lives beside the desktop backends rather than in
+# the portable core. Whether it stays is an open decision (muroxi_compat.md).
 if(DISTILL_HAVE_RENDERER AND DISTILL_GTK_FOUND)
     distill_manifest_sources(distill-gtk DISTILL_GTK_SOURCES)
     distill_manifest_includes(distill-gtk DISTILL_GTK_INCLUDES)
@@ -659,14 +661,16 @@ if(DISTILL_HAVE_RENDERER AND DISTILL_GTK_FOUND)
         INSTALL_RPATH "${EXTERNAL_PREFIX}/lib"
     )
     install(TARGETS distill-gtk RUNTIME DESTINATION bin)
-    install(FILES share/branding/org.distill.Reader.desktop
-            DESTINATION "${CMAKE_INSTALL_DATADIR}/applications")
-    install(FILES share/branding/distill-icon.svg
-            DESTINATION "${CMAKE_INSTALL_DATADIR}/icons/hicolor/scalable/apps"
-            RENAME org.distill.Reader.svg)
-    install(FILES share/branding/distill-48.png
-            DESTINATION "${CMAKE_INSTALL_DATADIR}/icons/hicolor/48x48/apps"
-            RENAME org.distill.Reader.png)
+    if(NOT APPLE)
+        install(FILES share/branding/org.distill.Reader.desktop
+                DESTINATION "${CMAKE_INSTALL_DATADIR}/applications")
+        install(FILES share/branding/distill-icon.svg
+                DESTINATION "${CMAKE_INSTALL_DATADIR}/icons/hicolor/scalable/apps"
+                RENAME org.distill.Reader.svg)
+        install(FILES share/branding/distill-48.png
+                DESTINATION "${CMAKE_INSTALL_DATADIR}/icons/hicolor/48x48/apps"
+                RENAME org.distill.Reader.png)
+    endif()
 else()
     message(STATUS "GTK3 or the renderer not found; skipping optional distill-gtk desktop shell")
 endif()

@@ -22,6 +22,6 @@ distill-jsc|tools/distill_jsc.c||src,external/install/include
 distill-tui-core|src/tui_screen.c,src/term_image.c||src
 distill-termbox|src/termbox_impl.c||src,external/src/termbox2
 distill-tui|src/tui.c,src/app_state.c||src,external/src/termbox2,external/src/miniaudio
-distill-gtk|src/platform/linux/app.c,src/app_state.c||src,external/install/include
+distill-gtk|src/platform/gtk/app.c,src/app_state.c||src,src/platform,external/install/include
 distill-arm-b|src/distill.c,src/engine.c,src/engine_args.c||src,external/install/include
 distill-fb|src/fb.c,src/app_state.c,src/display_sink.c,src/display_memory.c,src/platform/{platform}/display.c,src/platform/{platform}/display_console.c||src,src/platform

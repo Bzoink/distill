@@ -6,6 +6,7 @@
 #include "media_transfer.h"
 #include "media_audio.h"
 #include "app_icon.h"
+#include "dproc.h"
 #include <glib/gstdio.h>
 #include <glib-unix.h>
 #include <signal.h>
@@ -822,17 +823,12 @@ static char *engine_path(void)
     if (configured && *configured && access(configured, X_OK) == 0) return g_strdup(configured);
     /* Beside this program: the build tree and an install both put it there. */
 
-    char executable[PATH_MAX];
-    ssize_t length = readlink("/proc/self/exe", executable, sizeof(executable) - 1);
-    if (length > 0) {
-        executable[length] = '\0';
-        char *slash = strrchr(executable, '/');
-        if (slash) {
-            *slash = '\0';
-            char *candidate = g_build_filename(executable, "distill", NULL);
-            if (access(candidate, X_OK) == 0) return candidate;
-            g_free(candidate);
-        }
+    char *executable = d_proc_executable_directory();
+    if (executable) {
+        char *candidate = g_build_filename(executable, "distill", NULL);
+        g_free(executable);
+        if (access(candidate, X_OK) == 0) return candidate;
+        g_free(candidate);
     }
     return g_strdup("distill");
 }
@@ -2379,7 +2375,11 @@ static void open_external(App *app, const char *uri)
         set_status(app, "External link blocked: unsupported URI scheme");
         return;
     }
+#ifdef __APPLE__
+    gchar *argv[] = {(gchar *)"open", (gchar *)uri, NULL};
+#else
     gchar *argv[] = {(gchar *)"xdg-open", (gchar *)uri, NULL};
+#endif
     GError *error = NULL;
     if (!g_spawn_async(NULL, argv, NULL, G_SPAWN_SEARCH_PATH, NULL, NULL, NULL, &error)) {
         char *message = g_strdup_printf("External hand-off failed: %s", error ? error->message : "unknown error");
@@ -3959,7 +3959,7 @@ static bool run_viewer_walk_self_test(void)
     return ok;
 }
 
-/* Viewer mode is mouse-and-eye work that a headless test cannot click, but/* Viewer mode is mouse-and-eye work that a headless test cannot click, but
+/* Viewer mode is mouse-and-eye work that a headless test cannot click, but
    the two decisions behind it are ordinary functions: which destinations are
    the shell's own rather than somewhere to navigate, and what a URL looks like
    once it has been cut down to fit. */
