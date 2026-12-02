@@ -1,7 +1,7 @@
 # Building Distill releases
 
 Run the release script from an x86-64 Linux checkout to build and package
-Linux x64 and Windows x64.
+Linux x64 and Windows x64. macOS builds run on GitHub Actions.
 
 ```sh
 python3 tools/release.py \
@@ -43,6 +43,20 @@ pacman -S --needed mingw-w64-ucrt-x86_64-{curl,libunibreak,libpng,libjpeg-turbo,
 Keep the prefix's headers, import libraries, pkg-config files, DLLs and
 licenses. The Windows packager follows imports recursively and fails if
 an application DLL is missing.
+
+## macOS
+
+The [macOS Actions workflow](../../.github/workflows/macos.yml) builds on
+Apple Silicon for pushes, pull requests, and manual runs. It runs
+`tools/build_macos.py` and uploads a zip artifact containing `Distill.app`,
+the command-line reader, and the terminal reader. The package uses Homebrew
+libraries at runtime and is not signed or notarized. To reproduce the build,
+install CMake, Ninja, pkgconf, Node.js, and the libraries listed in the
+package's `README.txt`, then run:
+
+```sh
+python3 tools/build_macos.py
+```
 
 ## Raspberry Pi
 
@@ -92,3 +106,6 @@ archives contain a `Distill/` directory. Extract it and keep its `bin/` and
 - `distill-<version>-windows-x64-setup.exe` installs the same Windows build
   for the current user in `%LOCALAPPDATA%\Programs\Distill` by default.
   It adds a Start menu shortcut and an entry in Installed apps.
+- `distill-<version>-macos-arm64.zip` is uploaded as a GitHub Actions artifact.
+  It contains an unsigned `Distill.app` and CLI/TUI binaries. Install the
+  Homebrew runtime libraries listed in `README.txt` before running it.
