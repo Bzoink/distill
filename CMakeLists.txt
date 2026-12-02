@@ -639,6 +639,7 @@ install(DIRECTORY external/fonts/ DESTINATION ${CMAKE_INSTALL_DATADIR}/distill/f
 # files through GLib -- so it lives beside the desktop backends rather than in
 # the portable core. Whether it stays is an open decision (muroxi_compat.md).
 if(DISTILL_HAVE_RENDERER AND DISTILL_GTK_FOUND)
+    find_package(ZLIB REQUIRED)
     distill_manifest_sources(distill-gtk DISTILL_GTK_SOURCES)
     distill_manifest_includes(distill-gtk DISTILL_GTK_INCLUDES)
     add_executable(distill-gtk ${DISTILL_GTK_SOURCES})
@@ -654,6 +655,7 @@ if(DISTILL_HAVE_RENDERER AND DISTILL_GTK_FOUND)
         distill-render-core
         distill-paint
         distill-version
+        ZLIB::ZLIB
         PkgConfig::DISTILL_GTK
     )
     set_target_properties(distill-gtk PROPERTIES
