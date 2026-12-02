@@ -134,6 +134,7 @@ typedef struct {
 typedef struct {
     bool active;
     char **urls;
+    char **descriptions;
     size_t count;
     size_t index;
     DImage image;
@@ -1131,9 +1132,14 @@ static void viewer_fetch(void)
    images in order, one at a time. */
 static void viewer_enter(const char *url)
 {
-    for (size_t i = 0; i < fb.viewer.count; ++i) free(fb.viewer.urls[i]);
+    for (size_t i = 0; i < fb.viewer.count; ++i) {
+        free(fb.viewer.urls[i]);
+        free(fb.viewer.descriptions[i]);
+    }
     free(fb.viewer.urls);
+    free(fb.viewer.descriptions);
     fb.viewer.urls = NULL;
+    fb.viewer.descriptions = NULL;
     fb.viewer.count = 0;
     fb.viewer.index = 0;
     for (size_t i = 0; fb.has_page && i < fb.page.link_count; ++i) {
@@ -1145,11 +1151,16 @@ static void viewer_enter(const char *url)
         if (seen) continue;
         if (!strcmp(target, url)) fb.viewer.index = fb.viewer.count;
         fb.viewer.urls = d_xrealloc(fb.viewer.urls, (fb.viewer.count + 1) * sizeof(char *));
+        fb.viewer.descriptions = d_xrealloc(fb.viewer.descriptions,
+                                             (fb.viewer.count + 1) * sizeof(char *));
         fb.viewer.urls[fb.viewer.count++] = d_strdup(target);
+        fb.viewer.descriptions[fb.viewer.count - 1] = d_strdup(fb.page.links[i].title);
     }
     if (!fb.viewer.count) {
         fb.viewer.urls = d_xmalloc(sizeof(char *));
+        fb.viewer.descriptions = d_xmalloc(sizeof(char *));
         fb.viewer.urls[fb.viewer.count++] = d_strdup(url);
+        fb.viewer.descriptions[0] = d_strdup("");
     }
     fb.viewer.active = true;
     fb.hover[0] = '\0';
@@ -1869,7 +1880,17 @@ static void paint_viewer_layer(void)
         draw_text(layer, &fb.ui, fb.ui_px * 2, fb.ui_px * 4, url, p->muted);
     } else {
         DImage *image = &fb.viewer.image;
-        double across = (double)(width - 2 * fb.ui_px) / image->width, down = (double)(view - 2 * fb.ui_px) / image->height;
+        const char *description = fb.viewer.descriptions[fb.viewer.index];
+        DRenderTextLine lines[4];
+        int text_width_available = width - 4 * fb.ui_px;
+        size_t line_count = *description && fb.ui.font
+                                ? d_render_wrap_text(fb.ui.font, description, text_width_available,
+                                                     lines, 4)
+                                : 0;
+        if (line_count > 3) line_count = 3;
+        int description_height = line_count ? (int)line_count * fb.ui.metrics.height + fb.ui_px : 0;
+        double across = (double)(width - 2 * fb.ui_px) / image->width,
+               down = (double)(view - description_height - 2 * fb.ui_px) / image->height;
         double fit = across < down ? across : down;
         if (fit > 1) fit = 1;
         if (fit <= 0) fit = 1;
@@ -1879,6 +1900,17 @@ static void paint_viewer_layer(void)
         if (h < 1) h = 1;
         int x = (width - w) / 2 + fb.viewer.pan_x, y = (view - h) / 2 + fb.viewer.pan_y;
         d_render_draw_image(layer, (DRenderRect){x, y, w, h}, image->pixels, image->width, image->height);
+        if (line_count) {
+            int y0 = view - description_height;
+            fill(layer, 0, y0, width, description_height, p->page_bg);
+            for (size_t i = 0; i < line_count; ++i) {
+                char *line = d_strndup(description + lines[i].begin, lines[i].end - lines[i].begin);
+                draw_text(layer, &fb.ui, fb.ui_px * 2,
+                          y0 + fb.ui_px / 2 + (int)i * fb.ui.metrics.height + fb.ui.metrics.height / 2,
+                          line, p->text);
+                free(line);
+            }
+        }
     }
     fb.viewer.layer_valid = true;
 }
@@ -3458,8 +3490,12 @@ int main(int argc, char **argv)
     free(start);
     page_free(&fb.page);
     if (fb.viewer.layer) d_render_destroy(fb.viewer.layer);
-    for (size_t i = 0; i < fb.viewer.count; ++i) free(fb.viewer.urls[i]);
+    for (size_t i = 0; i < fb.viewer.count; ++i) {
+        free(fb.viewer.urls[i]);
+        free(fb.viewer.descriptions[i]);
+    }
     free(fb.viewer.urls);
+    free(fb.viewer.descriptions);
     font_free(&fb.ui); font_free(&fb.bold); font_free(&fb.symbol);
     font_free(&fb.control); font_free(&fb.control_bold);
     if (fb.screen) d_render_destroy(fb.screen);

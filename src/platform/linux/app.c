@@ -264,6 +264,7 @@ struct App {
        document exists -- viewer mode replaces that document, so the list has
        to outlive it for Previous and Next to mean anything. */
     GPtrArray *page_media;
+    GPtrArray *page_media_descriptions;
     bool viewer_active;
     bool entering_viewer;
     int viewer_index;
@@ -1912,6 +1913,10 @@ static char *viewer_html(App *app, const char *url, const char *file,
     /* A negative index means this image is not one the page offered, so there
        is no "next" to speak of -- only a way back out. */
     bool placed = app->viewer_index >= 0 && app->viewer_index < count;
+    const char *description = placed && app->page_media_descriptions &&
+                                      (guint)app->viewer_index < app->page_media_descriptions->len
+                                  ? g_ptr_array_index(app->page_media_descriptions, app->viewer_index)
+                                  : "";
     GString *out = g_string_new(
         "<!doctype html><html><head><meta charset=\"utf-8\"><style>"
         "html,body{margin:0;padding:0;background:#17191b;color:#f5f1e8;}"
@@ -1924,6 +1929,7 @@ static char *viewer_html(App *app, const char *url, const char *file,
         ".top{font-size:.82em;color:#aaa79f;margin:0 30px 18px;}"
         ".stage{background:#24272a;margin:0 0 16px;}"
         ".stage img{display:block;}"
+        ".description{margin:0 30px 16px;color:#e2ded5;line-height:1.45;}"
         ".failed{padding:48px 20px;text-align:center;color:#e6b8ab;}"
         ".url{color:#aaa79f;font-size:.82em;margin:0 30px 18px;}"
         "a{color:#78b9cf;text-decoration:none;}"
@@ -1962,6 +1968,12 @@ static char *viewer_html(App *app, const char *url, const char *file,
         g_free(escaped);
     }
     g_string_append(out, "</div>");
+
+    if (*description) {
+        char *escaped_description = escape_markup(description);
+        g_string_append_printf(out, "<p class=\"description\">%s</p>", escaped_description);
+        g_free(escaped_description);
+    }
 
     char *shown = display_url(url);
     char *escaped_url = escape_markup(shown);
@@ -2150,6 +2162,24 @@ static gboolean window_key_press(GtkWidget *widget, GdkEventKey *event, gpointer
     (void)widget;
     App *app = opaque;
     GdkModifierType control = event->state & gtk_accelerator_get_default_mod_mask();
+    bool find_visible = app->find_bar && gtk_widget_get_visible(app->find_bar);
+    if (control == GDK_CONTROL_MASK && !app->viewer_active &&
+        (event->keyval == GDK_KEY_f || event->keyval == GDK_KEY_F)) {
+        find_open(app);
+        return TRUE;
+    }
+    if (find_visible) {
+        if (event->keyval == GDK_KEY_Escape) { find_close(app); return TRUE; }
+        if ((event->state & GDK_CONTROL_MASK) &&
+            (event->keyval == GDK_KEY_g || event->keyval == GDK_KEY_G)) {
+            find_step(app, (event->state & GDK_SHIFT_MASK) ? -1 : 1);
+            return TRUE;
+        }
+        if (event->keyval == GDK_KEY_Return || event->keyval == GDK_KEY_KP_Enter) {
+            find_step(app, (event->state & GDK_SHIFT_MASK) ? -1 : 1);
+            return TRUE;
+        }
+    }
     /* Zoom works in viewer mode too: it is a reader setting, and leaving the
        image to change it and coming back is not a way to read. */
     /* A focused entry keeps its own copy and select-all: the reader's are for
@@ -2748,12 +2778,17 @@ static void build_document(App *app, const char *template)
 static void collect_page_media(App *app)
 {
     if (app->page_media) g_ptr_array_free(app->page_media, TRUE);
+    if (app->page_media_descriptions) g_ptr_array_free(app->page_media_descriptions, TRUE);
     app->page_media = g_ptr_array_new_with_free_func(g_free);
+    app->page_media_descriptions = g_ptr_array_new_with_free_func(g_free);
     for (size_t i = 0; i < app->link_count; ++i) {
         const char *href = app->link_boxes[i].href;
         if (strncmp(href, MEDIA_SCHEME, strlen(MEDIA_SCHEME)) != 0) continue;
         const char *url = href + strlen(MEDIA_SCHEME);
-        if (*url) g_ptr_array_add(app->page_media, g_strdup(url));
+        if (*url) {
+            g_ptr_array_add(app->page_media, g_strdup(url));
+            g_ptr_array_add(app->page_media_descriptions, g_strdup(app->link_boxes[i].title));
+        }
     }
 }
 
@@ -3340,6 +3375,7 @@ static void app_destroy(GtkWidget *widget, gpointer opaque)
     }
     d_app_history_clear(&app->history, page_dispose);
     if (app->page_media) g_ptr_array_free(app->page_media, TRUE);
+    if (app->page_media_descriptions) g_ptr_array_free(app->page_media_descriptions, TRUE);
     forget_viewer_image(app);
     g_application_quit(app->application);
     app_unref(app);

@@ -2832,11 +2832,16 @@ static void append_image_figure(DBuffer *output, const char *url, const char *al
                                  const char *caption)
 {
     const char *label = *alt ? alt : *caption ? caption : "Open image";
+    char *description = *alt && *caption && !d_eq(alt, caption)
+                           ? d_cat3(alt, " — ", caption)
+                           : d_strdup(*alt ? alt : caption);
     dbuf_puts(output, "<figure class=\"media-item\"><p>");
     bool openable = is_http_url(url);
     if (openable) {
         dbuf_puts(output, "<a class=\"media-open\" href=\"distill-media:");
         append_html_escaped(output, url);
+        dbuf_puts(output, "\" title=\"");
+        append_html_escaped(output, description);
         dbuf_puts(output, "\">");
     }
     append_html_escaped(output, label);
@@ -2848,6 +2853,7 @@ static void append_image_figure(DBuffer *output, const char *url, const char *al
         dbuf_puts(output, "</figcaption>");
     }
     dbuf_puts(output, "</figure>");
+    free(description);
 }
 
 static bool append_json_blocks(Engine *engine, JSValueConst blocks, DBuffer *output,

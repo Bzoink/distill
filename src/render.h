@@ -100,6 +100,7 @@ typedef struct {
     int width;
     int height;
     char href[2048];
+    char title[1024];
 } DLinkBox;
 
 DRenderContext *d_render_create(int width, int height, const char *font_dir);

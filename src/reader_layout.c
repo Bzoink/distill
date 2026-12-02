@@ -2929,6 +2929,7 @@ static void collect_links(const Box *box, LinkCollect *out, int depth)
                 memset(l, 0, sizeof(*l));
                 *l = (DLinkBox){.x = r.x, .y = r.y, .width = r.width, .height = r.height};
                 copy_field(l->href, sizeof(l->href), href);
+                copy_field(l->title, sizeof(l->title), element_attr(box->element, "title"));
             }
             ++out->count;
         }
