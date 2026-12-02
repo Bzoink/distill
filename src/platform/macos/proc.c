@@ -1,6 +1,7 @@
 /* dproc on macOS: posix_spawn, pipes, poll, waitpid and sigaction. */
 
 #define _POSIX_C_SOURCE 200809L
+#define _DARWIN_C_SOURCE
 
 #include "dproc.h"
 
