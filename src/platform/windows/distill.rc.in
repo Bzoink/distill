@@ -1,3 +1,7 @@
 #include "@CMAKE_SOURCE_DIR@/src/platform/windows/resource.h"
 
 IDI_DISTILL ICON "@DISTILL_WINDOWS_ICON@"
+
+#ifdef DISTILL_WINDOW_ENTRY
+1 24 "@DISTILL_WINDOWS_MANIFEST@"
+#endif

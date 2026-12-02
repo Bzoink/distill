@@ -245,7 +245,8 @@ static void read_keys(ConsoleDisplay *c)
 static DDisplayMode console_mode(const DDisplay *display)
 {
     const ConsoleDisplay *c = (const ConsoleDisplay *)display;
-    return (DDisplayMode){c->width, c->height, c->stride, c->cell_width, c->cell_height};
+    return (DDisplayMode){.width = c->width, .height = c->height, .stride = c->stride,
+                          .cell_width = c->cell_width, .cell_height = c->cell_height};
 }
 
 static size_t console_handles(DDisplay *display, int *handles, size_t capacity)
@@ -318,8 +319,8 @@ static void console_close(DDisplay *display)
 }
 
 static const DDisplayOps console_ops = {
-    console_mode, console_handles, console_wait_ms, console_next_event,
-    console_present, NULL, console_close,
+    .mode = console_mode, .handles = console_handles, .wait_ms = console_wait_ms,
+    .next_event = console_next_event, .present = console_present, .close = console_close,
 };
 
 static DDisplay *refuse(ConsoleDisplay *c, char **error, const char *format, const char *detail)

@@ -179,6 +179,31 @@ static void test_inline_links_have_boxes(void)
     d_page_destroy(page);
 }
 
+static void test_fractional_display_scale(void)
+{
+    const char *html =
+        "<!doctype html><html><head><style>"
+        "body{margin:8px;font-size:16px;line-height:24px;}"
+        "p{margin:0;}"
+        "</style></head><body><p><span><a href=\"#first\">Text</a></span></p>"
+        "<p><span><a href=\"#second\">Text</a></span></p></body></html>";
+    DPage *base = d_page_create(html, 400, 200, DISTILL_TEST_FONT_DIR);
+    DPage *scaled = d_page_create_scaled(html, 500, 250, DISTILL_TEST_FONT_DIR, 1.25f);
+    assert(base && scaled);
+    static DLinkBox normal[2], high_dpi[2];
+    assert(d_page_link_boxes(base, normal, 2) == 2);
+    assert(d_page_link_boxes(scaled, high_dpi, 2) == 2);
+    assert(normal[0].x == 8 && high_dpi[0].x == 10);
+    assert(normal[1].y - normal[0].y == 24);
+    assert(high_dpi[1].y - high_dpi[0].y == 30);
+    assert(high_dpi[0].width > normal[0].width);
+    char href[64];
+    assert(d_page_link_at(scaled, high_dpi[1].x + 2, high_dpi[1].y + 2, href, sizeof(href)));
+    assert(!strcmp(href, "#second"));
+    d_page_destroy(scaled);
+    d_page_destroy(base);
+}
+
 static void test_heading_hierarchy_in_comma_locale(void)
 {
     static const char *const locales[] = {"sv_SE.UTF-8", "de_DE.UTF-8", "fr_FR.UTF-8", "nl_NL.UTF-8"};
@@ -198,6 +223,7 @@ static void test_heading_hierarchy_in_comma_locale(void)
 
 int main(void)
 {
+    test_fractional_display_scale();
     const char *html =
         /* Matches the reader form structure: the label and control are
            sibling blocks, so the control starts below and at the label's

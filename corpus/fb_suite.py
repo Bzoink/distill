@@ -198,6 +198,31 @@ def run(binary, base, defect=None):
               "Escape closes the address line without navigating")
         check(states[5].get("help") and not states[6].get("help"), "? shows the keys and any key closes them")
 
+    address = f"{base}/09-article.html"
+    r = fb(address, [
+        "wait", "send \\x0c\\x03\\e[3~", "STATE", "send \\x16", "STATE",
+        "send \\x01abcåz\\e[1;2D\\e[1;2D\\x18", "STATE", "send \\x16", "STATE",
+        "press 350 16", "move 30 16", "release 30 16", "send \\x7f", "STATE", "quit"])
+    edits = [(state.get("prompt") or {}).get("text") for state in r.states]
+    check(r.status == 0 and edits == ["", address, "abc", "abcåz", ""],
+          "the URL field supports keyboard and drag selection, clipboard shortcuts, and deletion", edits)
+
+    r = fb(address, [
+        "wait", "SHOT bare", "press 900 215", "move 300 110", "release 300 110", "SHOT highlighted",
+        "send \\x03o\\x16", "STATE", "send \\e",
+        "press 300 110", "move 900 790", "sleep 180", "release 900 790",
+        "send \\x03o\\x16", "STATE", "send \\e", "send \\x01\\x03o\\x16", "STATE", "quit"])
+    copied = [(state.get("prompt") or {}).get("text", "") for state in r.states]
+    if check(len(copied) == 3, "the rendered text selection script ran", r.process.stderr[-300:]):
+        check("A careful reader" in copied[0] and "The useful page" in copied[0],
+              "a backwards drag copies rendered text across blocks", copied[0])
+        bare, highlighted = r.shot("bare"), r.shot("highlighted")
+        check(bare and highlighted and bare[2] != highlighted[2], "selected text is highlighted")
+        check(r.state(1).get("scroll", 0) > 0 and len(copied[1]) > len(copied[0]),
+              "dragging past the viewport scrolls and extends the selection")
+        check("A careful reader" in copied[2] and "This sentence was added" in copied[2],
+              "Ctrl+A copies text above and below the visible band", copied[2])
+
     # Forms: a field edited in place, Enter submitting with the field as the
     # submitter, a button submitting as itself -- the desktop's contract, and
     # the terminal's: the same requests from the same form.
@@ -268,6 +293,10 @@ def run(binary, base, defect=None):
     r = fb(f"{base}/15-gallery.html", ["wait", "send \\t", "STATE", "send \\e", "quit"])
     if check(r.states and (r.state(0).get("focus") or {}).get("kind") == "link", "the gallery has a link to find"):
         x, y = screen_point(r.state(0))
+        drag = fb(f"{base}/15-gallery.html", ["wait", f"press {x} {y}", f"move {x + 80} {y + 60}",
+                                                f"release {x + 80} {y + 60}", "STATE", "quit"])
+        check(bool(drag.states) and drag.state().get("viewer") is None,
+              "dragging from a link selects without opening it", drag.state().get("viewer"))
         column, row = x // 8 + 1, y // 16 + 1
         r = fb(f"{base}/15-gallery.html", ["wait", f"send \\e[<35;{column};{row}M", "STATE",
                                            f"send \\e[<0;{column};{row}M\\e[<0;{column};{row}m", "wait",

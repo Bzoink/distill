@@ -148,7 +148,9 @@ static void put(X11Display *d, int x, int y, int width, int height)
 static DDisplayMode x11_mode(const DDisplay *display)
 {
     const X11Display *d = (const X11Display *)display;
-    return (DDisplayMode){d->width, d->height, d->image ? d->image->bytes_per_line : d->width * 4, 8, 16};
+    return (DDisplayMode){.width = d->width, .height = d->height,
+                          .stride = d->image ? d->image->bytes_per_line : d->width * 4,
+                          .cell_width = 8, .cell_height = 16};
 }
 
 static size_t x11_handles(DDisplay *display, int *handles, size_t capacity)
@@ -330,7 +332,8 @@ static void x11_close(DDisplay *display)
 }
 
 static const DDisplayOps x11_ops = {
-    x11_mode, x11_handles, x11_wait_ms, x11_next_event, x11_present, x11_report, x11_close,
+    .mode = x11_mode, .handles = x11_handles, .wait_ms = x11_wait_ms,
+    .next_event = x11_next_event, .present = x11_present, .report = x11_report, .close = x11_close,
 };
 
 DDisplay *d_display_x11_open(const char *spec, char **error)

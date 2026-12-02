@@ -77,7 +77,6 @@ enum {
     RENDER_OVERSCAN = 200,
     MAX_FORM_BOXES = 512,
     MAX_LINK_BOXES = 2048,
-    MAX_TEXT_BOXES = 16384,
     /* A press that moves less than this is a click, not a drag. Without it a
        link could not be activated without selecting a character of it. */
     DRAG_THRESHOLD_PX = 3,
@@ -177,14 +176,6 @@ typedef struct {
     GtkWidget *widget;
 } FormControl;
 
-/* A place in the page's text: which run, and how far into it. Runs arrive in
-   the order they were drawn, which for a reader page in normal flow is reading
-   order, so comparing two places is comparing this pair. */
-typedef struct {
-    size_t run;
-    size_t offset;
-} TextPoint;
-
 /* What the engine has said so far about the run in flight. The load happens
    on a worker thread and the status line belongs to the main one, so the two
    meet here instead of reaching into each other: the worker writes what the
@@ -257,11 +248,11 @@ struct App {
     size_t control_count;
     DLinkBox *link_boxes;
     size_t link_count;
-    DTextBox *text_boxes;
+    const DTextBox *text_boxes;
     size_t text_count;
     bool text_collected;
-    TextPoint selection_anchor;
-    TextPoint selection_focus;
+    DTextPoint selection_anchor;
+    DTextPoint selection_focus;
     bool has_selection;
     bool selecting;
     bool dragged;
@@ -1238,12 +1229,7 @@ static void ensure_text_boxes(App *app)
 {
     if (app->text_collected || !app->document) return;
     app->text_collected = true;
-    size_t count = d_page_text_boxes(app->document, NULL, 0);
-    if (count > MAX_TEXT_BOXES) count = MAX_TEXT_BOXES;
-    if (!count) return;
-    app->text_boxes = g_new0(DTextBox, count);
-    app->text_count = count;
-    d_page_text_boxes(app->document, app->text_boxes, count);
+    app->text_count = d_page_text_runs(app->document, &app->text_boxes);
 }
 
 static void clear_selection(App *app)
@@ -1253,16 +1239,9 @@ static void clear_selection(App *app)
     if (app->drawing_area) gtk_widget_queue_draw(app->drawing_area);
 }
 
-static int text_point_compare(TextPoint a, TextPoint b)
+static void selection_range(const App *app, DTextPoint *start, DTextPoint *end)
 {
-    if (a.run != b.run) return a.run < b.run ? -1 : 1;
-    if (a.offset != b.offset) return a.offset < b.offset ? -1 : 1;
-    return 0;
-}
-
-static void selection_range(const App *app, TextPoint *start, TextPoint *end)
-{
-    if (text_point_compare(app->selection_anchor, app->selection_focus) <= 0) {
+    if (d_text_point_compare(app->selection_anchor, app->selection_focus) <= 0) {
         *start = app->selection_anchor;
         *end = app->selection_focus;
     } else {
@@ -1271,36 +1250,11 @@ static void selection_range(const App *app, TextPoint *start, TextPoint *end)
     }
 }
 
-/* The nearest run to a point, not the one under it: a drag that wanders into
-   the margin or past the last line should keep selecting rather than stop
-   dead. Vertical distance dominates, because which line the pointer is on
-   matters more than how far along it the pointer has got. */
-static size_t nearest_text_run(const App *app, double x, double y)
-{
-    size_t best = 0;
-    long best_distance = LONG_MAX;
-    for (size_t i = 0; i < app->text_count; ++i) {
-        const DTextBox *box = &app->text_boxes[i];
-        long dy = 0;
-        if (y < box->y) dy = (long)(box->y - y);
-        else if (y > box->y + box->height) dy = (long)(y - (box->y + box->height));
-        long dx = 0;
-        if (x < box->x) dx = (long)(box->x - x);
-        else if (x > box->x + box->width) dx = (long)(x - (box->x + box->width));
-        long distance = dy * 4096 + dx;
-        if (distance < best_distance) {
-            best_distance = distance;
-            best = i;
-        }
-    }
-    return best;
-}
-
-static bool text_point_at(App *app, double x, double y, TextPoint *point)
+static bool text_point_at(App *app, double x, double y, DTextPoint *point)
 {
     ensure_text_boxes(app);
     if (!app->text_count) return false;
-    size_t best = nearest_text_run(app, x, y);
+    size_t best = d_text_nearest_run(app->text_boxes, app->text_count, x, y);
     point->run = best;
     point->offset = d_page_text_offset_at(
         app->document, best, (int)(x - app->text_boxes[best].x));
@@ -1312,43 +1266,15 @@ static size_t run_text_length(const App *app, size_t run)
     return run < app->text_count ? strlen(app->text_boxes[run].text) : 0;
 }
 
-/* Word boundaries the Latin way: runs of letters and digits, everything else
-   a separator. The reader's own scripts are covered, and a script that does
-   not put spaces between words is not served by any rule this simple -- there
-   a double click selects the run it landed in. */
-static bool word_character(unsigned char c)
+static void select_word_at(App *app, DTextPoint point)
 {
-    return g_ascii_isalnum(c) || c >= 0x80 || c == '\'' || c == '_';
-}
-
-static void select_word_at(App *app, TextPoint point)
-{
-    const char *text = app->text_boxes[point.run].text;
-    size_t length = strlen(text);
-    size_t start = point.offset > length ? length : point.offset;
-    size_t end = start;
-    while (start > 0 && word_character((unsigned char)text[start - 1])) --start;
-    while (end < length && word_character((unsigned char)text[end])) ++end;
-    if (start == end) {
-        start = 0;
-        end = length;
-    }
-    app->selection_anchor = (TextPoint){point.run, start};
-    app->selection_focus = (TextPoint){point.run, end};
+    d_text_word_range(app->text_boxes, point, &app->selection_anchor, &app->selection_focus);
     app->has_selection = true;
 }
 
-/* A triple click takes the block, which is the paragraph or list item the
-   layout put the run in -- the same identity that decides where a copied
-   selection breaks its lines. */
-static void select_block_at(App *app, TextPoint point)
+static void select_block_at(App *app, DTextPoint point)
 {
-    unsigned int block = app->text_boxes[point.run].block;
-    size_t first = point.run, last = point.run;
-    while (first > 0 && app->text_boxes[first - 1].block == block) --first;
-    while (last + 1 < app->text_count && app->text_boxes[last + 1].block == block) ++last;
-    app->selection_anchor = (TextPoint){first, 0};
-    app->selection_focus = (TextPoint){last, run_text_length(app, last)};
+    d_text_block_range(app->text_boxes, app->text_count, point, &app->selection_anchor, &app->selection_focus);
     app->has_selection = true;
 }
 
@@ -1356,50 +1282,24 @@ static void select_all_text(App *app)
 {
     ensure_text_boxes(app);
     if (!app->text_count) return;
-    app->selection_anchor = (TextPoint){0, 0};
-    app->selection_focus = (TextPoint){app->text_count - 1,
+    app->selection_anchor = (DTextPoint){0, 0};
+    app->selection_focus = (DTextPoint){app->text_count - 1,
                                        run_text_length(app, app->text_count - 1)};
     app->has_selection = true;
     gtk_widget_queue_draw(app->drawing_area);
 }
 
-/* The selected text, assembled from the runs it covers. Runs of one block are
-   one paragraph: a line that wrapped is joined with a space, because that
-   break was the layout's decision rather than the writer's. A change of block
-   is a real break -- one newline for a list item, a blank line between
-   paragraphs, which is what pasting somewhere else should look like. */
 static char *selection_text(const App *app)
 {
-    if (!app->has_selection || !app->text_count) return g_strdup("");
-    TextPoint start, end;
-    selection_range(app, &start, &end);
-    GString *out = g_string_new(NULL);
-    for (size_t i = start.run; i <= end.run && i < app->text_count; ++i) {
-        const DTextBox *box = &app->text_boxes[i];
-        size_t length = strlen(box->text);
-        size_t from = i == start.run ? start.offset : 0;
-        size_t to = i == end.run ? end.offset : length;
-        if (from > length) from = length;
-        if (to > length) to = length;
-        if (i > start.run) {
-            const DTextBox *previous = &app->text_boxes[i - 1];
-            bool spaced = out->len && out->str[out->len - 1] == ' ';
-            if (box->block != previous->block)
-                g_string_append(out, strcmp(box->block_tag, "li") == 0 ? "\n" : "\n\n");
-            else if (!spaced && (box->y != previous->y ||
-                                 box->x > previous->x + previous->width))
-                g_string_append_c(out, ' ');
-        }
-        if (to > from) g_string_append_len(out, box->text + from, (gssize)(to - from));
-    }
-    return g_string_free(out, FALSE);
+    if (!app->has_selection) return d_strdup("");
+    return d_text_selection_copy(app->text_boxes, app->text_count, app->selection_anchor, app->selection_focus);
 }
 
 static void copy_selection(App *app, bool primary)
 {
     char *text = selection_text(app);
     if (!text || !*text) {
-        g_free(text);
+        free(text);
         return;
     }
     GdkAtom target = primary ? GDK_SELECTION_PRIMARY : GDK_SELECTION_CLIPBOARD;
@@ -1410,7 +1310,7 @@ static void copy_selection(App *app, bool primary)
         set_status(app, message);
         g_free(message);
     }
-    g_free(text);
+    free(text);
 }
 
 /* The highlight is painted over the finished surface rather than into it: the
@@ -1421,9 +1321,9 @@ static void copy_selection(App *app, bool primary)
 static void draw_selection(App *app, cairo_t *cairo)
 {
     if (!app->has_selection || !app->text_count || !app->document) return;
-    TextPoint start, end;
+    DTextPoint start, end;
     selection_range(app, &start, &end);
-    if (text_point_compare(start, end) == 0) return;
+    if (d_text_point_compare(start, end) == 0) return;
     const char *theme = active_theme_id(app);
     if (strcmp(theme, "night") == 0) cairo_set_source_rgba(cairo, 0.47, 0.73, 0.81, 0.32);
     else if (strcmp(theme, "paper") == 0) cairo_set_source_rgba(cairo, 0.47, 0.33, 0.23, 0.26);
@@ -2393,7 +2293,7 @@ static gboolean reader_button_press(App *app, GtkWidget *widget, GdkEventButton 
     if (event->button != 1) return FALSE;
     int y = document_y(app, widget, event->y);
     if (event->type == GDK_2BUTTON_PRESS || event->type == GDK_3BUTTON_PRESS) {
-        TextPoint point;
+        DTextPoint point;
         if (!text_point_at(app, event->x, y, &point)) return FALSE;
         if (event->type == GDK_2BUTTON_PRESS) select_word_at(app, point);
         else select_block_at(app, point);
@@ -2414,7 +2314,7 @@ static gboolean reader_button_press(App *app, GtkWidget *widget, GdkEventButton 
     app->press_y = y;
     app->dragged = false;
     app->selecting = true;
-    TextPoint point;
+    DTextPoint point;
     if (text_point_at(app, event->x, y, &point)) {
         app->selection_anchor = point;
         app->selection_focus = point;
@@ -2447,7 +2347,7 @@ static gboolean reader_motion(App *app, GtkWidget *widget, GdkEventMotion *event
              ABS(y - app->press_y) > DRAG_THRESHOLD_PX))
             app->dragged = true;
         if (app->dragged) {
-            TextPoint point;
+            DTextPoint point;
             if (text_point_at(app, event->x, y, &point)) {
                 app->selection_focus = point;
                 app->has_selection = true;
@@ -2791,7 +2691,6 @@ static void build_document(App *app, const char *template)
     clear_controls(app);
     /* The runs belong to the document that is being replaced, and so does
        anything selected in them. */
-    g_free(app->text_boxes);
     app->text_boxes = NULL;
     app->text_count = 0;
     app->text_collected = false;
@@ -3369,7 +3268,6 @@ static void app_destroy(GtkWidget *widget, gpointer opaque)
     if (app->document) d_page_destroy(app->document);
     app->document = NULL;
     clear_controls(app);
-    g_free(app->text_boxes);
     app->text_boxes = NULL;
     app->text_count = 0;
     if (app->form_css_provider) {
@@ -4099,8 +3997,8 @@ static bool run_selection_self_test(void)
     app.text_boxes = boxes;
     app.text_count = sizeof boxes / sizeof boxes[0];
     app.has_selection = true;
-    app.selection_anchor = (TextPoint){0, 0};
-    app.selection_focus = (TextPoint){4, strlen(boxes[4].text)};
+    app.selection_anchor = (DTextPoint){0, 0};
+    app.selection_focus = (DTextPoint){4, strlen(boxes[4].text)};
     char *text = selection_text(&app);
     const char *expected =
         "The harbour was quiet that morning\n\n"
@@ -4111,24 +4009,24 @@ static bool run_selection_self_test(void)
         fprintf(stderr, "selection: joined as \"%s\"\n", text);
         ok = false;
     }
-    g_free(text);
+    free(text);
 
     /* Backwards is the same selection: a drag that ends above where it began
        selects what lies between, not nothing. */
-    app.selection_anchor = (TextPoint){1, 4};
-    app.selection_focus = (TextPoint){0, 4};
+    app.selection_anchor = (DTextPoint){1, 4};
+    app.selection_focus = (DTextPoint){0, 4};
     text = selection_text(&app);
     if (strcmp(text, "harbour was quiet that") != 0) {
         fprintf(stderr, "selection: dragged backwards gave \"%s\"\n", text);
         ok = false;
     }
-    g_free(text);
+    free(text);
 
     /* A point outside the text belongs to the nearest line rather than to
        nothing, or a drag into the margin would stop selecting. */
-    if (nearest_text_run(&app, 400, 22) != 1 ||
-        nearest_text_run(&app, -50, 105) != 3 ||
-        nearest_text_run(&app, 10, 9000) != 4) {
+    if (d_text_nearest_run(boxes, app.text_count, 400, 22) != 1 ||
+        d_text_nearest_run(boxes, app.text_count, -50, 105) != 3 ||
+        d_text_nearest_run(boxes, app.text_count, 10, 9000) != 4) {
         fprintf(stderr, "selection: a point off the text found the wrong line\n");
         ok = false;
     }

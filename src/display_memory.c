@@ -57,6 +57,7 @@ typedef struct {
     uint64_t sleep_until;
     bool busy;
     char *state;
+    char *clipboard;
     int pointer_x, pointer_y;
     bool quit_sent;
 } MemoryDisplay;
@@ -78,7 +79,8 @@ static bool allocate(MemoryDisplay *m, int width, int height)
 static DDisplayMode memory_mode(const DDisplay *display)
 {
     const MemoryDisplay *m = (const MemoryDisplay *)display;
-    return (DDisplayMode){m->width, m->height, m->stride, m->cell_width, m->cell_height};
+    return (DDisplayMode){.width = m->width, .height = m->height, .stride = m->stride,
+                          .cell_width = m->cell_width, .cell_height = m->cell_height};
 }
 
 static size_t memory_handles(DDisplay *display, int *handles, size_t capacity)
@@ -307,19 +309,35 @@ static void memory_report(DDisplay *display, bool busy, const char *state, const
     m->state = d_strdup(state ? state : "{}");
 }
 
+static char *memory_clipboard_get(DDisplay *display)
+{
+    const MemoryDisplay *m = (const MemoryDisplay *)display;
+    return m->clipboard ? d_strdup(m->clipboard) : NULL;
+}
+
+static bool memory_clipboard_set(DDisplay *display, const char *text)
+{
+    MemoryDisplay *m = (MemoryDisplay *)display;
+    free(m->clipboard);
+    m->clipboard = d_strdup(text);
+    return true;
+}
+
 static void memory_close(DDisplay *display)
 {
     MemoryDisplay *m = (MemoryDisplay *)display;
     free(m->device);
     free(m->script);
     free(m->state);
+    free(m->clipboard);
     dbuf_free(&m->send);
     free(m);
 }
 
 static const DDisplayOps memory_ops = {
-    memory_mode, memory_handles, memory_wait_ms, memory_next_event,
-    memory_present, memory_report, memory_close,
+    .mode = memory_mode, .handles = memory_handles, .wait_ms = memory_wait_ms,
+    .next_event = memory_next_event, .present = memory_present, .report = memory_report,
+    .close = memory_close, .clipboard_get = memory_clipboard_get, .clipboard_set = memory_clipboard_set,
 };
 
 DDisplay *d_display_memory_open(const char *spec, char **error)

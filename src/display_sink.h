@@ -16,6 +16,10 @@ typedef struct {
                     const DRenderRect *damage, size_t damage_count);
     void (*report)(DDisplay *display, bool busy, const char *state, const char *title);
     void (*close)(DDisplay *display);
+    void (*set_link_cursor)(DDisplay *display, bool over_link);
+    char *(*clipboard_get)(DDisplay *display);
+    bool (*clipboard_set)(DDisplay *display, const char *text);
+    DTextEditCommand (*edit_menu)(DDisplay *display, int x, int y, bool selected, bool has_text, bool editable);
 } DDisplayOps;
 
 /* Every sink's own struct starts with this. */

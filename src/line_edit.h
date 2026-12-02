@@ -6,7 +6,7 @@
    alike -- the same keys delete the same amount -- so it lives here, once,
    and the terminal and framebuffer shells both draw it their own way.
 
-   The cursor is a byte offset that is always on a character boundary. A
+   The cursor and selection anchor are byte offsets on character boundaries. A
    textarea is the same model holding newlines; the line operations below
    move within and between them. */
 
@@ -17,6 +17,7 @@
 typedef struct {
     DBuffer text;       /* always terminated */
     size_t cursor;      /* byte offset */
+    size_t anchor;
 } DLineEdit;
 
 /* Start with `initial` (NULL for empty) and the cursor at its end. */
@@ -32,6 +33,11 @@ static inline const char *d_line_edit_text(const DLineEdit *edit)
 
 void d_line_edit_insert(DLineEdit *edit, const char *bytes, size_t length);
 void d_line_edit_insert_codepoint(DLineEdit *edit, uint32_t codepoint);
+
+/* Move to a byte offset, optionally extending the selection from its anchor. */
+void d_line_edit_move(DLineEdit *edit, size_t offset, bool extend);
+void d_line_edit_step(DLineEdit *edit, bool right, bool extend);
+bool d_line_edit_selection(const DLineEdit *edit, size_t *start, size_t *end);
 
 void d_line_edit_backspace(DLineEdit *edit);
 void d_line_edit_delete(DLineEdit *edit);

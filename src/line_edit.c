@@ -6,13 +6,13 @@ void d_line_edit_init(DLineEdit *edit, const char *initial)
 {
     dbuf_init(&edit->text);
     dbuf_puts(&edit->text, initial ? initial : "");
-    edit->cursor = edit->text.length;
+    edit->cursor = edit->anchor = edit->text.length;
 }
 
 void d_line_edit_free(DLineEdit *edit)
 {
     dbuf_free(&edit->text);
-    edit->cursor = 0;
+    edit->cursor = edit->anchor = 0;
 }
 
 void d_line_edit_set(DLineEdit *edit, const char *text)
@@ -21,17 +21,12 @@ void d_line_edit_set(DLineEdit *edit, const char *text)
     d_line_edit_init(edit, text);
 }
 
-void d_line_edit_insert(DLineEdit *edit, const char *bytes, size_t length)
+bool d_line_edit_selection(const DLineEdit *edit, size_t *start, size_t *end)
 {
-    if (!length) return;
-    DBuffer *text = &edit->text;
-    size_t at = edit->cursor;
-    dbuf_reserve(text, length);
-    memmove(text->data + at + length, text->data + at, text->length - at);
-    memcpy(text->data + at, bytes, length);
-    text->length += length;
-    text->data[text->length] = '\0';
-    edit->cursor += length;
+    bool forward = edit->cursor >= edit->anchor;
+    *start = forward ? edit->anchor : edit->cursor;
+    *end = forward ? edit->cursor : edit->anchor;
+    return *start < *end;
 }
 
 size_t d_utf8_encode(uint32_t c, char out[4])
@@ -50,13 +45,6 @@ size_t d_utf8_encode(uint32_t c, char out[4])
         return 4;
     }
     return 0;
-}
-
-void d_line_edit_insert_codepoint(DLineEdit *edit, uint32_t codepoint)
-{
-    char bytes[4];
-    size_t length = d_utf8_encode(codepoint, bytes);
-    d_line_edit_insert(edit, bytes, length);
 }
 
 static size_t previous_char(const char *text, size_t at)
@@ -82,31 +70,75 @@ static void delete_range(DLineEdit *edit, size_t from, size_t to)
     memmove(text->data + from, text->data + to, text->length - to);
     text->length -= to - from;
     text->data[text->length] = '\0';
-    edit->cursor = from;
+    edit->cursor = edit->anchor = from;
+}
+
+static bool delete_selection(DLineEdit *edit)
+{
+    size_t start, end;
+    if (!d_line_edit_selection(edit, &start, &end)) return false;
+    delete_range(edit, start, end);
+    return true;
+}
+
+void d_line_edit_insert(DLineEdit *edit, const char *bytes, size_t length)
+{
+    if (!length) return;
+    delete_selection(edit);
+    DBuffer *text = &edit->text;
+    size_t at = edit->cursor;
+    dbuf_reserve(text, length);
+    memmove(text->data + at + length, text->data + at, text->length - at);
+    memcpy(text->data + at, bytes, length);
+    text->length += length;
+    text->data[text->length] = '\0';
+    edit->cursor = edit->anchor = at + length;
+}
+
+void d_line_edit_insert_codepoint(DLineEdit *edit, uint32_t codepoint)
+{
+    char bytes[4];
+    size_t length = d_utf8_encode(codepoint, bytes);
+    d_line_edit_insert(edit, bytes, length);
 }
 
 void d_line_edit_backspace(DLineEdit *edit)
 {
+    if (delete_selection(edit)) return;
     delete_range(edit, previous_char(d_line_edit_text(edit), edit->cursor), edit->cursor);
 }
 
 void d_line_edit_delete(DLineEdit *edit)
 {
+    if (delete_selection(edit)) return;
     delete_range(edit, edit->cursor, next_char(d_line_edit_text(edit), edit->text.length, edit->cursor));
 }
 
-void d_line_edit_left(DLineEdit *edit)
+void d_line_edit_move(DLineEdit *edit, size_t offset, bool extend)
 {
-    edit->cursor = previous_char(d_line_edit_text(edit), edit->cursor);
+    const char *text = d_line_edit_text(edit);
+    if (offset > edit->text.length) offset = edit->text.length;
+    while (offset && ((unsigned char)text[offset] & 0xc0) == 0x80) --offset;
+    edit->cursor = offset;
+    if (!extend) edit->anchor = offset;
 }
 
-void d_line_edit_right(DLineEdit *edit)
+void d_line_edit_step(DLineEdit *edit, bool right, bool extend)
 {
-    edit->cursor = next_char(d_line_edit_text(edit), edit->text.length, edit->cursor);
+    size_t start, end, offset;
+    if (!extend && d_line_edit_selection(edit, &start, &end))
+        offset = right ? end : start;
+    else {
+        const char *text = d_line_edit_text(edit);
+        offset = right ? next_char(text, edit->text.length, edit->cursor) : previous_char(text, edit->cursor);
+    }
+    d_line_edit_move(edit, offset, extend);
 }
 
-void d_line_edit_home(DLineEdit *edit) { edit->cursor = 0; }
-void d_line_edit_end(DLineEdit *edit) { edit->cursor = edit->text.length; }
+void d_line_edit_left(DLineEdit *edit) { d_line_edit_step(edit, false, false); }
+void d_line_edit_right(DLineEdit *edit) { d_line_edit_step(edit, true, false); }
+void d_line_edit_home(DLineEdit *edit) { d_line_edit_move(edit, 0, false); }
+void d_line_edit_end(DLineEdit *edit) { d_line_edit_move(edit, edit->text.length, false); }
 
 static size_t line_start(const char *text, size_t at)
 {
@@ -122,12 +154,12 @@ static size_t line_end(const char *text, size_t length, size_t at)
 
 void d_line_edit_line_home(DLineEdit *edit)
 {
-    edit->cursor = line_start(d_line_edit_text(edit), edit->cursor);
+    d_line_edit_move(edit, line_start(d_line_edit_text(edit), edit->cursor), false);
 }
 
 void d_line_edit_line_end(DLineEdit *edit)
 {
-    edit->cursor = line_end(d_line_edit_text(edit), edit->text.length, edit->cursor);
+    d_line_edit_move(edit, line_end(d_line_edit_text(edit), edit->text.length, edit->cursor), false);
 }
 
 /* Place the cursor `column` bytes into the line starting at `start`, backed
@@ -138,14 +170,14 @@ static void to_column(DLineEdit *edit, size_t start, size_t column)
     size_t end = line_end(text, edit->text.length, start);
     size_t at = start + column < end ? start + column : end;
     while (at > start && ((unsigned char)text[at] & 0xc0) == 0x80) --at;
-    edit->cursor = at;
+    d_line_edit_move(edit, at, false);
 }
 
 void d_line_edit_line_up(DLineEdit *edit)
 {
     const char *text = d_line_edit_text(edit);
     size_t start = line_start(text, edit->cursor);
-    if (!start) { edit->cursor = 0; return; }
+    if (!start) { d_line_edit_home(edit); return; }
     to_column(edit, line_start(text, start - 1), edit->cursor - start);
 }
 
@@ -154,17 +186,19 @@ void d_line_edit_line_down(DLineEdit *edit)
     const char *text = d_line_edit_text(edit);
     size_t start = line_start(text, edit->cursor);
     size_t end = line_end(text, edit->text.length, edit->cursor);
-    if (end >= edit->text.length) { edit->cursor = edit->text.length; return; }
+    if (end >= edit->text.length) { d_line_edit_end(edit); return; }
     to_column(edit, end + 1, edit->cursor - start);
 }
 
 void d_line_edit_kill_before(DLineEdit *edit)
 {
+    if (delete_selection(edit)) return;
     delete_range(edit, 0, edit->cursor);
 }
 
 void d_line_edit_delete_word(DLineEdit *edit)
 {
+    if (delete_selection(edit)) return;
     const char *text = d_line_edit_text(edit);
     size_t at = edit->cursor;
     while (at && text[at - 1] == ' ') --at;

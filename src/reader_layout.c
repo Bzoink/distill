@@ -49,7 +49,7 @@
 
 /* ---- values ------------------------------------------------------------- */
 
-typedef enum { U_NONE, U_AUTO, U_PX, U_EM, U_PERCENT, U_NUMBER } Unit;
+typedef enum { U_NONE, U_AUTO, U_PX, U_DEVICE_PX, U_EM, U_PERCENT, U_NUMBER } Unit;
 
 typedef struct {
     float value;
@@ -64,17 +64,9 @@ static inline int round_float(float value)
     return (int)lroundf(value);
 }
 
-/* A length in pixels: ems against the font size, percentages against
-   `base`, as the reference resolved them. */
-static int len_px(Len len, int font_size, int base)
+static int scale_px(float value, float scale)
 {
-    switch (len.unit) {
-    case U_PX: return (int)len.value;
-    case U_EM: return round_float(len.value * (float)font_size);
-    case U_PERCENT: return (int)((float)base * len.value / 100.0f);
-    case U_NUMBER: return (int)len.value;
-    default: return 0;
-    }
+    return scale == 1.0f ? (int)value : round_float(value * scale);
 }
 
 typedef enum {
@@ -100,6 +92,7 @@ struct Style {
     uint8_t visible, text_transform, background_repeat;
     int font_weight;
     int font_size;
+    float scale;
     Len line_height_css;           /* as specified, inherited as specified */
     int line_height;               /* computed, px */
     Len margin[4], padding[4];
@@ -118,6 +111,18 @@ struct Style {
     DRenderFont *font;
     Metrics metrics;
 };
+
+/* Ems and percentages resolve against sizes already in device pixels. */
+static int len_px(Len len, const Style *style, int base)
+{
+    switch (len.unit) {
+    case U_PX: return scale_px(len.value, style->scale);
+    case U_EM: return round_float(len.value * (float)style->font_size);
+    case U_PERCENT: return (int)((float)base * len.value / 100.0f);
+    case U_DEVICE_PX: case U_NUMBER: return (int)len.value;
+    default: return 0;
+    }
+}
 
 /* ---- the arena: everything a page allocates lives until the page goes ---- */
 
@@ -763,7 +768,7 @@ static int font_weight_value(const char *value, int parent)
     return number > 0 ? number : parent;
 }
 
-static int font_size_value(const char *value, int parent)
+static int font_size_value(const char *value, const Style *parent)
 {
     static const struct { const char *name; int numerator, denominator; } keywords[] = {
         {"xx-small", 3, 5}, {"x-small", 3, 4}, {"small", 8, 9}, {"medium", 1, 1},
@@ -771,13 +776,13 @@ static int font_size_value(const char *value, int parent)
     };
     for (size_t i = 0; i < sizeof(keywords) / sizeof(keywords[0]); ++i)
         if (word_is(value, keywords[i].name))
-            return DEFAULT_FONT_SIZE * keywords[i].numerator / keywords[i].denominator;
-    if (word_is(value, "smaller")) return (int)(parent / 1.2);
-    if (word_is(value, "larger")) return (int)(parent * 1.2);
+            return scale_px(DEFAULT_FONT_SIZE * keywords[i].numerator / keywords[i].denominator,
+                            parent->scale);
+    if (word_is(value, "smaller")) return (int)(parent->font_size / 1.2);
+    if (word_is(value, "larger")) return (int)(parent->font_size * 1.2);
     Len len;
-    if (!parse_len(value, &len)) return parent;
-    if (len.unit == U_PERCENT) return (int)((float)parent * len.value / 100.0f);
-    return len_px(len, parent, parent);
+    if (!parse_len(value, &len)) return parent->font_size;
+    return len_px(len, parent, parent->font_size);
 }
 
 static void apply_declaration(Style *style, const Style *parent, const char *name, const char *value)
@@ -864,7 +869,7 @@ static void apply_declaration(Style *style, const Style *parent, const char *nam
     } else if (!strcmp(name, "font-family")) {
         style->font_family = inherit ? parent->font_family : value;   /* copied by the caller */
     } else if (!strcmp(name, "font-size")) {
-        style->font_size = inherit ? parent->font_size : font_size_value(value, parent->font_size);
+        style->font_size = inherit ? parent->font_size : font_size_value(value, parent);
     } else if (!strcmp(name, "font-weight")) {
         style->font_weight = inherit ? parent->font_weight : font_weight_value(value, parent->font_weight);
     } else if (!strcmp(name, "font-style")) {
@@ -921,7 +926,7 @@ static void apply_declaration(Style *style, const Style *parent, const char *nam
         style->collapse = word_is(value, "collapse");
     } else if (!strcmp(name, "border-spacing")) {
         Len len;
-        if (parse_len(value, &len)) style->border_spacing = len_px(len, style->font_size, 0);
+        if (parse_len(value, &len)) style->border_spacing = len_px(len, style, 0);
     } else if (!strcmp(name, "visibility")) {
         style->visible = !(word_is(value, "hidden") || word_is(value, "collapse"));
     }
@@ -980,6 +985,7 @@ static Style *compute_style(Cascade *cascade, lxb_dom_element_t *element, const 
     style->collapse = parent->collapse;
     style->font_weight = parent->font_weight;
     style->font_size = parent->font_size;
+    style->scale = parent->scale;
     style->font_family = parent->font_family;
     style->line_height_css = parent->line_height_css;
     style->color = parent->color;
@@ -1074,7 +1080,7 @@ static Style *compute_style(Cascade *cascade, lxb_dom_element_t *element, const 
     for (int edge = 0; edge < 4; ++edge) {
         if (!style->border_color_set[edge]) style->border_color[edge] = style->color;
         style->border_width[edge] = style->border_solid[edge]
-            ? len_px(style->border_width_css[edge], style->font_size, 0) : 0;
+            ? len_px(style->border_width_css[edge], style, 0) : 0;
     }
     style->metrics = font_for(cascade, style);
     /* Line height from the font size this element ended with. */
@@ -1082,9 +1088,9 @@ static Style *compute_style(Cascade *cascade, lxb_dom_element_t *element, const 
     if (lh.unit == U_NONE || lh.unit == U_AUTO) style->line_height = style->metrics.height;
     else if (lh.unit == U_NUMBER) style->line_height = (int)nearbyintf(lh.value * (float)style->font_size);
     else {
-        style->line_height = len_px(lh, style->font_size, style->font_size);
-        /* An em or percentage becomes pixels and is inherited as such. */
-        style->line_height_css = (Len){(float)style->line_height, U_PX};
+        style->line_height = len_px(lh, style, style->font_size);
+        /* Absolute line heights are inherited in device pixels. */
+        style->line_height_css = (Len){(float)style->line_height, U_DEVICE_PX};
     }
     return style;
 }
@@ -1357,9 +1363,9 @@ static void calc_outlines(Box *box, int cb_width)
 {
     const Style *s = box->style;
     for (int edge = 0; edge < 4; ++edge) {
-        box->padding[edge] = len_px(s->padding[edge], s->font_size, cb_width);
+        box->padding[edge] = len_px(s->padding[edge], s, cb_width);
         box->border[edge] = s->border_width[edge];
-        box->margin[edge] = s->margin[edge].unit == U_AUTO ? 0 : len_px(s->margin[edge], s->font_size, cb_width);
+        box->margin[edge] = s->margin[edge].unit == U_AUTO ? 0 : len_px(s->margin[edge], s, cb_width);
     }
     box->margin_auto_left = s->margin[EDGE_LEFT].unit == U_AUTO;
     box->margin_auto_right = s->margin[EDGE_RIGHT].unit == U_AUTO;
@@ -1441,8 +1447,8 @@ static void image_size(Layout *layout, Box *box, int *width, int *height)
     *width = *height = 0;
     box->image = image_for(layout, box->element ? element_attr(box->element, "src") : NULL);
     if (!box->image) return;
-    *width = box->image->width;
-    *height = box->image->height;
+    *width = scale_px(box->image->width, box->style->scale);
+    *height = scale_px(box->image->height, box->style->scale);
     if (layout->width > 0 && *width > layout->width) {
         *height = (int)((double)*height * layout->width / *width);
         *width = layout->width;
@@ -1464,16 +1470,16 @@ static int layout_box(Layout *layout, Box *box, int x, int y, int cb, int depth)
     int width_value = 0;
     bool width_fixed = false;
     if (s->display != DISPLAY_CELL && s->width.unit != U_AUTO && s->width.unit != U_NONE) {
-        width_value = len_px(s->width, s->font_size, cb);
+        width_value = len_px(s->width, s, cb);
         if (s->display == DISPLAY_TABLE) width_value -= offset_width(box);
         width_fixed = true;
     }
     int render_width = width_fixed ? width_value - sizing_width(box) : cb - offset_width(box);
     int max_width = -1, min_width = -1;
     if (s->max_width.unit != U_NONE && s->max_width.unit != U_AUTO)
-        max_width = len_px(s->max_width, s->font_size, cb) - sizing_width(box);
+        max_width = len_px(s->max_width, s, cb) - sizing_width(box);
     if (s->min_width.unit != U_NONE && s->min_width.unit != U_AUTO)
-        min_width = len_px(s->min_width, s->font_size, cb) - sizing_width(box);
+        min_width = len_px(s->min_width, s, cb) - sizing_width(box);
 
     int ret = is_replaced(box) ? 0 : layout_content(layout, box, render_width, depth);
     if (width_fixed) ret = render_width;
@@ -1485,15 +1491,15 @@ static int layout_box(Layout *layout, Box *box, int x, int y, int cb, int depth)
     if (again && !is_replaced(box)) layout_content(layout, box, box->width, depth);
 
     if (s->height.unit == U_PX || s->height.unit == U_EM) {
-        box->height = len_px(s->height, s->font_size, 0) - sizing_height(box);
+        box->height = len_px(s->height, s, 0) - sizing_height(box);
     }
     if (s->min_height.unit == U_PX || s->min_height.unit == U_EM) {
-        int min = len_px(s->min_height, s->font_size, 0) - sizing_height(box);
+        int min = len_px(s->min_height, s, 0) - sizing_height(box);
         if (box->height < min) box->height = min;
     }
     if (box->height < 0) box->height = 0;
     if (s->max_height.unit == U_PX || s->max_height.unit == U_EM) {
-        int max = len_px(s->max_height, s->font_size, 0) - sizing_height(box);
+        int max = len_px(s->max_height, s, 0) - sizing_height(box);
         if (box->height > max) box->height = max;
     }
 /* The box's own place is settled after its content, as the reference settled
@@ -2266,7 +2272,8 @@ typedef struct {
     int scroll_y;
     int band_height;
     /* Collecting text runs instead of painting. */
-    struct TextRun { DTextBox box; DRenderFont *font; } *runs;
+    DTextBox *runs;
+    DRenderFont **run_fonts;
     size_t run_count, run_capacity;
     bool collecting;
 } Painter;
@@ -2306,20 +2313,23 @@ static void draw_text(Painter *p, const Box *owner, const char *text, const Styl
 {
     if (p->collecting) {
         if (!text || !*text || rect.width <= 0 || rect.height <= 0 || p->run_count >= TEXT_RUNS_MAX) return;
+        size_t previous_capacity = p->run_capacity;
         d_vec_reserve((void **)&p->runs, &p->run_capacity, p->run_count, sizeof(*p->runs), p->run_count + 1);
-        struct TextRun *run = &p->runs[p->run_count++];
+        if (p->run_capacity != previous_capacity)
+            p->run_fonts = d_xrealloc(p->run_fonts, p->run_capacity * sizeof(*p->run_fonts));
+        p->run_fonts[p->run_count] = style->font;
+        DTextBox *run = &p->runs[p->run_count++];
         memset(run, 0, sizeof(*run));
-        run->box.x = rect.x;
-        run->box.y = rect.y;
-        run->box.width = rect.width;
-        run->box.height = rect.height;
-        copy_utf8(run->box.text, sizeof(run->box.text), text);
+        run->x = rect.x;
+        run->y = rect.y;
+        run->width = rect.width;
+        run->height = rect.height;
+        copy_utf8(run->text, sizeof(run->text), text);
         const Box *block = run_block(owner);
         if (block) {
-            run->box.block = (unsigned)block->block_id;
-            copy_utf8(run->box.block_tag, sizeof(run->box.block_tag), block->tag);
+            run->block = (unsigned)block->block_id;
+            copy_utf8(run->block_tag, sizeof(run->block_tag), block->tag);
         }
-        run->font = style->font;
         return;
     }
     if (rect.y + rect.height < p->scroll_y || rect.y > p->scroll_y + p->band_height) return;
@@ -2336,10 +2346,10 @@ static void draw_background(Layout *layout, Painter *p, const Box *box, Rect rec
         const DImage *image = image_for(layout, s->background_image);
         if (image) {
             int w = s->background_size[0].unit == U_AUTO ? image->width
-                    : len_px(s->background_size[0], s->font_size, rect.width);
+                    : len_px(s->background_size[0], s, rect.width);
             int h = s->background_size[1].unit == U_AUTO
                     ? (s->background_size[0].unit == U_AUTO ? image->height : image->height * w / image->width)
-                    : len_px(s->background_size[1], s->font_size, rect.height);
+                    : len_px(s->background_size[1], s, rect.height);
             d_render_set_clip(p->renderer, on_surface(p, rect));
             d_render_draw_image(p->renderer, on_surface(p, (Rect){rect.x, rect.y, w, h}),
                                 image->pixels, image->width, image->height);
@@ -2508,6 +2518,12 @@ static void collect_style_text(Sheet *sheet, Arena *arena, lxb_dom_node_t *node,
 
 DPage *d_page_create(const char *html, int width, int surface_height, const char *font_dir)
 {
+    return d_page_create_scaled(html, width, surface_height, font_dir, 1.0f);
+}
+
+DPage *d_page_create_scaled(const char *html, int width, int surface_height,
+                            const char *font_dir, float scale)
+{
     if (!html || width <= 0 || surface_height <= 0) return NULL;
     DPage *page = d_xcalloc(1, sizeof(*page));
     page->renderer = d_render_create(width, surface_height, font_dir);
@@ -2532,12 +2548,13 @@ DPage *d_page_create(const char *html, int width, int surface_height, const char
     Style *initial = arena_alloc(&layout->cascade.arena, sizeof(*initial));
     initial->display = DISPLAY_BLOCK;
     initial->visible = true;
-    initial->font_size = DEFAULT_FONT_SIZE;
+    initial->scale = scale;
+    initial->font_size = scale_px(DEFAULT_FONT_SIZE, scale);
     initial->font_weight = 400;
     initial->font_family = DEFAULT_FONT_FAMILY;
     initial->color = (DRenderColor){0, 0, 0, 255};
     initial->line_height_css = LEN_NONE;
-    initial->border_spacing = 2;
+    initial->border_spacing = scale_px(2, scale);
     Box holder = {0};
     holder.style = initial;
     build_element(layout, &holder, root_element, 0);
@@ -2561,6 +2578,7 @@ void d_page_destroy(DPage *page)
     if (!page) return;
     if (page->layout.root) free_fragments(page->layout.root, 0);
     free(page->runs.runs);
+    free(page->runs.run_fonts);
     free_images(&page->layout);
     free(page->layout.cascade.sheet.rules);
     free(page->layout.cascade.sheet.variables);
@@ -2583,7 +2601,7 @@ int d_page_paint(DPage *page, int scroll_y)
     if (!page || !page->layout.root) return 0;
     if (scroll_y < 0) scroll_y = 0;
     d_render_clear(page->renderer);
-    Painter painter = {page->renderer, scroll_y, page->surface_height, NULL, 0, 0, false};
+    Painter painter = {.renderer = page->renderer, .scroll_y = scroll_y, .band_height = page->surface_height};
     paint_box(&page->layout, &painter, page->layout.root, 0);
     return 1;
 }
@@ -2624,16 +2642,26 @@ static void collect_runs(DPage *page)
 {
     if (page->runs_collected || !page->layout.root) return;
     page->runs_collected = true;
-    page->runs = (Painter){page->renderer, 0, page->layout.content_height, NULL, 0, 0, true};
+    page->runs = (Painter){.renderer = page->renderer, .band_height = page->layout.content_height,
+                           .collecting = true};
     paint_box(&page->layout, &page->runs, page->layout.root, 0);
+}
+
+size_t d_page_text_runs(DPage *page, const DTextBox **boxes)
+{
+    *boxes = NULL;
+    if (!page) return 0;
+    collect_runs(page);
+    *boxes = page->runs.runs;
+    return page->runs.run_count;
 }
 
 size_t d_page_text_boxes(DPage *page, DTextBox *boxes, size_t capacity)
 {
-    if (!page) return 0;
-    collect_runs(page);
-    size_t count = page->runs.run_count;
-    for (size_t i = 0; boxes && i < count && i < capacity; ++i) boxes[i] = page->runs.runs[i].box;
+    const DTextBox *runs;
+    size_t count = d_page_text_runs(page, &runs);
+    size_t copied = count < capacity ? count : capacity;
+    if (boxes && copied) memcpy(boxes, runs, copied * sizeof(*boxes));
     return count;
 }
 
@@ -2642,7 +2670,7 @@ size_t d_page_text_offset_at(DPage *page, size_t index, int x)
     if (!page) return 0;
     collect_runs(page);
     if (index >= page->runs.run_count) return 0;
-    return d_render_text_offset_at(page->runs.runs[index].font, page->runs.runs[index].box.text, x);
+    return d_render_text_offset_at(page->runs.run_fonts[index], page->runs.runs[index].text, x);
 }
 
 int d_page_text_x_at(DPage *page, size_t index, size_t offset)
@@ -2650,7 +2678,89 @@ int d_page_text_x_at(DPage *page, size_t index, size_t offset)
     if (!page) return 0;
     collect_runs(page);
     if (index >= page->runs.run_count) return 0;
-    return d_render_text_x_at(page->runs.runs[index].font, page->runs.runs[index].box.text, offset);
+    return d_render_text_x_at(page->runs.run_fonts[index], page->runs.runs[index].text, offset);
+}
+
+int d_text_point_compare(DTextPoint a, DTextPoint b)
+{
+    if (a.run != b.run) return a.run < b.run ? -1 : 1;
+    if (a.offset != b.offset) return a.offset < b.offset ? -1 : 1;
+    return 0;
+}
+
+size_t d_text_nearest_run(const DTextBox *boxes, size_t count, double x, double y)
+{
+    size_t best = 0;
+    double best_y = HUGE_VAL, best_x = HUGE_VAL;
+    for (size_t i = 0; i < count; ++i) {
+        const DTextBox *box = &boxes[i];
+        double right = (double)box->x + box->width, bottom = (double)box->y + box->height;
+        double dy = y < box->y ? box->y - y : y > bottom ? y - bottom : 0;
+        double dx = x < box->x ? box->x - x : x > right ? x - right : 0;
+        if (dy < best_y || (dy == best_y && dx < best_x)) {
+            best = i;
+            best_y = dy;
+            best_x = dx;
+        }
+    }
+    return best;
+}
+
+static bool word_character(unsigned char c)
+{
+    return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+           c >= 0x80 || c == '\'' || c == '_';
+}
+
+void d_text_word_range(const DTextBox *boxes, DTextPoint point, DTextPoint *start, DTextPoint *end)
+{
+    const char *text = boxes[point.run].text;
+    size_t length = strlen(text);
+    size_t from = point.offset < length ? point.offset : length, to = from;
+    while (from && word_character((unsigned char)text[from - 1])) --from;
+    while (to < length && word_character((unsigned char)text[to])) ++to;
+    if (from == to) { from = 0; to = length; }
+    *start = (DTextPoint){point.run, from};
+    *end = (DTextPoint){point.run, to};
+}
+
+void d_text_block_range(const DTextBox *boxes, size_t count, DTextPoint point,
+                        DTextPoint *start, DTextPoint *end)
+{
+    unsigned int block = boxes[point.run].block;
+    size_t first = point.run, last = point.run;
+    while (first && boxes[first - 1].block == block) --first;
+    while (last + 1 < count && boxes[last + 1].block == block) ++last;
+    *start = (DTextPoint){first, 0};
+    *end = (DTextPoint){last, strlen(boxes[last].text)};
+}
+
+char *d_text_selection_copy(const DTextBox *boxes, size_t count, DTextPoint a, DTextPoint b)
+{
+    int order = d_text_point_compare(a, b);
+    if (!order) return d_strdup("");
+    DTextPoint start = order < 0 ? a : b, end = order < 0 ? b : a;
+    if (end.run >= count) return d_strdup("");
+    DBuffer out = {0};
+    for (size_t i = start.run; i <= end.run; ++i) {
+        const DTextBox *box = &boxes[i];
+        size_t length = strlen(box->text);
+        size_t from = i == start.run ? start.offset : 0;
+        size_t to = i == end.run ? end.offset : length;
+        if (from > length) from = length;
+        if (to > length) to = length;
+        if (i > start.run) {
+            /* Join soft wraps and keep paragraph and list-item breaks. */
+            const DTextBox *previous = &boxes[i - 1];
+            bool spaced = out.length && out.data[out.length - 1] == ' ';
+            if (box->block != previous->block)
+                dbuf_puts(&out, strcmp(box->block_tag, "li") == 0 ? "\n" : "\n\n");
+            else if (!spaced && (box->y != previous->y || box->x > previous->x + previous->width))
+                dbuf_append(&out, " ", 1);
+        }
+        if (to > from) dbuf_append(&out, box->text + from, to - from);
+    }
+    return dbuf_take(&out);
 }
 
 /* ---- what the shells ask of a laid-out page ----------------------------- */

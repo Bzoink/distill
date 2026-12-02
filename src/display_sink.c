@@ -35,6 +35,28 @@ void d_display_report(DDisplay *display, bool busy, const char *state, const cha
     if (display->ops->report) display->ops->report(display, busy, state, title);
 }
 
+void d_display_set_link_cursor(DDisplay *display, bool over_link)
+{
+    if (display->ops->set_link_cursor) display->ops->set_link_cursor(display, over_link);
+}
+
+char *d_display_clipboard_get(DDisplay *display)
+{
+    return display->ops->clipboard_get ? display->ops->clipboard_get(display) : NULL;
+}
+
+bool d_display_clipboard_set(DDisplay *display, const char *text)
+{
+    return display->ops->clipboard_set && display->ops->clipboard_set(display, text);
+}
+
+DTextEditCommand d_display_edit_menu(DDisplay *display, int x, int y, bool selected, bool has_text,
+                                     bool editable)
+{
+    return display->ops->edit_menu ? display->ops->edit_menu(display, x, y, selected, has_text, editable)
+                                   : D_EDIT_NONE;
+}
+
 void d_display_close(DDisplay *display)
 {
     if (display) display->ops->close(display);

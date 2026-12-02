@@ -42,7 +42,7 @@
 #define DOWNLOAD_SCHEME "distill-download:"
 #define OPEN_SCHEME "distill-open:"
 
-enum { BUTTONS_MAX = 48, EXTERNALS_MAX = 16, HANDLES_MAX = 16 };
+enum { BUTTONS_MAX = 48, EXTERNALS_MAX = 16, HANDLES_MAX = 16, SELECTION_SCROLL_MS = 40 };
 
 /* ---- state ---------------------------------------------------------------- */
 
@@ -151,19 +151,28 @@ typedef struct {
 } Font;
 
 typedef enum { TRANSFER_AUDIO, TRANSFER_DOWNLOAD, TRANSFER_IMAGE } TransferKind;
-typedef enum { DRAG_NONE, DRAG_SCROLLBAR, DRAG_SEEK } Drag;
+typedef enum { DRAG_NONE, DRAG_SCROLLBAR, DRAG_SEEK, DRAG_ADDRESS, DRAG_PAGE } Drag;
+
+typedef struct {
+    DTextPoint anchor, focus;
+    int press_x, press_y;
+    unsigned clicks;
+    uint64_t scroll_at;
+    bool dragged;
+} PageSelection;
 
 static struct {
     DDisplay *display;
     DDisplayMode mode;
     DRenderContext *screen;
-    int screen_width, screen_height;
+    int screen_width, screen_height, screen_dpi;
     const char *font_dir;
     Font ui, bold, symbol, control, control_bold;
     int ui_px, control_px;
     int bar_height, status_height, transport_height, scrollbar_width;
 
     Page page;
+    PageSelection selection;
     bool has_page;
     DAppHistory history;
     char *theme;
@@ -176,6 +185,8 @@ static struct {
     char prompt_label[64];
     DLineEdit prompt_edit;
     char *prompt_url;
+    DRenderRect address_inner;
+    int address_scroll, address_drag_x;
     /* A text control with focus is being edited in place. */
     bool editing;
     DLineEdit field;
@@ -205,6 +216,7 @@ static struct {
     int drag_offset;
     DRenderRect seek_track;
     int pointer_x, pointer_y;
+    bool pointer_present;
     bool dirty, page_dirty, suspended, quit;
 } fb;
 
@@ -369,20 +381,28 @@ static int surface_height(void)
     return height > 1 ? height : 1;
 }
 
+static float display_scale(void)
+{
+    return fb.mode.dpi ? (float)fb.mode.dpi / D_DISPLAY_BASE_DPI : 1.0f;
+}
+
 static int line_step(void)
 {
     int px = fb.page.body_px > 0 ? fb.page.body_px : 18;
-    return px * 3 / 2;
+    return (int)lroundf(px * display_scale()) * 3 / 2;
 }
 
 static void metrics_for_mode(void)
 {
-    int px = fb.mode.height / 56;
-    fb.ui_px = px < 13 ? 13 : px > 28 ? 28 : px;
+    float scale = display_scale();
+    int px = (int)(fb.mode.height / scale) / 56;
+    int logical_px = px < 13 ? 13 : px > 28 ? 28 : px;
+    fb.ui_px = (int)lroundf(logical_px * scale);
     fb.bar_height = fb.ui_px * 12 / 5;
     fb.status_height = fb.ui_px * 9 / 5;
     fb.transport_height = fb.ui_px * 11 / 5;
-    fb.scrollbar_width = fb.ui_px / 2 > 8 ? fb.ui_px / 2 : 8;
+    int min_scrollbar = (int)lroundf(8 * scale);
+    fb.scrollbar_width = fb.ui_px / 2 > min_scrollbar ? fb.ui_px / 2 : min_scrollbar;
 }
 
 /* ---- the page ------------------------------------------------------------- */
@@ -418,6 +438,18 @@ static void reveal(int y, int height)
     int view = view_height(), margin = line_step();
     if (y < fb.page.scroll) scroll_to(y - margin);
     else if (y + height > fb.page.scroll + view) scroll_to(y + height - view + margin);
+}
+
+static bool page_text_selected(void)
+{
+    return d_text_point_compare(fb.selection.anchor, fb.selection.focus) != 0;
+}
+
+static void clear_page_selection(void)
+{
+    if (page_text_selected()) fb.dirty = true;
+    fb.selection = (PageSelection){0};
+    if (fb.drag == DRAG_PAGE) fb.drag = DRAG_NONE;
 }
 
 static char *unescape_title(const char *text, size_t length)
@@ -524,8 +556,9 @@ static void build_focus(Page *page)
 static bool layout_page(Page *page)
 {
     int width = fb.mode.width, height = surface_height();
-    DPage *doc = d_page_create(page->html, width, height, fb.font_dir);
+    DPage *doc = d_page_create_scaled(page->html, width, height, fb.font_dir, display_scale());
     if (!doc) return false;
+    clear_page_selection();
     int old_height = page->height;
     bool had_focus = page->focus >= 0 && (size_t)page->focus < page->focus_count;
     Focus kept = had_focus ? page->focusables[page->focus] : (Focus){0};
@@ -587,6 +620,7 @@ static bool show_page_file(const char *url, const char *template_path)
     char *html = d_read_file(template_path, NULL);
     if (!html) return false;
     stop_editing();
+    clear_page_selection();
     page_free(&fb.page);
     fb.page.url = d_strdup(url);
     fb.page.html = html;
@@ -990,6 +1024,8 @@ static char *suggested_path(const char *url, const char *fallback, const char *e
 
 static void prompt_open(PromptKind kind, const char *label, const char *initial)
 {
+    if (fb.drag == DRAG_ADDRESS) fb.drag = DRAG_NONE;
+    fb.address_scroll = 0;
     fb.prompt = kind;
     snprintf(fb.prompt_label, sizeof(fb.prompt_label), "%s", label);
     d_line_edit_free(&fb.prompt_edit);
@@ -999,6 +1035,7 @@ static void prompt_open(PromptKind kind, const char *label, const char *initial)
 
 static void prompt_close(void)
 {
+    if (fb.drag == DRAG_ADDRESS) fb.drag = DRAG_NONE;
     fb.prompt = PROMPT_NONE;
     d_line_edit_free(&fb.prompt_edit);
     free(fb.prompt_url);
@@ -1736,7 +1773,7 @@ static void paint_page_layer(void)
     Page *page = &fb.page;
     if (!page->doc) return;
     const Palette *p = palette();
-    make_control_fonts(page->body_px);
+    make_control_fonts((int)lroundf(page->body_px * display_scale()));
     d_page_paint(page->doc, page->scroll);
     DRenderContext *context = d_page_context(page->doc);
     int bottom = page->height - page->scroll;
@@ -1748,6 +1785,28 @@ static void paint_page_layer(void)
                         2, p->link);
     }
     fb.page_dirty = false;
+}
+
+static void draw_page_selection(void)
+{
+    int order = d_text_point_compare(fb.selection.anchor, fb.selection.focus);
+    if (!order) return;
+    DTextPoint start = order < 0 ? fb.selection.anchor : fb.selection.focus;
+    DTextPoint end = order < 0 ? fb.selection.focus : fb.selection.anchor;
+    const DTextBox *boxes;
+    if (end.run >= d_page_text_runs(fb.page.doc, &boxes)) return;
+    int top = view_top(), height = view_height();
+    DRenderColor highlight = with_alpha(palette()->link, 75);
+    d_render_set_clip(fb.screen, (DRenderRect){0, top, fb.mode.width, height});
+    for (size_t i = start.run; i <= end.run; ++i) {
+        const DTextBox *box = &boxes[i];
+        int y = box->y - fb.page.scroll;
+        if (y >= height || y + box->height <= 0) continue;
+        int from = i == start.run ? d_page_text_x_at(fb.page.doc, i, start.offset) : 0;
+        int to = i == end.run ? d_page_text_x_at(fb.page.doc, i, end.offset) : box->width;
+        if (to > from) fill(fb.screen, box->x + from, top + y, to - from, box->height, highlight);
+    }
+    d_render_del_clip(fb.screen);
 }
 
 static void draw_scrollbar(void)
@@ -1850,6 +1909,33 @@ static DRenderRect draw_menu_button(int x, int middle, MenuId menu)
     return rect;
 }
 
+static void draw_address_edit(DRenderRect inner, int middle, const Palette *p)
+{
+    DLineEdit *edit = &fb.prompt_edit;
+    const char *text = d_line_edit_text(edit);
+    int caret = d_render_text_x_at(fb.ui.font, text, edit->cursor);
+    int available = inner.width - 2;
+    int last_scroll = text_width(&fb.ui, text) - available;
+    if (fb.address_scroll > last_scroll) fb.address_scroll = last_scroll > 0 ? last_scroll : 0;
+    if (caret < fb.address_scroll) fb.address_scroll = caret;
+    if (caret > fb.address_scroll + available) fb.address_scroll = caret - available;
+    int x = inner.x - fb.address_scroll;
+    int top = middle - fb.ui.metrics.height / 2;
+    draw_text(fb.screen, &fb.ui, x, middle, text, p->text);
+    size_t start, end;
+    if (d_line_edit_selection(edit, &start, &end)) {
+        int left = x + d_render_text_x_at(fb.ui.font, text, start);
+        int right = x + d_render_text_x_at(fb.ui.font, text, end);
+        DRenderRect selection = {left, top, right - left, fb.ui.metrics.height};
+        fill(fb.screen, selection.x, selection.y, selection.width, selection.height, p->link);
+        d_render_set_clip(fb.screen, selection);
+        draw_text(fb.screen, &fb.ui, x, middle, text, p->main_bg);
+        d_render_del_clip(fb.screen);
+    } else {
+        fill(fb.screen, x + caret, top, 2, fb.ui.metrics.height, p->text);
+    }
+}
+
 static void draw_top_bar(void)
 {
     const Palette *p = palette();
@@ -1869,6 +1955,7 @@ static void draw_top_bar(void)
     fb.sections_button = draw_menu_button(right - 2 * side - pad / 2, middle, MENU_SECTIONS);
     fb.settings_button = draw_menu_button(right - side, middle, MENU_SETTINGS);
 
+    fb.address_inner = (DRenderRect){0};
     if (field_w > fb.ui_px * 4) {
         int field_h = height - fb.ui_px * 2 / 3;
         DRenderRect field = {field_x, middle - field_h / 2, field_w, field_h};
@@ -1876,14 +1963,10 @@ static void draw_top_bar(void)
         fill(fb.screen, field.x, field.y, field.width, field.height, p->main_bg);
         d_render_stroke(fb.screen, field, editing ? 2 : 1, editing ? p->link : p->border);
         DRenderRect inner = {field.x + pad, field.y, field.width - 2 * pad, field.height};
+        fb.address_inner = inner;
         d_render_set_clip(fb.screen, inner);
-        if (editing) {
-            const char *text = d_line_edit_text(&fb.prompt_edit);
-            int caret = fb.ui.font ? d_render_text_x_at(fb.ui.font, text, fb.prompt_edit.cursor) : 0;
-            int shift = caret > inner.width - 2 ? caret - (inner.width - 2) : 0;
-            draw_text(fb.screen, &fb.ui, inner.x - shift, middle, text, p->text);
-            fill(fb.screen, inner.x - shift + caret, middle - fb.ui.metrics.height / 2, 2, fb.ui.metrics.height, p->text);
-        } else {
+        if (editing) draw_address_edit(inner, middle, p);
+        else {
             const char *url = fb.has_page && fb.page.url ? fb.page.url : "";
             draw_text(fb.screen, &fb.ui, inner.x, middle, *url ? url : "Type an address or a search (o)",
                       *url ? p->text : p->muted);
@@ -1964,6 +2047,34 @@ static void draw_transport(void)
     fill(fb.screen, x, middle - 1, (int)(track_w * fraction), 3, p->link);
     d_render_disc(fb.screen, x + track_w * fraction, middle + 0.5, fb.ui_px / 3.0, p->link);
     add_button(fb.seek_track, ACTION_SEEK, 0);
+}
+
+/* The link under a screen point, into `href`; false when there is none. */
+static bool link_at(int x, int y, char *href, size_t capacity)
+{
+    href[0] = '\0';
+    if (!fb.has_page || !fb.page.doc || fb.viewer.active) return false;
+    if (x < 0 || x >= fb.mode.width || y < view_top() || y >= view_top() + view_height()) return false;
+    return d_page_link_at(fb.page.doc, x, y - view_top() + fb.page.scroll, href, capacity);
+}
+
+static void update_link_hover(void)
+{
+    char href[sizeof(fb.hover)] = "";
+    int x = fb.pointer_x, y = fb.pointer_y;
+    if (fb.pointer_present && fb.drag == DRAG_NONE && !fb.help && !fb.popup_open &&
+        fb.menu[0].id == MENU_NONE) {
+        bool over_button = false;
+        for (size_t i = 0; i < fb.button_count; ++i) {
+            if (inside(fb.buttons[i].rect, x, y)) { over_button = true; break; }
+        }
+        if (!over_button) link_at(x, y, href, sizeof(href));
+    }
+    d_display_set_link_cursor(fb.display, href[0] != '\0');
+    if (strcmp(href, fb.hover)) {
+        snprintf(fb.hover, sizeof(fb.hover), "%s", href);
+        fb.dirty = true;
+    }
 }
 
 static void draw_status(void)
@@ -2243,13 +2354,15 @@ static void draw_help(void)
 
 static void ensure_screen(void)
 {
-    if (fb.screen && fb.screen_width == fb.mode.width && fb.screen_height == fb.mode.height) return;
+    if (fb.screen && fb.screen_width == fb.mode.width && fb.screen_height == fb.mode.height &&
+        fb.screen_dpi == fb.mode.dpi) return;
     font_free(&fb.ui); font_free(&fb.bold); font_free(&fb.symbol);
     font_free(&fb.control); font_free(&fb.control_bold);
     if (fb.screen) d_render_destroy(fb.screen);
     fb.screen = d_render_create(fb.mode.width, fb.mode.height, fb.font_dir);
     fb.screen_width = fb.mode.width;
     fb.screen_height = fb.mode.height;
+    fb.screen_dpi = fb.mode.dpi;
     metrics_for_mode();
     make_fonts();
 }
@@ -2278,6 +2391,7 @@ static void render(void)
             if (pixels.height > view_height()) pixels.height = view_height();
             d_render_blit(fb.screen, 0, top, &pixels);
         }
+        draw_page_selection();
         draw_scrollbar();
     } else {
         fill(fb.screen, 0, top, fb.mode.width, view_height(), p->page_bg);
@@ -2286,6 +2400,7 @@ static void render(void)
     }
     draw_top_bar();
     draw_transport();
+    update_link_hover();
     draw_status();
     draw_popup();
     draw_menus();
@@ -2513,11 +2628,77 @@ static void prompt_commit(void)
     }
 }
 
+static void paste_address(DLineEdit *edit)
+{
+    char *text = d_display_clipboard_get(fb.display);
+    if (!text) return;
+    char *end = text;
+    bool space = false;
+    for (const char *p = text; *p; ++p) {
+        unsigned char c = (unsigned char)*p;
+        if (c == '\r' || c == '\n' || c == '\t') {
+            space = end > text && end[-1] != ' ';
+        } else if (c >= ' ' && c != 0x7f) {
+            if (space && c != ' ') *end++ = ' ';
+            *end++ = *p;
+            space = false;
+        }
+    }
+    d_line_edit_insert(edit, text, (size_t)(end - text));
+    free(text);
+}
+
+static void address_command(DTextEditCommand command)
+{
+    DLineEdit *edit = &fb.prompt_edit;
+    switch (command) {
+    case D_EDIT_SELECT_ALL:
+        d_line_edit_home(edit);
+        d_line_edit_move(edit, edit->text.length, true);
+        break;
+    case D_EDIT_COPY: case D_EDIT_CUT: {
+        size_t start, end;
+        if (!d_line_edit_selection(edit, &start, &end)) return;
+        char *text = d_strndup(d_line_edit_text(edit) + start, end - start);
+        bool copied = d_display_clipboard_set(fb.display, text);
+        free(text);
+        if (copied && command == D_EDIT_CUT) d_line_edit_delete(edit);
+        break;
+    }
+    case D_EDIT_PASTE: paste_address(edit); break;
+    case D_EDIT_DELETE: d_line_edit_delete(edit); break;
+    case D_EDIT_NONE: return;
+    }
+    fb.dirty = true;
+}
+
+static void address_key(const DEvent *event)
+{
+    DLineEdit *edit = &fb.prompt_edit;
+    bool shift = (event->mods & D_MOD_SHIFT) != 0;
+    if (event->mods & D_MOD_ALT) return;
+    if (is_ctrl(event, 'a') || is_ctrl(event, 'l') || event->key == D_KEY_F1 + 5)
+        address_command(D_EDIT_SELECT_ALL);
+    else if (is_ctrl(event, 'c') || (event->key == D_KEY_INSERT && event->mods == D_MOD_CTRL))
+        address_command(D_EDIT_COPY);
+    else if (is_ctrl(event, 'x') || (event->key == D_KEY_DELETE && event->mods == D_MOD_SHIFT))
+        address_command(D_EDIT_CUT);
+    else if (is_ctrl(event, 'v') || (event->key == D_KEY_INSERT && event->mods == D_MOD_SHIFT))
+        address_command(D_EDIT_PASTE);
+    else if (event->key == D_KEY_LEFT || event->key == D_KEY_RIGHT)
+        d_line_edit_step(edit, event->key == D_KEY_RIGHT, shift);
+    else if (event->key == D_KEY_HOME || event->key == D_KEY_END)
+        d_line_edit_move(edit, event->key == D_KEY_END ? edit->text.length : 0, shift);
+    else
+        edit_key(edit, event, false);
+}
+
 static void prompt_key(const DEvent *event)
 {
     fb.dirty = true;
     if (event->key == D_KEY_ESCAPE) prompt_close();
     else if (event->key == D_KEY_ENTER) prompt_commit();
+    else if (fb.prompt == PROMPT_ADDRESS) address_key(event);
     else edit_key(&fb.prompt_edit, event, false);
 }
 
@@ -2642,6 +2823,23 @@ static void open_address(bool keep)
     prompt_open(PROMPT_ADDRESS, "Go to: ", keep && fb.has_page && fb.page.url ? fb.page.url : "");
 }
 
+static void page_selection_command(DTextEditCommand command)
+{
+    if (command != D_EDIT_SELECT_ALL && command != D_EDIT_COPY) return;
+    const DTextBox *boxes;
+    size_t count = d_page_text_runs(fb.page.doc, &boxes);
+    if (!count) return;
+    if (command == D_EDIT_SELECT_ALL) {
+        clear_page_selection();
+        fb.selection.focus = (DTextPoint){count - 1, strlen(boxes[count - 1].text)};
+        fb.dirty = true;
+    } else if (page_text_selected()) {
+        char *text = d_text_selection_copy(boxes, count, fb.selection.anchor, fb.selection.focus);
+        if (*text && d_display_clipboard_set(fb.display, text)) set_status("Copied selection");
+        free(text);
+    }
+}
+
 static void page_key(const DEvent *event)
 {
     int page = view_height() - line_step() > line_step() ? view_height() - line_step() : line_step();
@@ -2654,6 +2852,11 @@ static void page_key(const DEvent *event)
         } else if (event->key == D_KEY_RIGHT) {
             go_forward();
         }
+        return;
+    }
+    if (!fb.editing && is_ctrl(event, 'a')) { page_selection_command(D_EDIT_SELECT_ALL); return; }
+    if (!fb.editing && (is_ctrl(event, 'c') || (event->key == D_KEY_INSERT && event->mods == D_MOD_CTRL))) {
+        page_selection_command(D_EDIT_COPY);
         return;
     }
     /* Space presses what has focus, as it does in any browser: a checkbox,
@@ -2675,14 +2878,19 @@ static void page_key(const DEvent *event)
     case D_KEY_ENTER: activate_focus(); return;
     case D_KEY_BACKSPACE: go_back(); return;
     case D_KEY_ESCAPE:
-        if (fb.nav.active) nav_cancel();
+        if (page_text_selected()) clear_page_selection();
+        else if (fb.nav.active) nav_cancel();
         else if (fb.transfer) transfer_cancel();
         else unfocus();
         return;
     default: break;
     }
     if (event->key == D_KEY_F1 + 4) { reload(); return; }
-    if (event->key == D_KEY_F1 + 5 || is_ctrl(event, 'l')) { open_address(true); return; }
+    if (event->key == D_KEY_F1 + 5 || is_ctrl(event, 'l')) {
+        open_address(true);
+        address_command(D_EDIT_SELECT_ALL);
+        return;
+    }
     if (is_ctrl(event, 'f')) { scroll_by(page); return; }
     if (is_ctrl(event, 'b')) { scroll_by(-page); return; }
     if (event->key != D_KEY_CHAR || (event->mods & D_MOD_CTRL)) return;
@@ -2710,7 +2918,10 @@ static void page_key(const DEvent *event)
 static void handle_key(const DEvent *event)
 {
     fb.dirty = true;
-    if (is_ctrl(event, 'q') || is_ctrl(event, 'c')) { fb.quit = true; return; }
+    if (is_ctrl(event, 'q') || (!fb.has_page && fb.prompt != PROMPT_ADDRESS && is_ctrl(event, 'c'))) {
+        fb.quit = true;
+        return;
+    }
     if (fb.help) { fb.help = false; return; }
     if (fb.prompt) { prompt_key(event); return; }
     if (fb.menu[0].id != MENU_NONE) { menu_key(event); return; }
@@ -2728,7 +2939,6 @@ static void do_action(const Button *button, int x, int y)
     case ACTION_BACK: go_back(); break;
     case ACTION_FORWARD: go_forward(); break;
     case ACTION_RELOAD: if (fb.nav.active) nav_cancel(); else reload(); break;
-    case ACTION_ADDRESS: open_address(true); break;
     case ACTION_MENU:
         if (fb.menu[0].id == (MenuId)button->arg) menu_close();
         else menu_open((MenuId)button->arg, false);
@@ -2777,15 +2987,6 @@ static void drag_scrollbar(int y)
     scroll_to((int)(fraction * max_scroll() + 0.5));
 }
 
-/* The link under a screen point, into `href`; false when there is none. */
-static bool link_at(int x, int y, char *href, size_t capacity)
-{
-    href[0] = '\0';
-    if (!fb.has_page || !fb.page.doc || fb.viewer.active) return false;
-    if (y < view_top() || y >= view_top() + view_height()) return false;
-    return d_page_link_at(fb.page.doc, x, y - view_top() + fb.page.scroll, href, capacity);
-}
-
 static int control_at(int x, int y)
 {
     if (!fb.has_page || fb.viewer.active || y < view_top() || y >= view_top() + view_height()) return -1;
@@ -2802,6 +3003,122 @@ static int control_at(int x, int y)
         for (size_t i = 0; i < fb.page.control_count; ++i)
             if (!strcmp(fb.page.controls[i].id, id)) return (int)i;
     return -1;
+}
+
+static void address_move_to(int x, bool extend)
+{
+    int text_x = x - fb.address_inner.x + fb.address_scroll;
+    size_t offset = d_render_text_offset_at(fb.ui.font, d_line_edit_text(&fb.prompt_edit), text_x);
+    d_line_edit_move(&fb.prompt_edit, offset, extend);
+    fb.dirty = true;
+}
+
+static void address_drag(int x)
+{
+    if (x == fb.address_drag_x) return;
+    fb.address_drag_x = x;
+    address_move_to(x, true);
+}
+
+static void pointer_context_menu(int x, int y)
+{
+    if (fb.help || fb.menu[0].id != MENU_NONE || fb.popup_open ||
+        (fb.prompt != PROMPT_NONE && fb.prompt != PROMPT_ADDRESS)) return;
+    for (size_t i = 0; i < fb.button_count; ++i) {
+        const Button *button = &fb.buttons[i];
+        if (button->action != ACTION_ADDRESS || !inside(button->rect, x, y)) continue;
+        if (fb.prompt != PROMPT_ADDRESS) {
+            open_address(true);
+            address_command(D_EDIT_SELECT_ALL);
+        }
+        size_t start, end;
+        bool selected = d_line_edit_selection(&fb.prompt_edit, &start, &end);
+        if (!selected) address_move_to(x, false);
+        if (fb.dirty) render();
+        address_command(d_display_edit_menu(fb.display, x, y, selected, fb.prompt_edit.text.length > 0, true));
+        return;
+    }
+    if (fb.viewer.active || y < view_top() || y >= view_top() + view_height() || control_at(x, y) >= 0)
+        return;
+    const DTextBox *boxes;
+    if (!d_page_text_runs(fb.page.doc, &boxes)) return;
+    if (fb.prompt == PROMPT_ADDRESS) {
+        prompt_close();
+        render();
+    }
+    page_selection_command(d_display_edit_menu(fb.display, x, y, page_text_selected(), true, false));
+}
+
+static DTextPoint page_text_point_at(int x, int y)
+{
+    const DTextBox *boxes;
+    size_t count = d_page_text_runs(fb.page.doc, &boxes);
+    if (!count) return (DTextPoint){0};
+    int top = view_top(), bottom = top + view_height() - 1;
+    if (y < top) y = top;
+    if (y > bottom) y = bottom;
+    size_t run = d_text_nearest_run(boxes, count, x, y - top + fb.page.scroll);
+    return (DTextPoint){run, d_page_text_offset_at(fb.page.doc, run, x - boxes[run].x)};
+}
+
+static void page_drag(int x, int y, bool scrolled)
+{
+    PageSelection *selection = &fb.selection;
+    int threshold = (int)lroundf(3 * display_scale());
+    if (!selection->dragged && !scrolled && abs(x - selection->press_x) <= threshold &&
+        abs(y - selection->press_y) <= threshold) return;
+    selection->dragged = true;
+    DTextPoint point = page_text_point_at(x, y);
+    if (d_text_point_compare(selection->focus, point)) {
+        selection->focus = point;
+        fb.dirty = true;
+    }
+}
+
+static void page_release(int x, int y)
+{
+    page_drag(x, y, false);
+    fb.drag = DRAG_NONE;
+    if (fb.selection.dragged) return;
+    if (fb.selection.clicks > 1) {
+        const DTextBox *boxes;
+        size_t count = d_page_text_runs(fb.page.doc, &boxes);
+        if (count) {
+            DTextPoint point = fb.selection.anchor;
+            if (fb.selection.clicks == 2)
+                d_text_word_range(boxes, point, &fb.selection.anchor, &fb.selection.focus);
+            else
+                d_text_block_range(boxes, count, point, &fb.selection.anchor, &fb.selection.focus);
+            fb.dirty = true;
+        }
+        return;
+    }
+    char href[2048], pressed[2048];
+    if (!link_at(x, y, href, sizeof(href)) ||
+        !link_at(fb.selection.press_x, fb.selection.press_y, pressed, sizeof(pressed)) ||
+        strcmp(href, pressed)) return;
+    for (size_t i = 0; i < fb.page.link_count; ++i)
+        if (!strcmp(fb.page.links[i].href, href)) { focus_on(FOCUS_LINK, i); break; }
+    follow_href(href);
+}
+
+static int page_selection_scroll_delta(void)
+{
+    if (fb.drag != DRAG_PAGE || !fb.selection.dragged || fb.viewer.active || fb.suspended) return 0;
+    if (fb.pointer_y < view_top() && fb.page.scroll > 0) return -line_step();
+    if (fb.pointer_y >= view_top() + view_height() && fb.page.scroll < max_scroll()) return line_step();
+    return 0;
+}
+
+static void page_selection_scroll(void)
+{
+    int delta = page_selection_scroll_delta();
+    if (!delta) { fb.selection.scroll_at = 0; return; }
+    uint64_t now = d_clock_ms();
+    if (now < fb.selection.scroll_at) return;
+    fb.selection.scroll_at = now + SELECTION_SCROLL_MS;
+    scroll_by(delta);
+    page_drag(fb.pointer_x, fb.pointer_y, true);
 }
 
 static void pointer_press(const DEvent *event)
@@ -2824,36 +3141,48 @@ static void pointer_press(const DEvent *event)
     }
     for (size_t i = fb.button_count; i-- > 0;) {
         if (!inside(fb.buttons[i].rect, event->x, event->y)) continue;
-        if (fb.popup_open && fb.buttons[i].action != ACTION_POPUP_OPTION) popup_close(false);
-        if (fb.prompt == PROMPT_ADDRESS && fb.buttons[i].action != ACTION_ADDRESS) prompt_close();
+        Action action = fb.buttons[i].action;
+        if (fb.popup_open && action != ACTION_POPUP_OPTION) popup_close(false);
+        if (action == ACTION_ADDRESS) {
+            bool extend = fb.prompt == PROMPT_ADDRESS && (event->mods & D_MOD_SHIFT);
+            if (fb.prompt != PROMPT_ADDRESS) open_address(true);
+            address_move_to(event->x, extend);
+            fb.drag = DRAG_ADDRESS;
+            fb.address_drag_x = event->x;
+            return;
+        }
+        if (fb.prompt == PROMPT_ADDRESS) prompt_close();
         do_action(&fb.buttons[i], event->x, event->y);
         return;
     }
     if (fb.popup_open) { popup_close(false); return; }
     if (fb.prompt == PROMPT_ADDRESS) prompt_close();
     if (fb.viewer.active) return;
+    clear_page_selection();
     int control = control_at(event->x, event->y);
     if (control >= 0) {
         focus_on(FOCUS_CONTROL, (size_t)control);
         if (!control_is_text(&fb.page.controls[control])) activate_control((size_t)control);
         return;
     }
-    char href[2048];
-    if (link_at(event->x, event->y, href, sizeof(href))) {
-        for (size_t i = 0; i < fb.page.link_count; ++i)
-            if (!strcmp(fb.page.links[i].href, href)) { focus_on(FOCUS_LINK, i); break; }
-        follow_href(href);
-        return;
-    }
     unfocus();
+    if (!fb.page.doc || event->y < view_top() || event->y >= view_top() + view_height()) return;
+    fb.pointer_x = fb.selection.press_x = event->x;
+    fb.pointer_y = fb.selection.press_y = event->y;
+    fb.selection.clicks = event->clicks;
+    fb.selection.anchor = fb.selection.focus = page_text_point_at(event->x, event->y);
+    fb.drag = DRAG_PAGE;
 }
 
 static void pointer_moved(const DEvent *event)
 {
     fb.pointer_x = event->x;
     fb.pointer_y = event->y;
+    fb.pointer_present = true;
     if (fb.drag == DRAG_SCROLLBAR) { drag_scrollbar(event->y); return; }
     if (fb.drag == DRAG_SEEK) { seek_to_x(event->x); return; }
+    if (fb.drag == DRAG_ADDRESS) { address_drag(event->x); return; }
+    if (fb.drag == DRAG_PAGE) { page_drag(event->x, event->y, false); return; }
     if (fb.menu[0].id != MENU_NONE) {
         /* The pointer selects what it is over, and opens a submenu by
            resting on its item; the page under a menu does not hover. */
@@ -2876,12 +3205,7 @@ static void pointer_moved(const DEvent *event)
         }
         return;
     }
-    char href[2048];
-    link_at(event->x, event->y, href, sizeof(href));
-    if (strcmp(href, fb.hover)) {
-        snprintf(fb.hover, sizeof(fb.hover), "%s", href);
-        fb.dirty = true;
-    }
+    update_link_hover();
 }
 
 static void resized(void)
@@ -2898,10 +3222,29 @@ static void handle(const DEvent *event)
     switch (event->kind) {
     case D_EVENT_KEY: handle_key(event); break;
     case D_EVENT_POINTER_MOVE: pointer_moved(event); break;
+    case D_EVENT_POINTER_LEAVE:
+        fb.pointer_present = false;
+        update_link_hover();
+        break;
     case D_EVENT_POINTER_BUTTON:
-        if (event->button != D_BUTTON_LEFT) break;
-        if (event->pressed) pointer_press(event);
-        else fb.drag = DRAG_NONE;
+        fb.pointer_x = event->x;
+        fb.pointer_y = event->y;
+        fb.pointer_present = true;
+        if (event->button == D_BUTTON_LEFT) {
+            if (event->pressed) pointer_press(event);
+            else {
+                if (fb.drag == DRAG_ADDRESS) address_drag(event->x);
+                if (fb.drag == DRAG_PAGE) page_release(event->x, event->y);
+                fb.drag = DRAG_NONE;
+                fb.dirty = true;
+            }
+        } else if (event->button == D_BUTTON_RIGHT && !event->pressed) {
+            pointer_context_menu(event->x, event->y);
+        }
+        break;
+    case D_EVENT_POINTER_CANCEL:
+        if (fb.drag != DRAG_NONE) fb.dirty = true;
+        fb.drag = DRAG_NONE;
         break;
     case D_EVENT_SCROLL:
         fb.dirty = true;
@@ -2915,7 +3258,10 @@ static void handle(const DEvent *event)
         } else if (fb.viewer.active) {
             viewer_zoom(event->lines < 0 ? 1.25 : 0.8);
         } else {
+            int before = fb.page.scroll;
             scroll_by(event->lines * 3 * line_step());
+            if (fb.drag == DRAG_PAGE && fb.page.scroll != before)
+                page_drag(fb.pointer_x, fb.pointer_y, true);
         }
         break;
     case D_EVENT_RESIZE: resized(); break;
@@ -3066,6 +3412,8 @@ int main(int argc, char **argv)
             int timeout = d_display_wait_ms(fb.display);
             if (playing && (timeout < 0 || timeout > 250)) timeout = 250;
             if (fb.external_count && (timeout < 0 || timeout > 1000)) timeout = 1000;
+            if (page_selection_scroll_delta() && (timeout < 0 || timeout > SELECTION_SCROLL_MS))
+                timeout = SELECTION_SCROLL_MS;
             if (d_poll(items, count, timeout) < 0) break;
             bool nav_ready = false;
             for (size_t i = nav_first; i < nav_last; ++i) nav_ready |= items[i].ready;
@@ -3073,6 +3421,7 @@ int main(int argc, char **argv)
             if (transfer >= 0 && items[transfer].ready) transfer_service();
             DEvent event;
             while (!fb.quit && d_display_next_event(fb.display, &event)) handle(&event);
+            page_selection_scroll();
             reap_externals();
         }
         if (fb.nav.active) d_nav_cancel(&fb.nav);

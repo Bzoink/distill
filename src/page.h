@@ -34,6 +34,9 @@ int d_page_render_png(const char *html, const char *output_path, int width, int 
 DPage *d_page_create(const char *html, int width,
                                                      int surface_height,
                                                      const char *font_dir);
+/* Width and height are device pixels. Scale maps CSS pixels to device pixels. */
+DPage *d_page_create_scaled(const char *html, int width, int surface_height,
+                            const char *font_dir, float scale);
 void d_page_destroy(DPage *document);
 int d_page_height(const DPage *document);
 int d_page_paint(DPage *document, int scroll_y);
@@ -63,6 +66,8 @@ size_t d_page_link_boxes(const DPage *document,
    for a reader page in normal flow is reading order. Collected once when the
    document is laid out: the shell paints in bands, and a selection that could
    only reach painted text would stop at the edge of the screen. */
+/* The returned view belongs to the document and is valid until it is destroyed. */
+size_t d_page_text_runs(DPage *document, const DTextBox **boxes);
 size_t d_page_text_boxes(DPage *document,
                                             DTextBox *boxes, size_t box_capacity);
 /* Byte offset in run `index` for a point `x` pixels into its box. */
@@ -71,6 +76,20 @@ size_t d_page_text_offset_at(DPage *document,
 /* The x offset, within run `index`'s box, of the boundary at byte `offset`. */
 int d_page_text_x_at(DPage *document,
                                         size_t index, size_t offset);
+
+typedef struct {
+    size_t run, offset;   /* byte offset within a text run */
+} DTextPoint;
+
+int d_text_point_compare(DTextPoint a, DTextPoint b);
+/* The nearest run, in document coordinates. Requires at least one run. */
+size_t d_text_nearest_run(const DTextBox *boxes, size_t count, double x, double y);
+/* Expand a point to the word or block that contains it. */
+void d_text_word_range(const DTextBox *boxes, DTextPoint point, DTextPoint *start, DTextPoint *end);
+void d_text_block_range(const DTextBox *boxes, size_t count, DTextPoint point,
+                        DTextPoint *start, DTextPoint *end);
+/* Text between two points in either order. The caller frees the result. */
+char *d_text_selection_copy(const DTextBox *boxes, size_t count, DTextPoint a, DTextPoint b);
 
 /* One-shot region rendering for callers that do not need to retain a
    document between paints. */

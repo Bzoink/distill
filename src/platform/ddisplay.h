@@ -30,19 +30,24 @@
 
 typedef struct DDisplay DDisplay;
 
+enum { D_DISPLAY_BASE_DPI = 96 };
+
 typedef struct {
     int width, height;          /* pixels */
     int stride;                 /* bytes per row of the device; never assumed width * 4 */
     int cell_width, cell_height;/* a character cell, where input arrives in cells */
+    int dpi;                    /* pixels per logical inch, 0 for default (96) */
 } DDisplayMode;
 
 typedef enum {
     D_EVENT_NONE,
     D_EVENT_KEY,                /* key + modifiers, or a character */
     D_EVENT_POINTER_MOVE,       /* absolute, in display pixels */
+    D_EVENT_POINTER_LEAVE,      /* the pointer left the display's client area */
     D_EVENT_POINTER_BUTTON,
+    D_EVENT_POINTER_CANCEL,     /* the window lost an active pointer capture */
     D_EVENT_SCROLL,             /* the wheel, in lines: positive is down */
-    D_EVENT_RESIZE,             /* the device changed size; read the mode again */
+    D_EVENT_RESIZE,             /* the device changed size or DPI; read the mode again */
     D_EVENT_SUSPEND,            /* VT switched away, presentation taken: stop drawing */
     D_EVENT_RESUME,             /* back again: redraw everything */
     D_EVENT_QUIT,               /* the window was closed, the script ended */
@@ -91,8 +96,13 @@ typedef struct {
     int x, y;                   /* pointer events, in pixels */
     int button;                 /* D_EVENT_POINTER_BUTTON */
     bool pressed;
+    unsigned clicks;            /* pointer press count when supplied by the display */
     int lines;                  /* D_EVENT_SCROLL */
 } DEvent;
+
+typedef enum {
+    D_EDIT_NONE, D_EDIT_CUT, D_EDIT_COPY, D_EDIT_PASTE, D_EDIT_DELETE, D_EDIT_SELECT_ALL,
+} DTextEditCommand;
 
 /* NULL with `*error` set (caller frees) when the sink cannot be opened --
    and for the console, when this is not a console to open. */
@@ -124,6 +134,14 @@ void d_display_present(DDisplay *display, const uint32_t *pixels, int stride,
    script waits on the first and writes out the second; a window shows the
    title. `title` may be NULL. */
 void d_display_report(DDisplay *display, bool busy, const char *state, const char *title);
+
+void d_display_set_link_cursor(DDisplay *display, bool over_link);
+
+/* Clipboard text is UTF-8. The caller frees the returned text. */
+char *d_display_clipboard_get(DDisplay *display);
+bool d_display_clipboard_set(DDisplay *display, const char *text);
+DTextEditCommand d_display_edit_menu(DDisplay *display, int x, int y, bool selected, bool has_text,
+                                    bool editable);
 
 /* Put the device back and close it. */
 void d_display_close(DDisplay *display);
