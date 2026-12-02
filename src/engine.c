@@ -1048,6 +1048,27 @@ static void search_html_escape(DBuffer *out, const char *text, bool attribute)
     }
 }
 
+static char *search_plain_text(const char *text)
+{
+    DBuffer out;
+    dbuf_init(&out);
+    bool in_tag = false;
+    bool pending_space = false;
+    for (const unsigned char *p = (const unsigned char *)(text ? text : ""); *p; ++p) {
+        if (*p == '<') { in_tag = true; continue; }
+        if (in_tag) { if (*p == '>') in_tag = false; continue; }
+        if (*p == 0xc2 && p[1] == 0xa0) { ++p; pending_space = out.length > 0; continue; }
+        if (*p <= ' ') { pending_space = out.length > 0; continue; }
+        if (pending_space && out.length) dbuf_puts(&out, " ");
+        pending_space = false;
+        dbuf_append(&out, (const char *)p, 1);
+    }
+    char *result = dbuf_take(&out);
+    char *trimmed = d_trim(result);
+    free(result);
+    return trimmed;
+}
+
 static JSValue search_json_path(JSContext *ctx, JSValueConst root, const char *path)
 {
     JSValue current = JS_DupValue(ctx, root);
@@ -1092,7 +1113,8 @@ static bool search_json_to_html(const char *json, size_t length, const DEngineRe
         if (JS_IsUndefined(item)) { JS_FreeValue(ctx, item); break; }
         char *title = search_json_field(ctx, item, request->search_title_field);
         char *url = search_json_field(ctx, item, request->search_url_field);
-        char *snippet = search_json_field(ctx, item, request->search_snippet_field);
+        char *raw_snippet = search_json_field(ctx, item, request->search_snippet_field);
+        char *snippet = search_plain_text(raw_snippet);
         if ((d_starts(url, "https://") || d_starts(url, "http://")) && *title) {
             dbuf_puts(html, "<article class=\"result\"><h2><a href=\"");
             search_html_escape(html, url, true);
@@ -1100,7 +1122,7 @@ static bool search_json_to_html(const char *json, size_t length, const DEngineRe
             dbuf_puts(html, "</a></h2><p>"); search_html_escape(html, snippet, false);
             dbuf_puts(html, "</p></article>");
         }
-        free(title); free(url); free(snippet); JS_FreeValue(ctx, item);
+        free(title); free(url); free(raw_snippet); free(snippet); JS_FreeValue(ctx, item);
     }
     dbuf_puts(html, "</main></body></html>");
     JS_FreeValue(ctx, results);
