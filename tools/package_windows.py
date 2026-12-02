@@ -153,6 +153,7 @@ def main():
         data = root / "share/distill"
         shutil.copytree(ROOT / "external/fonts", data / "fonts")
         shutil.copytree(ROOT / "profiles", data / "profiles")
+        shutil.copytree(ROOT / "share/search-engines", data / "search-engines")
         shutil.copy2(ROOT / "share/welcome.html", data / "welcome.html")
         copy_licenses(args.prefix, root / "licenses", args.vendor_dir)
         shutil.copy2(ROOT / "src/documents/WINDOWS.md", root / "WINDOWS.md")

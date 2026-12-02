@@ -7,8 +7,8 @@ Remove it from **Settings → Apps** or run `Uninstall.exe` in the install folde
 Uninstalling keeps your Distill settings.
 
 For a portable copy, extract the ZIP and open `Distill/bin/distill-fb.exe`.
-Keep `bin` and `share` together so the reader can find its fonts, site profiles
-and welcome page. The reader opens PNG, JPEG and WebP images and plays MP3,
+Keep `bin` and `share` together so the reader can find its fonts, site profiles,
+search provider templates and welcome page. The reader opens PNG, JPEG and WebP images and plays MP3,
 WAV and FLAC through WASAPI. `bin/distill.exe` is the command-line engine.
 For a list of engine options, run `distill.exe --help` from PowerShell.
 
