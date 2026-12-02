@@ -42,7 +42,7 @@ def main():
             ["-DDISTILL_PLATFORM=macos"],
         )
         release.run("cmake", "--build", build, "--parallel", str(args.jobs),
-                    "--target", "distill", "distill-tui", "distill-gtk")
+                    "--target", "distill", "distill-tui", "distill-gtk", "distill-arm-b")
 
         version = release.project_version(build)
         architecture = platform.machine().lower().replace("aarch64", "arm64")
