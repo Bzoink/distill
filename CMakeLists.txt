@@ -408,6 +408,14 @@ if(DISTILL_HAVE_RENDERER)
     distill_enable_assertions(distill-layout-geometry-test)
     add_test(NAME distill-layout-geometry COMMAND distill-layout-geometry-test)
 
+    add_executable(distill-layout-phase6-test tests/layout_phase6_test.c)
+    target_compile_definitions(distill-layout-phase6-test PRIVATE
+        DISTILL_TEST_FONT_DIR="${CMAKE_SOURCE_DIR}/external/fonts"
+    )
+    target_link_libraries(distill-layout-phase6-test PRIVATE distill-layout distill-render-core distill-paint)
+    distill_enable_assertions(distill-layout-phase6-test)
+    add_test(NAME distill-layout-phase6 COMMAND distill-layout-phase6-test)
+
     add_library(distill-layout-defect STATIC ${DISTILL_LAYOUT_SOURCES})
     target_compile_definitions(distill-layout-defect PRIVATE DISTILL_LAYOUT_DEFECT=1)
     target_include_directories(distill-layout-defect PUBLIC ${DISTILL_LAYOUT_INCLUDES})

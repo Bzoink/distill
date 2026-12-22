@@ -2,9 +2,8 @@
 
 Assessment, 2026-12-22. Repository revision inspected: `9754010`.
 This document records compatibility weaknesses that are bounded enough to be
-considered part of a browser's normal behaviour. Phases 0 through 5 of the
-implementation plan are implemented; the deferred layout work in Phase 6
-remains.
+considered part of a browser's normal behaviour. Phases 0 through 6 of the
+implementation plan are implemented.
 
 Distill already handles ordinary reading pages well, including classic
 server-rendered login forms, URL-encoded POST submissions, hidden CSRF fields,
@@ -152,7 +151,7 @@ The work is divided into phases so each change is testable before the next
 browser surface is widened. Each phase should add focused unit tests and, where
 relevant, a shell-level smoke test.
 
-Status (2026-12-22): Phases 0 through 5 are implemented. The cookie parser
+Status (2026-12-22): Phases 0 through 6 are implemented. The cookie parser
 lives in `src/cookie.c` with unit tests in `tests/cookie_test.c`; the corpus has
 `18b-cookie-contract`, `18c-fetch-contract`, `70-iframe-merge`, `72-css-import`
 and `73-css-import-limits` gates; and the framebuffer, TUI and GTK shells share
@@ -174,6 +173,10 @@ recursive CSS `@import` resolution (depth 4, 512 KiB per import, 1 MiB total,
 cycle detection, relative URLs and media conditions), mutes standalone action
 controls in ended snapshots, and reports/gates persistent-action peak RSS
 (default 256 MiB, overridable with `DISTILL_ACTION_RSS_LIMIT_KIB` for tests).
+Phase 6 defines measurable layout targets and regression fixtures in
+[LAYOUT_TARGETS.md](LAYOUT_TARGETS.md), and implements bounded flex, grid and
+positioning support in `reader_layout` while pinning margins, padding, tables
+and font metrics with the new `distill-layout-phase6` CTest.
 
 ### Phase 0: Baseline and test scaffolding
 
