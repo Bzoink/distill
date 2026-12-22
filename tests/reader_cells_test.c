@@ -119,20 +119,24 @@ static void test_links_and_anchors(void)
 static void test_controls(void)
 {
     const char *page =
-        "<html><body><form method=\"post\" action=\"https://example.com/f\">"
+        "<html><body><form method=\"post\" action=\"https://example.com/f\""
+        " enctype=\"application/x-www-form-urlencoded\">"
         "<label>Name</label><input type=\"text\" name=\"n\" value=\"Ada\">"
         "<input type=\"hidden\" name=\"t\" value=\"tok\">"
         "<label class=\"form-choice\"><input type=\"checkbox\" name=\"c\" data-distill-checked=\"1\">"
         "<span>Remember</span></label>"
         "<select name=\"s\"><option value=\"a\">Alpha</option>"
         "<option value=\"b\" data-distill-selected=\"1\">Beta</option></select>"
-        "<button type=\"submit\" data-distill-type=\"submit\" name=\"go\" value=\"1\">Send</button>"
+        "<button type=\"submit\" data-distill-type=\"submit\" name=\"go\" value=\"1\""
+        " formaction=\"https://example.com/alt\" formmethod=\"get\""
+        " formenctype=\"text/plain\">Send</button>"
         "</form></body></html>";
     ReaderLayout *layout = layout_of(page, 60);
     assert(layout->control_count == 5);
     ReaderLayoutControl *name = &layout->controls[0];
     assert(!strcmp(name->name, "n") && !strcmp(name->value, "Ada"));
     assert(!strcmp(name->method, "post") && !strcmp(name->action, "https://example.com/f"));
+    assert(!strcmp(name->enctype, "application/x-www-form-urlencoded"));
     assert(name->in_form && name->form_index == 0);
     assert(name->row >= 0 && name->width == 40);
     assert(row_has(layout, name->row, "Ada"));
@@ -151,6 +155,9 @@ static void test_controls(void)
 
     ReaderLayoutControl *send = &layout->controls[4];
     assert(!strcmp(send->type, "submit") && !strcmp(send->caption, "Send"));
+    assert(!strcmp(send->action, "https://example.com/alt"));
+    assert(!strcmp(send->method, "get"));
+    assert(!strcmp(send->enctype, "text/plain"));
     assert(row_has(layout, send->row, "[ Send ]"));
 
     /* What the user changes is painted in place. */

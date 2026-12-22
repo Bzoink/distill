@@ -2802,6 +2802,7 @@ static void form_submit(App *app, const FormControl *submit_control)
     DFormStatus status = d_form_build(fields, app->control_count, submitter,
                                       submit_control->box.action,
                                       submit_control->box.method[0] ? submit_control->box.method : "get",
+                                      submit_control->box.enctype,
                                       &request);
     for (size_t i = 0; i < app->control_count; ++i) g_free(owned[i]);
     g_free(owned);
@@ -2812,6 +2813,11 @@ static void form_submit(App *app, const FormControl *submit_control)
         g_free(message);
     } else if (status == D_FORM_BLOCKED) {
         set_status(app, "Form blocked: unsupported action URI scheme");
+    } else if (status == D_FORM_UNSUPPORTED_ENCODING) {
+        char *message = g_strdup_printf("Form not sent: %s",
+                                        request.unsupported ? request.unsupported : "unsupported encoding");
+        set_status(app, message);
+        g_free(message);
     } else if (status == D_FORM_OK) {
         bool post = strcmp(request.method, "POST") == 0;
         app_navigate(app, request.target, post ? "POST" : NULL, post ? request.body : NULL,

@@ -15,6 +15,7 @@ typedef struct {
     unsigned form_index;
     const char *action;
     const char *method;
+    const char *enctype;
 } Walk;
 
 #define EMIT(walk, name, ...) \
@@ -149,12 +150,20 @@ static void walk_control(Walk *walk, lxb_dom_node_t *node, const char *tag)
     if (d_eq(tag, "textarea")) { free(value); value = node_text(node); }
     if (d_eq(tag, "select")) collect_options(node, &options, &value);
     if (d_eq(tag, "button")) { free(caption); caption = compact_text(node); }
+    char *form_action = attr_value(element, "formaction");
+    char *form_method = attr_value(element, "formmethod");
+    char *form_enctype = attr_value(element, "formenctype");
+    const char *action = *form_action ? form_action : (walk->in_form ? walk->action : "");
+    const char *method = *form_method ? form_method : (walk->in_form ? walk->method : "get");
+    const char *enctype = *form_enctype ? form_enctype
+                          : (walk->in_form ? walk->enctype : "application/x-www-form-urlencoded");
     char *options_text = dbuf_take(&options);
     ReaderControl control = {
         .in_form = walk->in_form,
         .form_index = walk->in_form ? walk->form_index : 0,
-        .action = walk->in_form ? walk->action : "",
-        .method = walk->in_form ? walk->method : "get",
+        .action = action,
+        .method = method,
+        .enctype = enctype,
         .tag = tag,
         .type_attr = type_attr,
         .type = *distill_type ? distill_type : (*type_attr ? type_attr : "text"),
@@ -173,6 +182,7 @@ static void walk_control(Walk *walk, lxb_dom_node_t *node, const char *tag)
     EMIT(walk, control, &control);
     free(type_attr); free(distill_type); free(id); free(name); free(value); free(value_attr);
     free(placeholder); free(caption); free(options_text);
+    free(form_action); free(form_method); free(form_enctype);
 }
 
 static void walk_form(Walk *walk, lxb_dom_node_t *node)
@@ -180,18 +190,22 @@ static void walk_form(Walk *walk, lxb_dom_node_t *node)
     lxb_dom_element_t *element = lxb_dom_interface_element(node);
     char *action = attr_value(element, "action");
     char *method = attr_value(element, "method");
+    char *enctype = attr_value(element, "enctype");
     Walk saved = *walk;
     walk->in_form = true;
     walk->form_index = walk->next_form++;
     walk->action = action;
     walk->method = *method ? method : "get";
+    walk->enctype = *enctype ? enctype : "application/x-www-form-urlencoded";
     walk_block(walk, node, (ReaderBlock){.kind = READER_BLOCK_GENERIC, .tag = "form"});
     walk->in_form = saved.in_form;
     walk->form_index = saved.form_index;
     walk->action = saved.action;
     walk->method = saved.method;
+    walk->enctype = saved.enctype;
     free(action);
     free(method);
+    free(enctype);
 }
 
 static void walk_node(Walk *walk, lxb_dom_node_t *node)
@@ -299,7 +313,8 @@ bool reader_walk(const char *html, const ReaderSink *sink)
     char *dir = attr_value(html_element, "dir");
     char *lang = attr_value(html_element, "lang");
     char *title = titles.length ? compact_text(titles.items[0]) : d_strdup("");
-    Walk walk = {.sink = sink, .action = "", .method = "get"};
+    Walk walk = {.sink = sink, .action = "", .method = "get",
+                 .enctype = "application/x-www-form-urlencoded"};
     EMIT(&walk, page, &(ReaderPage){.title = title, .dir = dir, .lang = lang});
     free(roots.items); free(titles.items);
     free(dir); free(lang); free(title);

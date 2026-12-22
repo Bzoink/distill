@@ -70,6 +70,7 @@ typedef struct {
     char options[4096];
     char action[2048];
     char method[16];
+    char enctype[128];
     bool checked;
     bool disabled;
     bool required;

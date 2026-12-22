@@ -1,0 +1,14 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Purchase</title>
+<!--
+  The submit button comes before the text input, and the coupon field lives
+  outside the form but names it with form="f". Extraction must keep the
+  document order, associate the external field and preserve the button's
+  submitter-specific action and method.
+-->
+<form id="f" action="/buy" method="post">
+  <button type="submit" formaction="/confirm" formmethod="get">Buy</button>
+  <input name="name">
+</form>
+<input name="coupon" form="f">

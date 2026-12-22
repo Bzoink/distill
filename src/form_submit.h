@@ -29,6 +29,7 @@ typedef enum {
     D_FORM_EMPTY,            /* the submitter's form has no controls */
     D_FORM_MISSING_REQUIRED, /* `missing` names the field */
     D_FORM_BLOCKED,          /* the action is not a page address */
+    D_FORM_UNSUPPORTED_ENCODING, /* multipart, text/plain or a file upload */
 } DFormStatus;
 
 typedef struct {
@@ -36,12 +37,16 @@ typedef struct {
     char *method;   /* "GET" or "POST" */
     char *body;     /* POST data, or NULL */
     char *missing;  /* for D_FORM_MISSING_REQUIRED */
+    char *unsupported; /* for D_FORM_UNSUPPORTED_ENCODING */
 } DFormRequest;
 
-/* Build the request `fields[submitter]` sends. The action and method are the
-   form's own; method is case-insensitive and anything but post is get. */
+/* Build the request `fields[submitter]` sends. Action, method and enctype are
+   the submitter's effective values (form attributes with formaction/formmethod/
+   formenctype overrides already applied). Method is case-insensitive and
+   anything but post is get; only URL-encoded submissions are supported. */
 DFormStatus d_form_build(const DFormField *fields, size_t count, size_t submitter,
-                         const char *action, const char *method, DFormRequest *out);
+                         const char *action, const char *method, const char *enctype,
+                         DFormRequest *out);
 void d_form_request_free(DFormRequest *request);
 
 /* application/x-www-form-urlencoded, as the desktop shell has always sent it. */

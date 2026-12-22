@@ -9,7 +9,7 @@
 static DFormStatus build(const DFormField *fields, size_t count, size_t submitter,
                          const char *action, const char *method, DFormRequest *out)
 {
-    return d_form_build(fields, count, submitter, action, method, out);
+    return d_form_build(fields, count, submitter, action, method, NULL, out);
 }
 
 static void test_get_and_encoding(void)
@@ -85,6 +85,39 @@ static void test_refusals(void)
     assert(build(fields, 4, 9, "https://example.com/", "get", &request) == D_FORM_EMPTY);
 }
 
+static void test_encodings(void)
+{
+    DFormField fields[] = {
+        {.form_index = 0, .tag = "input", .type = "text", .name = "q", .value = "x"},
+        {.form_index = 0, .tag = "input", .type = "file", .name = "f", .value = ""},
+        {.form_index = 0, .tag = "button", .type = "submit", .name = "go", .value = "1"},
+    };
+    DFormRequest request;
+    assert(d_form_build(fields, 3, 2, "https://example.com/u", "post",
+                        "multipart/form-data", &request) == D_FORM_UNSUPPORTED_ENCODING);
+    assert(request.unsupported && strstr(request.unsupported, "multipart/form-data"));
+    d_form_request_free(&request);
+
+    assert(d_form_build(fields, 3, 2, "https://example.com/u", "post",
+                        "text/plain", &request) == D_FORM_UNSUPPORTED_ENCODING);
+    assert(request.unsupported && strstr(request.unsupported, "text/plain"));
+    d_form_request_free(&request);
+
+    assert(d_form_build(fields, 3, 2, "https://example.com/u", "post",
+                        "application/x-www-form-urlencoded", &request) == D_FORM_UNSUPPORTED_ENCODING);
+    assert(request.unsupported && strstr(request.unsupported, "file upload"));
+    d_form_request_free(&request);
+
+    DFormField text_only[] = {
+        {.form_index = 0, .tag = "input", .type = "text", .name = "q", .value = "x"},
+        {.form_index = 0, .tag = "button", .type = "submit", .name = "go", .value = "1"},
+    };
+    assert(d_form_build(text_only, 2, 1, "https://example.com/u", "post",
+                        "APPLICATION/X-WWW-FORM-URLENCODED", &request) == D_FORM_OK);
+    assert(!strcmp(request.body, "q=x&go=1"));
+    d_form_request_free(&request);
+}
+
 static void test_uri_rules(void)
 {
     assert(d_page_uri_allowed("https://a/") && d_page_uri_allowed("file:///x") &&
@@ -98,6 +131,7 @@ int main(void)
     test_get_and_encoding();
     test_post_and_choices();
     test_refusals();
+    test_encodings();
     test_uri_rules();
     puts("form submit: ok");
     return 0;

@@ -2876,12 +2876,12 @@ typedef struct {
 } FormCollect;
 
 static void collect_forms(const Box *box, bool in_form, unsigned form, const char *action,
-                          const char *method, FormCollect *out, int depth)
+                          const char *method, const char *enctype, FormCollect *out, int depth)
 {
     if (depth >= LAYOUT_DEPTH_MAX || box->kind != BOX_ELEMENT) {
         if (box->kind == BOX_ANONYMOUS)
             for (const Box *child = box->first; child; child = child->next)
-                collect_forms(child, in_form, form, action, method, out, depth + 1);
+                collect_forms(child, in_form, form, action, method, enctype, out, depth + 1);
         return;
     }
     lxb_dom_element_t *element = box->element;
@@ -2891,6 +2891,8 @@ static void collect_forms(const Box *box, bool in_form, unsigned form, const cha
         action = element_attr(element, "action");
         method = element_attr(element, "method");
         if (!method) method = "get";
+        enctype = element_attr(element, "enctype");
+        if (!enctype || !*enctype) enctype = "application/x-www-form-urlencoded";
     }
     if (in_form && is_control(box->tag)) {
         if (out->count < out->capacity) {
@@ -2919,20 +2921,28 @@ static void collect_forms(const Box *box, bool in_form, unsigned form, const cha
             }
             if (!strcmp(box->tag, "button"))
                 element_text(lxb_dom_interface_node(element), f->caption, sizeof(f->caption));
-            copy_field(f->action, sizeof(f->action), action);
-            copy_field(f->method, sizeof(f->method), method ? method : "get");
+            const char *control_action = element_attr(element, "formaction");
+            const char *control_method = element_attr(element, "formmethod");
+            const char *control_enctype = element_attr(element, "formenctype");
+            if (!control_action || !*control_action) control_action = action;
+            if (!control_method || !*control_method) control_method = method ? method : "get";
+            if (!control_enctype || !*control_enctype) control_enctype = enctype;
+            copy_field(f->action, sizeof(f->action), control_action);
+            copy_field(f->method, sizeof(f->method), control_method);
+            copy_field(f->enctype, sizeof(f->enctype), control_enctype);
         }
         ++out->count;
     }
     for (const Box *child = box->first; child; child = child->next)
-        collect_forms(child, in_form, form, action, method, out, depth + 1);
+        collect_forms(child, in_form, form, action, method, enctype, out, depth + 1);
 }
 
 size_t d_page_form_boxes(const DPage *page, DFormBox *boxes, size_t capacity)
 {
     if (!page || !page->layout.root) return 0;
     FormCollect collect = {boxes, 0, boxes ? capacity : 0, 0};
-    collect_forms(page->layout.root, false, 0, "", "get", &collect, 0);
+    collect_forms(page->layout.root, false, 0, "", "get",
+                  "application/x-www-form-urlencoded", &collect, 0);
     return collect.count;
 }
 

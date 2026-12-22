@@ -2259,45 +2259,172 @@ static void append_form_options_json(lxb_dom_node_t *select, DBuffer *out)
     dbuf_puts(out, "]");
 }
 
+typedef struct {
+    lxb_dom_node_t *node;
+    char *id;
+    char *action;
+    char *method;
+    char *enctype;
+} FormRecord;
+
+typedef struct {
+    lxb_dom_node_t *node;
+    size_t form;
+} FormControlRef;
+
+/* Forms are emitted in document order, and each form's fields follow the
+   document's control order rather than grouping by tag. A control's form
+   attribute names its owner even when the control sits outside that form. */
 static char *forms_json(Engine *engine, lxb_dom_node_t *root, size_t *rejected)
 {
-    DBuffer out; dbuf_init(&out); dbuf_puts(&out, "["); bool first_form = true; NodeVec forms = find_selector(root, "form");
-    for (size_t i = 0; i < forms.length; ++i) {
-        if (hidden_node(root, forms.items[i])) continue;
-        lxb_dom_element_t *form = lxb_dom_interface_element(forms.items[i]); char *raw = attr_value(form, "action"); char *action = safe_uri(engine, raw, rejected); free(raw); if (!*action) { free(action); action = d_strdup(engine->base_url); }
-        char *method_raw = attr_value(form, "method"); char *method = d_lower(method_raw); free(method_raw); if (!*method) { free(method); method = d_strdup("get"); }
-        char *enctype = attr_value(form, "enctype"); if (!*enctype) { free(enctype); enctype = d_strdup("application/x-www-form-urlencoded"); }
-        if (!first_form) dbuf_puts(&out, ","); first_form = false;
-        char *q = json_quote(action); dbuf_printf(&out, "{\"action\":%s,\"method\":", q); free(q); q = json_quote(method); dbuf_puts(&out, q); free(q); q = json_quote(enctype); dbuf_printf(&out, ",\"enctype\":%s,\"fields\":[", q); free(q);
-        bool first_field = true; const char *tags[] = {"input", "textarea", "select", "button"};
-        for (size_t t = 0; t < 4; ++t) {
-            NodeVec fields = find_selector(forms.items[i], tags[t]);
-            for (size_t f = 0; f < fields.length; ++f) {
-                if (hidden_node(root, fields.items[f])) continue;
-                lxb_dom_element_t *field = lxb_dom_interface_element(fields.items[f]); char *name = attr_value(field, "name"); char *type_raw = attr_value(field, "type"); char *type = d_lower(type_raw); free(type_raw); if (!*type) { free(type); type = d_strdup(d_eq(tags[t], "button") ? "submit" : d_eq(tags[t], "input") ? "text" : tags[t]); }
-                char *value = attr_value(field, "value"); if (!*value) { free(value); value = d_eq(tags[t], "textarea") ? node_text(fields.items[f]) : compact_text(fields.items[f]); }
-                char *caption = compact_text(fields.items[f]);
-                char *placeholder = attr_value(field, "placeholder");
-                char *id = attr_value(field, "id"); char *label = d_strdup(""); NodeVec labels = find_selector(root, "label");
-                for (size_t l = 0; l < labels.length; ++l) { char *for_id = attr_value(lxb_dom_interface_element(labels.items[l]), "for"); if ((*id && d_eq(id, for_id)) || labels.items[l] == fields.items[f]->parent) { free(label); label = compact_text(labels.items[l]); free(for_id); break; } free(for_id); }
-                free(labels.items); free(id);
-                if (!*label) { free(label); label = attr_value(field, "aria-label"); }
-                if (!first_field) dbuf_puts(&out, ","); first_field = false;
-                char *ql = json_quote(label), *qn = json_quote(name), *qt = json_quote(type), *qv = json_quote(value), *qc = json_quote(caption), *qp = json_quote(placeholder);
-                dbuf_printf(&out, "{\"label\":%s,\"name\":%s,\"type\":%s,\"value\":%s,\"caption\":%s,\"placeholder\":%s,\"checked\":%s,\"disabled\":%s,\"required\":%s,\"options\":", ql, qn, qt, qv, qc, qp,
-                            has_attr(field, "checked") ? "true" : "false",
-                            has_attr(field, "disabled") ? "true" : "false",
-                            has_attr(field, "required") ? "true" : "false");
-                if (d_eq(tags[t], "select")) append_form_options_json(fields.items[f], &out);
-                else dbuf_puts(&out, "[]");
-                dbuf_puts(&out, "}");
-                free(ql); free(qn); free(qt); free(qv); free(qc); free(qp); free(label); free(name); free(type); free(value); free(caption); free(placeholder);
-            }
-            free(fields.items);
-        }
-        dbuf_puts(&out, "]}"); free(action); free(method); free(enctype);
+    DBuffer out;
+    dbuf_init(&out);
+    dbuf_puts(&out, "[");
+    NodeVec form_nodes = find_selector(root, "form");
+    FormRecord *records = d_xcalloc(form_nodes.length ? form_nodes.length : 1, sizeof(*records));
+    size_t record_count = 0;
+    for (size_t i = 0; i < form_nodes.length; ++i) {
+        if (hidden_node(root, form_nodes.items[i])) continue;
+        FormRecord *record = &records[record_count++];
+        lxb_dom_element_t *form = lxb_dom_interface_element(form_nodes.items[i]);
+        record->node = form_nodes.items[i];
+        record->id = attr_value(form, "id");
+        char *raw = attr_value(form, "action");
+        record->action = safe_uri(engine, raw, rejected);
+        free(raw);
+        if (!*record->action) { free(record->action); record->action = d_strdup(engine->base_url); }
+        char *method_raw = attr_value(form, "method");
+        record->method = d_lower(method_raw);
+        free(method_raw);
+        if (!*record->method) { free(record->method); record->method = d_strdup("get"); }
+        char *enctype = attr_value(form, "enctype");
+        if (*enctype) record->enctype = enctype;
+        else { free(enctype); record->enctype = d_strdup("application/x-www-form-urlencoded"); }
     }
-    free(forms.items); dbuf_puts(&out, "]"); return dbuf_take(&out);
+
+    NodeVec all = find_selector(root, "*");
+    FormControlRef *controls = d_xcalloc(all.length ? all.length : 1, sizeof(*controls));
+    size_t control_count = 0;
+    for (size_t i = 0; i < all.length; ++i) {
+        lxb_dom_node_t *node = all.items[i];
+        char *tag = node_tag(node);
+        bool control_tag = d_eq(tag, "input") || d_eq(tag, "textarea") ||
+                           d_eq(tag, "select") || d_eq(tag, "button");
+        free(tag);
+        if (!control_tag || hidden_node(root, node)) continue;
+        lxb_dom_element_t *element = lxb_dom_interface_element(node);
+        char *owner_attr = attr_value(element, "form");
+        size_t owner = SIZE_MAX;
+        if (*owner_attr) {
+            for (size_t f = 0; f < record_count; ++f)
+                if (d_eq(records[f].id, owner_attr)) { owner = f; break; }
+        } else {
+            for (lxb_dom_node_t *up = node->parent; up; up = up->parent) {
+                if (!is_element(up)) continue;
+                char *up_tag = node_tag(up);
+                bool is_form = d_eq(up_tag, "form");
+                free(up_tag);
+                if (!is_form) continue;
+                for (size_t f = 0; f < record_count; ++f)
+                    if (records[f].node == up) { owner = f; break; }
+                break;
+            }
+        }
+        free(owner_attr);
+        if (owner == SIZE_MAX) continue;
+        controls[control_count++] = (FormControlRef){node, owner};
+    }
+    free(all.items);
+
+    for (size_t form_index = 0; form_index < record_count; ++form_index) {
+        FormRecord *record = &records[form_index];
+        if (form_index) dbuf_puts(&out, ",");
+        char *q = json_quote(record->action);
+        dbuf_printf(&out, "{\"action\":%s,\"method\":", q);
+        free(q);
+        q = json_quote(record->method);
+        dbuf_puts(&out, q);
+        free(q);
+        q = json_quote(record->enctype);
+        dbuf_printf(&out, ",\"enctype\":%s,\"fields\":[", q);
+        free(q);
+        bool first_field = true;
+        for (size_t c = 0; c < control_count; ++c) {
+            if (controls[c].form != form_index) continue;
+            lxb_dom_node_t *field_node = controls[c].node;
+            lxb_dom_element_t *field = lxb_dom_interface_element(field_node);
+            char *tag = node_tag(field_node);
+            char *name = attr_value(field, "name");
+            char *type_raw = attr_value(field, "type");
+            char *type = d_lower(type_raw);
+            free(type_raw);
+            if (!*type) {
+                free(type);
+                type = d_strdup(d_eq(tag, "button") ? "submit" : d_eq(tag, "input") ? "text" : tag);
+            }
+            char *value = attr_value(field, "value");
+            if (!*value) {
+                free(value);
+                value = d_eq(tag, "textarea") ? node_text(field_node) : compact_text(field_node);
+            }
+            char *caption = compact_text(field_node);
+            char *placeholder = attr_value(field, "placeholder");
+            char *id = attr_value(field, "id");
+            char *label = d_strdup("");
+            NodeVec labels = find_selector(root, "label");
+            for (size_t l = 0; l < labels.length; ++l) {
+                char *for_id = attr_value(lxb_dom_interface_element(labels.items[l]), "for");
+                if ((*id && d_eq(id, for_id)) || labels.items[l] == field_node->parent) {
+                    free(label);
+                    label = compact_text(labels.items[l]);
+                    free(for_id);
+                    break;
+                }
+                free(for_id);
+            }
+            free(labels.items);
+            free(id);
+            if (!*label) { free(label); label = attr_value(field, "aria-label"); }
+
+            char *formaction_raw = attr_value(field, "formaction");
+            char *formaction = *formaction_raw ? safe_uri(engine, formaction_raw, rejected) : d_strdup("");
+            free(formaction_raw);
+            char *formmethod_raw = attr_value(field, "formmethod");
+            char *formmethod = d_lower(formmethod_raw);
+            free(formmethod_raw);
+            char *formenctype = attr_value(field, "formenctype");
+
+            if (!first_field) dbuf_puts(&out, ",");
+            first_field = false;
+            char *ql = json_quote(label), *qn = json_quote(name), *qt = json_quote(type);
+            char *qv = json_quote(value), *qc = json_quote(caption), *qp = json_quote(placeholder);
+            dbuf_printf(&out, "{\"label\":%s,\"name\":%s,\"type\":%s,\"value\":%s,"
+                        "\"caption\":%s,\"placeholder\":%s,\"checked\":%s,\"disabled\":%s,\"required\":%s",
+                        ql, qn, qt, qv, qc, qp,
+                        has_attr(field, "checked") ? "true" : "false",
+                        has_attr(field, "disabled") ? "true" : "false",
+                        has_attr(field, "required") ? "true" : "false");
+            if (*formaction) { char *qa = json_quote(formaction); dbuf_printf(&out, ",\"formaction\":%s", qa); free(qa); }
+            if (*formmethod) { char *qm = json_quote(formmethod); dbuf_printf(&out, ",\"formmethod\":%s", qm); free(qm); }
+            if (*formenctype) { char *qe = json_quote(formenctype); dbuf_printf(&out, ",\"formenctype\":%s", qe); free(qe); }
+            dbuf_puts(&out, ",\"options\":");
+            if (d_eq(tag, "select")) append_form_options_json(field_node, &out);
+            else dbuf_puts(&out, "[]");
+            dbuf_puts(&out, "}");
+            free(ql); free(qn); free(qt); free(qv); free(qc); free(qp);
+            free(label); free(name); free(type); free(value); free(caption); free(placeholder);
+            free(formaction); free(formmethod); free(formenctype); free(tag);
+        }
+        dbuf_puts(&out, "]}");
+    }
+    free(controls);
+    free(form_nodes.items);
+    for (size_t i = 0; i < record_count; ++i) {
+        free(records[i].id); free(records[i].action); free(records[i].method); free(records[i].enctype);
+    }
+    free(records);
+    dbuf_puts(&out, "]");
+    return dbuf_take(&out);
 }
 
 /* Seconds from the spellings pages actually use: a bare number, or an ISO-8601

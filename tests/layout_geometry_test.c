@@ -232,18 +232,21 @@ int main(void)
         ".form-field-label{display:block;text-align:left}"
         ".form-field-input{display:block;width:240px;height:28px;margin:3px 0 0;"
         "padding:10px;border:1px solid #000}.form-card form input{padding:0;border-width:0}</style>"
-        "<main class=\"form-card\"><form action=\"https://example.test/search\" method=\"get\">"
+        "<main class=\"form-card\"><form action=\"https://example.test/search\" method=\"get\""
+        " enctype=\"application/x-www-form-urlencoded\">"
         "<label class=\"form-field-label\" for=\"query\">Query</label>"
         "<input id=\"query\" class=\"form-field-input\" type=\"search\""
         " name=\"q\" value=\"reader\">"
         "<input type=\"hidden\" name=\"token\" value=\"keep\">"
-        "<button type=\"submit\" name=\"go\">Search</button></form></main>";
+        "<button type=\"submit\" name=\"go\" formaction=\"https://example.test/confirm\""
+        " formmethod=\"post\" formenctype=\"multipart/form-data\">Search</button></form></main>";
     size_t count = d_page_measure_form_boxes(html, 760, 800, NULL, NULL, 0);
     assert(count == 3);
     DFormBox boxes[3] = {0};
     assert(d_page_measure_form_boxes(html, 760, 800, NULL, boxes, 3) == 3);
     assert(strcmp(boxes[0].type, "search") == 0);
     assert(strcmp(boxes[0].name, "q") == 0);
+    assert(strcmp(boxes[0].enctype, "application/x-www-form-urlencoded") == 0);
     /* The reader gives every input the same explicit height as its GTK
        overlay. That makes the layout reserve the vertical space rather than
        putting the next label where an empty input's zero-height content box
@@ -257,7 +260,9 @@ int main(void)
     assert(strcmp(boxes[2].tag, "button") == 0);
     assert(strcmp(boxes[2].caption, "Search") == 0);
     assert(boxes[2].width > 0 && boxes[2].height > 0);
-    assert(strcmp(boxes[2].action, "https://example.test/search") == 0);
+    assert(strcmp(boxes[2].action, "https://example.test/confirm") == 0);
+    assert(strcmp(boxes[2].method, "post") == 0);
+    assert(strcmp(boxes[2].enctype, "multipart/form-data") == 0);
 
     /* The GTK shell receives a compact representation of every native control
        it needs to instantiate. In particular, a select retains option IDs and

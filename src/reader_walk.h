@@ -64,6 +64,7 @@ typedef struct {
     unsigned form_index;       /* document order among forms, from 0 */
     const char *action;
     const char *method;        /* "get" unless the form says otherwise */
+    const char *enctype;       /* effective form encoding */
     const char *tag;           /* input, button, select, textarea */
     const char *type_attr;     /* the type attribute exactly as written */
     const char *type;          /* data-distill-type, else type, else "text" */

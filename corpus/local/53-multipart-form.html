@@ -1,0 +1,15 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Multipart upload</title>
+<!--
+  The form declares multipart/form-data and contains a file input. Extraction
+  records both; the reader template carries the encoding, and submission must
+  refuse rather than silently send URL-encoded data.
+-->
+<form id="upload" action="/upload" method="post" enctype="multipart/form-data">
+  <label for="title">Title</label>
+  <input id="title" name="title" value="Report">
+  <label for="file">File</label>
+  <input id="file" name="file" type="file">
+  <button type="submit">Upload</button>
+</form>

@@ -815,6 +815,7 @@ static void on_control(void *opaque, const ReaderControl *source)
     *control = (ReaderLayoutControl){
         .in_form = source->in_form, .form_index = source->form_index,
         .action = d_strdup(source->action), .method = d_strdup(source->method),
+        .enctype = d_strdup(source->enctype),
         .tag = d_strdup(source->tag), .type = d_strdup(source->type),
         .id = d_strdup(source->id), .name = d_strdup(source->name),
         .value = d_strdup(source->value), .placeholder = d_strdup(source->placeholder),
@@ -1215,7 +1216,7 @@ void reader_layout_free(ReaderLayout *layout)
     free(layout->links);
     for (size_t i = 0; i < layout->control_count; ++i) {
         ReaderLayoutControl *c = &layout->controls[i];
-        free(c->action); free(c->method); free(c->tag); free(c->type); free(c->id);
+        free(c->action); free(c->method); free(c->enctype); free(c->tag); free(c->type); free(c->id);
         free(c->name); free(c->value); free(c->placeholder); free(c->caption); free(c->options);
     }
     free(layout->controls);

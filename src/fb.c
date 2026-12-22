@@ -1395,10 +1395,13 @@ static void submit_form(size_t submitter)
     DFormBox *source = &page->controls[submitter];
     DFormRequest request;
     DFormStatus status = d_form_build(fields, count, submitter, source->action,
-                                      *source->method ? source->method : "get", &request);
+                                      *source->method ? source->method : "get",
+                                      source->enctype, &request);
     free(fields);
     if (status == D_FORM_MISSING_REQUIRED) set_status("Complete required field: %s", request.missing);
     else if (status == D_FORM_BLOCKED) set_status("Form blocked: unsupported action URI scheme");
+    else if (status == D_FORM_UNSUPPORTED_ENCODING)
+        set_status("Form not sent: %s", request.unsupported ? request.unsupported : "unsupported encoding");
     else if (status == D_FORM_OK) {
         bool post = !strcmp(request.method, "POST");
         navigate(request.target, post ? "POST" : NULL, post ? request.body : NULL, false);

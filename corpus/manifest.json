@@ -1651,6 +1651,44 @@
         {"stage": "cells", "columns": 80, "expect": "[ Search ]"},
         {"stage": "markdown", "expect_order": ["Step 1", "Do this first", "one()", "Step 2", "Do this next", "two()"]}
       ]
+    },
+    {
+      "id": "52-form-association",
+      "path": "52-form-association.html",
+      "gate": true,
+      "plan_section": "Extraction breadth, form ownership and submitter overrides",
+      "exercises": ["form-document-order", "external-form-field", "formaction", "formmethod"],
+      "why": "Controls belong to the form in document order, including an external field associated by form=\"f\"; a submitter's formaction and formmethod override the form's own values.",
+      "assertions": [
+        {"stage": "extract", "path": "forms[0].fields[0].type", "expect": "submit"},
+        {"stage": "extract", "path": "forms[0].fields[0].caption", "expect": "Buy"},
+        {"stage": "extract", "path": "forms[0].fields[0].formaction", "expect": "/confirm"},
+        {"stage": "extract", "path": "forms[0].fields[0].formmethod", "expect": "get"},
+        {"stage": "extract", "path": "forms[0].fields[1].name", "expect": "name"},
+        {"stage": "extract", "path": "forms[0].fields[2].name", "expect": "coupon"},
+        {"stage": "extract", "path": "forms[0].fields", "expect_order": ["Buy", "name", "coupon"]},
+        {"stage": "template", "expect": "action=\"http://127.0.0.1"},
+        {"stage": "template", "expect": "formaction=\"http://127.0.0.1"},
+        {"stage": "template", "expect": "formmethod=\"get\""},
+        {"stage": "cells", "columns": 80, "expect_order": ["Buy", "name", "coupon"]}
+      ]
+    },
+    {
+      "id": "53-multipart-form",
+      "path": "53-multipart-form.html",
+      "gate": true,
+      "plan_section": "Extraction breadth, unsupported form encoding",
+      "exercises": ["enctype", "file-input", "template-form-attributes"],
+      "why": "A form declaring multipart/form-data and containing a file input must carry its encoding into the reader template so submission can refuse it explicitly.",
+      "assertions": [
+        {"stage": "extract", "path": "forms[0].enctype", "expect": "multipart/form-data"},
+        {"stage": "extract", "path": "forms[0].fields[0].name", "expect": "title"},
+        {"stage": "extract", "path": "forms[0].fields[1].name", "expect": "file"},
+        {"stage": "extract", "path": "forms[0].fields[1].type", "expect": "file"},
+        {"stage": "extract", "path": "forms[0].fields[2].type", "expect": "submit"},
+        {"stage": "template", "expect": "enctype=\"multipart/form-data\""},
+        {"stage": "template", "expect": "type=\"file\""}
+      ]
     }
   ],
   "live": [

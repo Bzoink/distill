@@ -3132,6 +3132,7 @@ static void append_json_forms(Engine *engine, JSValueConst forms, DBuffer *outpu
         JSValue form = JS_GetPropertyUint32(engine->context, forms, (uint32_t)form_index);
         char *action = json_property_string(engine, form, "action");
         char *method = json_property_string(engine, form, "method");
+        char *enctype = json_property_string(engine, form, "enctype");
         JSValue fields = JS_GetPropertyStr(engine->context, form, "fields");
         if (form_index == 0) append_section_marker(output, "forms");
         dbuf_puts(output, form_index == 0
@@ -3139,6 +3140,7 @@ static void append_json_forms(Engine *engine, JSValueConst forms, DBuffer *outpu
                          : "<section class=\"form-card\"><h2>Form</h2><form");
         append_json_attr(output, "method", *method ? method : "get");
         append_json_attr(output, "action", action);
+        if (*enctype) append_json_attr(output, "enctype", enctype);
         dbuf_puts(output, ">");
         int64_t field_count = json_array_length(engine, fields);
         for (int64_t field_index = 0; field_index < field_count; ++field_index) {
@@ -3149,6 +3151,9 @@ static void append_json_forms(Engine *engine, JSValueConst forms, DBuffer *outpu
             char *value = json_property_string(engine, field, "value");
             char *caption = json_property_string(engine, field, "caption");
             char *placeholder = json_property_string(engine, field, "placeholder");
+            char *formaction = json_property_string(engine, field, "formaction");
+            char *formmethod = json_property_string(engine, field, "formmethod");
+            char *formenctype = json_property_string(engine, field, "formenctype");
             bool checked = json_property_bool(engine, field, "checked");
             bool disabled = json_property_bool(engine, field, "disabled");
             bool required = json_property_bool(engine, field, "required");
@@ -3168,6 +3173,9 @@ static void append_json_forms(Engine *engine, JSValueConst forms, DBuffer *outpu
                 append_json_attr(output, "data-distill-type", type);
                 append_json_attr(output, "name", name);
                 append_json_attr(output, "value", value);
+                if (*formaction) append_json_attr(output, "formaction", formaction);
+                if (*formmethod) append_json_attr(output, "formmethod", formmethod);
+                if (*formenctype) append_json_attr(output, "formenctype", formenctype);
                 append_form_metadata(output, checked, disabled, required);
                 dbuf_puts(output, ">");
                 append_html_escaped(output, *caption ? caption : (*value ? value : "Submit"));
@@ -3224,11 +3232,12 @@ static void append_json_forms(Engine *engine, JSValueConst forms, DBuffer *outpu
                 dbuf_puts(output, ">");
             }
             free(label); free(name); free(type); free(value); free(caption); free(placeholder);
+            free(formaction); free(formmethod); free(formenctype);
             JS_FreeValue(engine->context, options);
             JS_FreeValue(engine->context, field);
         }
         dbuf_puts(output, "</form></section>");
-        free(action); free(method);
+        free(action); free(method); free(enctype);
         JS_FreeValue(engine->context, fields);
         JS_FreeValue(engine->context, form);
     }
@@ -3941,17 +3950,21 @@ static char *reader_template(Engine *engine, const char *json, const char *theme
         append_json_forms(engine, forms, &output);
     } else if (d_eq(shape_kind, "table")) {
         append_json_table(engine, tables, &output);
+        append_json_forms(engine, forms, &output);
     } else if (d_eq(shape_kind, "search-results")) {
         append_json_results(engine, results, &output);
+        append_json_forms(engine, forms, &output);
     } else if (d_eq(shape_kind, "form")) {
         append_json_forms(engine, forms, &output);
     } else if (d_eq(shape_kind, "video")) {
         append_json_blocks(engine, blocks, &output, main_found);
         append_json_videos(engine, videos, &output);
         append_json_links(engine, links, &output);
+        append_json_forms(engine, forms, &output);
     } else if (d_eq(shape_kind, "image-heavy")) {
         append_json_media(engine, media, &output, true);
         append_json_links(engine, links, &output);
+        append_json_forms(engine, forms, &output);
     } else {
         append_json_blocks(engine, blocks, &output, main_found);
         append_json_table(engine, tables, &output);

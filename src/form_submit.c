@@ -110,8 +110,18 @@ static bool field_is_successful(const DFormField *field, const DFormField *submi
     return true;
 }
 
+static bool urlencoded_enctype(const char *enctype)
+{
+    if (!enctype) return true;
+    char *trimmed = d_trim(enctype);
+    bool ok = !*trimmed || d_casecmp(trimmed, "application/x-www-form-urlencoded") == 0;
+    free(trimmed);
+    return ok;
+}
+
 DFormStatus d_form_build(const DFormField *fields, size_t count, size_t submitter_index,
-                         const char *action, const char *method, DFormRequest *out)
+                         const char *action, const char *method, const char *enctype,
+                         DFormRequest *out)
 {
     *out = (DFormRequest){0};
     if (!fields || submitter_index >= count) return D_FORM_EMPTY;
@@ -120,6 +130,17 @@ DFormStatus d_form_build(const DFormField *fields, size_t count, size_t submitte
     size_t in_form = 0;
     for (size_t i = 0; i < count; ++i) in_form += fields[i].form_index == form;
     if (!in_form) return D_FORM_EMPTY;
+
+    if (!urlencoded_enctype(enctype)) {
+        out->unsupported = d_cat2("unsupported form encoding: ", enctype ? enctype : "");
+        return D_FORM_UNSUPPORTED_ENCODING;
+    }
+    for (size_t i = 0; i < count; ++i) {
+        if (fields[i].form_index == form && type_is(&fields[i], "file")) {
+            out->unsupported = d_strdup("file uploads are not supported");
+            return D_FORM_UNSUPPORTED_ENCODING;
+        }
+    }
 
     for (size_t i = 0; i < count; ++i) {
         const DFormField *field = &fields[i];
@@ -160,5 +181,6 @@ void d_form_request_free(DFormRequest *request)
     if (request->body) memset(request->body, 0, strlen(request->body));
     free(request->body);
     free(request->missing);
+    free(request->unsupported);
     *request = (DFormRequest){0};
 }
