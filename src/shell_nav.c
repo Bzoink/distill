@@ -1,4 +1,4 @@
-/* One engine run per navigation; see shell_nav.h. */
+/* Engine runs and live page sessions; see shell_nav.h. */
 
 #include "shell_nav.h"
 
@@ -109,20 +109,17 @@ bool d_nav_start(DShellNav *nav, const DNavOptions *options, const char *url,
     }
     if (options->native_forms) d_request_file_add(&request, "native-forms", NULL);
     d_request_file_add(&request, "progress", NULL);
+    if (options->persistent) d_request_file_add(&request, "persistent", NULL);
     if (https_guessed) d_request_file_add(&request, "https-optional", NULL);
     if (method && *method) d_request_file_add(&request, "request-method", method);
-    if (options->action && *options->action && options->action_node > 0) {
-        d_request_file_add(&request, "action", options->action);
-        snprintf(number, sizeof(number), "%ld", options->action_node);
-        d_request_file_add(&request, "node-id", number);
-    }
     if (body_path) d_request_file_add(&request, "request-data-file", body_path);
     if (options->session_file) d_request_file_add(&request, "session-file", options->session_file);
     d_request_file_add(&request, "script-cap-ms", "5000");
     char *request_path = d_request_file_write(&request);
     const char *argv[] = {options->engine, "--request", request_path, NULL};
     char *spawn_error = NULL;
-    DProc *engine = request_path ? d_proc_spawn(argv, D_PROC_PIPE, D_PROC_PIPE, &spawn_error) : NULL;
+    DProc *engine = request_path ? d_proc_spawn_io(argv, options->persistent, D_PROC_PIPE,
+                                                   D_PROC_PIPE, &spawn_error) : NULL;
     if (!engine) {
         char message[512];
         snprintf(message, sizeof(message), "Unable to start the engine %s",
@@ -135,7 +132,8 @@ bool d_nav_start(DShellNav *nav, const DNavOptions *options, const char *url,
         if (request_path) { d_fs_remove(request_path); free(request_path); }
         return false;
     }
-    *nav = (DShellNav){.active = true, .engine = engine, .url = d_strdup(url),
+    *nav = (DShellNav){.active = true, .persistent = options->persistent,
+                       .engine = engine, .url = d_strdup(url),
                        .template_path = template_path,
                        .browse_template_path = browse_template_path,
                        .body_path = body_path, .request_path = request_path, .kind = kind};
@@ -155,9 +153,82 @@ size_t d_nav_handles(const DShellNav *nav, int *handles, size_t capacity)
     return count;
 }
 
+static char *json_field_string(const char *line, const char *key)
+{
+    char pattern[64];
+    snprintf(pattern, sizeof(pattern), "\"%s\":\"", key);
+    const char *at = strstr(line, pattern);
+    if (!at) return NULL;
+    at += strlen(pattern);
+    DBuffer out;
+    dbuf_init(&out);
+    for (; *at && *at != '"'; ++at) {
+        if (*at == '\\' && at[1]) {
+            ++at;
+            switch (*at) {
+            case 'n': dbuf_puts(&out, "\n"); break;
+            case 'r': dbuf_puts(&out, "\r"); break;
+            case 't': dbuf_puts(&out, "\t"); break;
+            default: dbuf_append(&out, at, 1); break;
+            }
+        } else dbuf_append(&out, at, 1);
+    }
+    if (!out.data) dbuf_puts(&out, "");
+    return dbuf_take(&out);
+}
+
+static long json_field_long(const char *line, const char *key, long fallback)
+{
+    char pattern[64];
+    snprintf(pattern, sizeof(pattern), "\"%s\":", key);
+    const char *at = strstr(line, pattern);
+    if (!at) return fallback;
+    char *end = NULL;
+    long value = strtol(at + strlen(pattern), &end, 10);
+    return end == at + strlen(pattern) ? fallback : value;
+}
+
+static void consume_reply(DShellNav *nav, const char *line)
+{
+    bool ok = strstr(line, "\"ok\":true") != NULL;
+    if (!nav->loaded) {
+        if (!ok) {
+            char *message = json_field_string(line, "error");
+            if (message && *message) {
+                dbuf_puts(&nav->diagnostics, message);
+                dbuf_puts(&nav->diagnostics, "\n");
+            }
+            free(message);
+            return;
+        }
+        nav->loaded = true;
+        nav->ready = true;
+        nav->generation = (int)json_field_long(line, "generation", 0);
+        nav->focus = json_field_long(line, "focus", -1);
+        nav->challenge = strstr(line, "\"challenge\":true") != NULL;
+        return;
+    }
+    if (!nav->action_pending) return;
+    nav->action_pending = false;
+    if (ok) {
+        nav->generation = (int)json_field_long(line, "generation", nav->generation);
+        nav->focus = json_field_long(line, "focus", nav->focus);
+        free(nav->default_action);
+        nav->default_action = json_field_string(line, "default_action");
+        nav->action_updated = true;
+    } else {
+        char *message = json_field_string(line, "error");
+        snprintf(nav->action_error, sizeof(nav->action_error), "%s",
+                 message && *message ? message : "action failed");
+        free(message);
+        nav->action_rejected = true;
+    }
+}
+
 /* One record per line: "progress PERCENT PHASE" while the page loads,
-   "location URL" once the engine knows where the page really came from. */
-static void consume_progress(DShellNav *nav)
+   "location URL" once the engine knows where the page really came from, and
+   JSON replies from a live session. */
+static void consume_lines(DShellNav *nav)
 {
     char *start = nav->pending.data;
     if (!start) return;
@@ -173,6 +244,8 @@ static void consume_progress(DShellNav *nav)
         } else if (!strncmp(start, "location ", 9) && start[9]) {
             free(nav->location);
             nav->location = d_strdup(start + 9);
+        } else if (nav->persistent && start[0] == '{') {
+            consume_reply(nav, start);
         }
         start = newline + 1;
     }
@@ -205,17 +278,44 @@ DNavOutcome d_nav_service(DShellNav *nav)
     if (!nav->active) return D_NAV_FAILED;
     if (d_proc_output(nav->engine) >= 0) {
         drain(nav, false, &nav->pending);
-        consume_progress(nav);
+        consume_lines(nav);
     }
     if (d_proc_errors(nav->engine) >= 0) drain(nav, true, &nav->diagnostics);
-    if (d_proc_output(nav->engine) >= 0 || d_proc_errors(nav->engine) >= 0) return D_NAV_RUNNING;
-    DProcStatus status = d_proc_wait(nav->engine);
-    int code = status.exited ? status.code : -1;
-    if (code == 0) return D_NAV_LOADED;
-    if (code == 4) return D_NAV_CHALLENGE;
-    if (nav->template_path) d_fs_remove(nav->template_path);
-    if (nav->browse_template_path) d_fs_remove(nav->browse_template_path);
-    return D_NAV_FAILED;
+    bool pipes_open = d_proc_output(nav->engine) >= 0 || d_proc_errors(nav->engine) >= 0;
+    if (!nav->persistent) {
+        if (pipes_open) return D_NAV_RUNNING;
+        DProcStatus status = d_proc_wait(nav->engine);
+        int code = status.exited ? status.code : -1;
+        if (code == 0) return D_NAV_LOADED;
+        if (code == 4) return D_NAV_CHALLENGE;
+        if (nav->template_path) d_fs_remove(nav->template_path);
+        if (nav->browse_template_path) d_fs_remove(nav->browse_template_path);
+        return D_NAV_FAILED;
+    }
+    if (!nav->loaded) {
+        if (pipes_open && !d_proc_poll_exit(nav->engine, NULL)) return D_NAV_RUNNING;
+        if (nav->template_path) d_fs_remove(nav->template_path);
+        if (nav->browse_template_path) d_fs_remove(nav->browse_template_path);
+        return D_NAV_FAILED;
+    }
+    if (nav->ready) {
+        nav->ready = false;
+        return nav->challenge ? D_NAV_CHALLENGE : D_NAV_LOADED;
+    }
+    if (nav->action_updated) {
+        nav->action_updated = false;
+        return D_NAV_UPDATED;
+    }
+    if (nav->action_rejected) {
+        nav->action_rejected = false;
+        return D_NAV_ACTION_REJECTED;
+    }
+    if (pipes_open && !d_proc_poll_exit(nav->engine, NULL)) return D_NAV_RUNNING;
+    if (nav->action_pending) {
+        nav->action_pending = false;
+        snprintf(nav->action_error, sizeof(nav->action_error), "page session ended");
+    }
+    return D_NAV_SESSION_ENDED;
 }
 
 const char *d_nav_final_url(const DShellNav *nav)
@@ -256,9 +356,87 @@ char *d_nav_failure(const DShellNav *nav)
     return end > start ? d_strndup(text->data + start, end - start) : d_strdup("the engine failed");
 }
 
+bool d_nav_is_live(const DShellNav *nav)
+{
+    return nav && nav->active && nav->persistent && nav->loaded;
+}
+
+bool d_nav_is_loading(const DShellNav *nav)
+{
+    return nav && nav->active && !nav->loaded;
+}
+
+int d_nav_generation(const DShellNav *nav)
+{
+    return nav ? nav->generation : -1;
+}
+
+const char *d_nav_action_error(const DShellNav *nav)
+{
+    return nav && nav->action_error[0] ? nav->action_error : "action failed";
+}
+
+bool d_nav_action(DShellNav *nav, const char *kind, long node, const char *value,
+                  char **error)
+{
+    *error = NULL;
+    if (!d_nav_is_live(nav)) {
+        *error = d_strdup("This page is a snapshot; reload to interact");
+        return false;
+    }
+    if (nav->action_pending) {
+        *error = d_strdup("An action is already running");
+        return false;
+    }
+    const char *command = NULL;
+    if (kind && d_ieq(kind, "click")) command = "CLICK";
+    else if (kind && d_ieq(kind, "input")) command = "INPUT";
+    else if (kind && d_ieq(kind, "change")) command = "CHANGE";
+    else if (kind && d_ieq(kind, "expand")) command = "EXPAND";
+    else if (kind && d_ieq(kind, "submit")) command = "SUBMIT";
+    else if (kind && d_ieq(kind, "scroll")) command = "SCROLL";
+    if (!command) {
+        *error = d_strdup("Unsupported action");
+        return false;
+    }
+    if (d_eq(command, "SCROLL")) {
+        if (!d_proc_write(nav->engine, "SCROLL\n", 7)) {
+            *error = d_strdup("The page session has ended");
+            return false;
+        }
+    } else {
+        if (node <= 0) {
+            *error = d_strdup("Invalid action target");
+            return false;
+        }
+        DBuffer line;
+        dbuf_init(&line);
+        dbuf_printf(&line, "%s %d %ld", command, nav->generation, node);
+        if (value && *value) {
+            dbuf_puts(&line, " ");
+            for (const char *at = value; *at; ++at)
+                dbuf_append(&line, (*at == '\n' || *at == '\r') ? " " : at, 1);
+        }
+        dbuf_puts(&line, "\n");
+        bool written = d_proc_write(nav->engine, line.data, line.length);
+        dbuf_free(&line);
+        if (!written) {
+            *error = d_strdup("The page session has ended");
+            return false;
+        }
+    }
+    nav->action_pending = true;
+    nav->action_updated = false;
+    nav->action_rejected = false;
+    nav->action_error[0] = '\0';
+    return true;
+}
+
 void d_nav_cleanup(DShellNav *nav)
 {
+    if (nav->engine) d_proc_terminate(nav->engine);
     d_proc_free(nav->engine);
+    free(nav->default_action);
     if (nav->body_path) { d_fs_remove(nav->body_path); free(nav->body_path); }
     if (nav->request_path) { d_fs_remove(nav->request_path); free(nav->request_path); }
     dbuf_free(&nav->pending);

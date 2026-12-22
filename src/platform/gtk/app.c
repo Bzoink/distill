@@ -7,6 +7,7 @@
 #include "media_audio.h"
 #include "app_icon.h"
 #include "dproc.h"
+#include "shell_nav.h"
 #include <glib/gstdio.h>
 #include <glib-unix.h>
 #include <signal.h>
@@ -195,8 +196,6 @@ typedef struct {
     char *method;
     char *data;
     char *theme;
-    char *action;
-    long action_node;
     int zoom;
     int width;
     LoadProgress *progress;
@@ -218,6 +217,7 @@ typedef struct {
     bool challenge;
     guint serial;
     bool replace_current;
+    DShellNav *session;
 } LoadResult;
 
 struct App {
@@ -305,6 +305,12 @@ struct App {
     bool loading;
     bool updating_theme;
     bool updating_zoom;
+    DShellNav *session;
+    guint session_source;
+    bool restore_action_view;
+    bool restore_action_focus;
+    char restore_action_node[32];
+    char restore_action_kind[16];
 };
 
 static void app_ref(App *app)
@@ -862,7 +868,6 @@ static void free_load_request(LoadRequest *request)
     g_free(request->method);
     g_free(request->data);
     g_free(request->theme);
-    g_free(request->action);
     load_progress_unref(request->progress);
     g_free(request);
 }
@@ -877,6 +882,10 @@ static void free_load_result(LoadResult *result)
     g_free(result->browse_template_path);
     g_free(result->theme);
     g_free(result->error);
+    if (result->session) {
+        d_nav_cancel(result->session);
+        g_free(result->session);
+    }
     g_free(result);
 }
 
@@ -889,8 +898,6 @@ static void add_arg(GPtrArray *arguments, const char *value)
    engine process, so without a shared cookie file a user who signs in is
    signed out again by their next click. */
 static char *session_file = NULL;
-static char *pending_action_kind = NULL;
-static long pending_action_node = 0;
 
 static const char *session_file_path(void)
 {
@@ -983,155 +990,25 @@ static void consume_progress(GString *pending, const char *bytes, size_t length,
     g_string_erase(pending, 0, (gssize)(start - pending->str));
 }
 
-/* Read both pipes until the engine closes them. Both, because a run with a
-   lot to say on stderr would otherwise fill that pipe and stop with nobody
-   draining it; as it happens rather than at the end, because a progress
-   record that arrives after the page does is no use to anyone. */
-static void read_engine_output(int out_fd, int err_fd, LoadProgress *progress,
-                               GString *diagnostics, char **location)
+static void app_end_session(App *app)
 {
-    GString *pending = g_string_new(NULL);
-    struct pollfd fds[2] = {{out_fd, POLLIN, 0}, {err_fd, POLLIN, 0}};
-    int open_pipes = 2;
-    while (open_pipes > 0) {
-        if (poll(fds, 2, -1) < 0) {
-            if (errno == EINTR) continue;
-            break;
-        }
-        for (int i = 0; i < 2; ++i) {
-            if (fds[i].fd < 0 || !fds[i].revents) continue;
-            char buffer[4096];
-            ssize_t got = read(fds[i].fd, buffer, sizeof buffer);
-            if (got > 0) {
-                if (i == 0) consume_progress(pending, buffer, (size_t)got, progress, location);
-                else g_string_append_len(diagnostics, buffer, (gssize)got);
-                continue;
-            }
-            if (got < 0 && (errno == EINTR || errno == EAGAIN)) continue;
-            close(fds[i].fd);
-            fds[i].fd = -1;
-            --open_pipes;
-        }
+    if (!app) return;
+    if (app->session_source) {
+        g_source_remove(app->session_source);
+        app->session_source = 0;
     }
-    g_string_free(pending, TRUE);
-}
-
-static bool run_engine(const LoadRequest *request, const char *template_path,
-                       const char *browse_template_path,
-                       char **error_message, char **final_url,
-                       bool *challenge)
-{
-    if (challenge) *challenge = false;
-    char *engine = engine_path();
-    if (!engine) return false;
-    GPtrArray *arguments = g_ptr_array_new_with_free_func(g_free);
-    add_arg(arguments, engine);
-    add_arg(arguments, "--url");
-    add_arg(arguments, request->url);
-    add_arg(arguments, "--template");
-    add_arg(arguments, template_path);
-    add_arg(arguments, "--browse-template");
-    add_arg(arguments, browse_template_path);
-    add_arg(arguments, "--width");
-    char *width = g_strdup_printf("%d", request->width);
-    add_arg(arguments, width);
-    g_free(width);
-    /* 0 means "as tall as the content". A reader page is as long as what it
-       has to say, and a fixed surface silently drops the rest: the page looks
-       finished and simply stops. */
-    add_arg(arguments, "--height");
-    add_arg(arguments, "0");
-    add_arg(arguments, "--theme");
-    add_arg(arguments, request->theme);
-    add_arg(arguments, "--zoom");
-    char *zoom = g_strdup_printf("%d", request->zoom);
-    add_arg(arguments, zoom);
-    g_free(zoom);
-    add_arg(arguments, "--native-forms");
-    add_arg(arguments, "--progress");
-    if (request->action && *request->action && request->action_node > 0) {
-        add_arg(arguments, "--action");
-        add_arg(arguments, request->action);
-        char *node = g_strdup_printf("%ld", request->action_node);
-        add_arg(arguments, "--node-id");
-        add_arg(arguments, node);
-        g_free(node);
+    if (app->session) {
+        DShellNav *session = app->session;
+        app->session = NULL;
+        d_nav_cancel(session);
+        g_free(session);
     }
-    if (request->https_guessed) add_arg(arguments, "--https-optional");
-    if (request->method && *request->method) {
-        add_arg(arguments, "--request-method");
-        add_arg(arguments, request->method);
-    }
-    char *body_path = NULL;
-    if (request->data && *request->data) {
-        body_path = write_private_body(request->data);
-        if (!body_path) {
-            g_ptr_array_free(arguments, TRUE);
-            g_free(engine);
-            if (error_message) *error_message = g_strdup("unable to stage the request body");
-            return false;
-        }
-        add_arg(arguments, "--request-data-file");
-        add_arg(arguments, body_path);
-    }
-    const char *session = session_file_path();
-    if (session) {
-        add_arg(arguments, "--session-file");
-        add_arg(arguments, session);
-    }
-    add_arg(arguments, "--script-cap-ms");
-    add_arg(arguments, "5000");
-    g_ptr_array_add(arguments, NULL);
-
-    GError *error = NULL;
-    GPid child = 0;
-    gint out_fd = -1, err_fd = -1;
-    /* Spawned with pipes rather than run to completion: the run reports where
-       it has got to while it is still running, and this is the end that
-       listens. The child is not reaped by GLib so its status can be collected
-       here, on the thread that is already waiting for it. */
-    gboolean spawned = g_spawn_async_with_pipes(NULL, (char **)arguments->pdata, NULL,
-                                                G_SPAWN_SEARCH_PATH | G_SPAWN_DO_NOT_REAP_CHILD,
-                                                NULL, NULL, &child, NULL, &out_fd, &err_fd,
-                                                &error);
-    GString *diagnostics = g_string_new(NULL);
-    int wait_status = 0;
-    bool waited = false;
-    if (spawned) {
-        read_engine_output(out_fd, err_fd, request->progress, diagnostics, final_url);
-        pid_t reaped;
-        while ((reaped = waitpid(child, &wait_status, 0)) < 0 && errno == EINTR) {}
-        /* A status only means something if it was actually collected: a child
-           lost to someone else's wait must not read as a clean exit. */
-        waited = reaped == (pid_t)child;
-        g_spawn_close_pid(child);
-    }
-    if (body_path) {
-        unlink(body_path);
-        g_free(body_path);
-    }
-    bool access_challenge = spawned && waited && WIFEXITED(wait_status) &&
-                            WEXITSTATUS(wait_status) == DISTILL_ENGINE_CHALLENGE_EXIT;
-    if (challenge) *challenge = access_challenge;
-    bool ok = spawned && waited &&
-              (access_challenge || g_spawn_check_wait_status(wait_status, &error));
-    if (!ok && error_message) {
-        const char *message = error ? error->message
-                                    : (diagnostics->len ? diagnostics->str : "engine failed");
-        *error_message = g_strdup(message && *message ? message : "engine failed");
-    }
-    if (error) g_error_free(error);
-    g_string_free(diagnostics, TRUE);
-    g_ptr_array_free(arguments, TRUE);
-    g_free(engine);
-    return ok;
 }
 
 static void load_worker(GTask *task, gpointer source_object, gpointer task_data,
                         GCancellable *cancellable)
 {
     (void)source_object;
-    (void)cancellable;
     LoadRequest *request = task_data;
     LoadResult *result = g_new0(LoadResult, 1);
     result->url = g_strdup(request->url);
@@ -1139,28 +1016,71 @@ static void load_worker(GTask *task, gpointer source_object, gpointer task_data,
     result->zoom = request->zoom;
     result->serial = request->serial;
     result->replace_current = request->replace_current;
-    result->template_path = temporary_path("distill-template-XXXXXX");
-    result->browse_template_path = temporary_path("distill-browse-XXXXXX");
-    if (!result->template_path || !result->browse_template_path) {
-        result->error = g_strdup("unable to create temporary page files");
+    char *engine = engine_path();
+    DShellNav *nav = g_new0(DShellNav, 1);
+    DNavOptions options = {
+        .engine = engine ? engine : "distill",
+        .theme = request->theme,
+        .zoom = request->zoom,
+        .session_file = session_file_path(),
+        .width = request->width,
+        .native_forms = true,
+        .persistent = true,
+    };
+    char *error = NULL;
+    bool started = d_nav_start(nav, &options,
+                               request->url,
+                               request->method && *request->method ? request->method : NULL,
+                               request->data && *request->data ? request->data : NULL,
+                               request->https_guessed,
+                               request->replace_current ? D_NAV_RELOAD : D_NAV_NEW,
+                               &error);
+    if (!started) {
+        result->error = error ? g_strdup(error) : g_strdup("unable to start the engine");
+        free(error);
+        g_free(nav);
     } else {
-        char *final_url = NULL;
-        result->ok = run_engine(request, result->template_path, result->browse_template_path,
-                                &result->error, &final_url,
-                                &result->challenge);
-        /* Record where the page came from, not where the request was aimed.
-           A redirect -- or a scheme the engine had to correct -- means those
-           differ, and reloading or going back to the address that only
-           pointed here would repeat the wrong request. Checked before it is
-           believed: it decides what the address bar shows and what the next
-           navigation resolves against. */
-        if (result->ok && final_url && *final_url && page_uri_allowed(final_url)) {
-            g_free(result->url);
-            result->url = final_url;
+        DNavOutcome outcome = D_NAV_RUNNING;
+        while (!g_cancellable_is_cancelled(cancellable)) {
+            int handles[2];
+            size_t count = d_nav_handles(nav, handles, 2);
+            DPollItem items[2];
+            for (size_t i = 0; i < count; ++i)
+                items[i] = (DPollItem){handles[i], false};
+            d_poll(items, count, 100);
+            outcome = d_nav_service(nav);
+            load_progress_set(request->progress, nav->percent, nav->phase);
+            if (outcome != D_NAV_RUNNING) break;
+        }
+        if (g_cancellable_is_cancelled(cancellable)) {
+            d_nav_cancel(nav);
+            result->error = g_strdup("cancelled");
+            g_free(nav);
+        } else if (outcome == D_NAV_LOADED || outcome == D_NAV_CHALLENGE) {
+            result->ok = true;
+            result->challenge = outcome == D_NAV_CHALLENGE;
+            const char *final_url = d_nav_final_url(nav);
+            if (final_url && *final_url && page_uri_allowed(final_url)) {
+                g_free(result->url);
+                result->url = g_strdup(final_url);
+            }
+            result->template_path = d_nav_take_template(nav);
+            result->browse_template_path = d_nav_take_browse_template(nav);
+            if (outcome == D_NAV_CHALLENGE) {
+                d_nav_cancel(nav);
+                g_free(nav);
+            } else {
+                result->session = nav;
+            }
         } else {
-            g_free(final_url);
+            char *why = d_nav_failure(nav);
+            result->error = why ? g_strdup(why) : g_strdup("engine failed");
+            free(why);
+            d_nav_cleanup(nav);
+            g_free(nav);
         }
     }
+    g_free(engine);
     g_task_return_pointer(task, result, (GDestroyNotify)free_load_result);
 }
 
@@ -2817,14 +2737,34 @@ static void form_submit(App *app, const FormControl *submit_control)
     if (!submit_control) return;
     if (!submit_control->box.in_form &&
         *submit_control->box.action_kind && *submit_control->box.node) {
-        const DAppPage *page = d_app_history_current(&app->history);
-        if (!page) return;
+        if (!app->session || !d_nav_is_live(app->session)) {
+            set_status(app, "This page is a snapshot; reload to interact");
+            return;
+        }
         long node = strtol(submit_control->box.node, NULL, 10);
         if (node <= 0) { set_status(app, "Invalid action target"); return; }
-        g_free(pending_action_kind);
-        pending_action_kind = g_strdup(submit_control->box.action_kind);
-        pending_action_node = node;
-        app_navigate(app, page->url, NULL, NULL, false, false);
+        app->restore_action_view = true;
+        app->reader_scroll_y = visible_scroll_y(app);
+        app->restore_action_focus = false;
+        GtkWidget *focus = gtk_window_get_focus(GTK_WINDOW(app->window));
+        for (size_t i = 0; focus && i < app->control_count; ++i) {
+            if (app->controls[i].widget == focus && app->controls[i].box.node[0]) {
+                g_strlcpy(app->restore_action_node, app->controls[i].box.node,
+                          sizeof app->restore_action_node);
+                g_strlcpy(app->restore_action_kind, app->controls[i].box.action_kind,
+                          sizeof app->restore_action_kind);
+                app->restore_action_focus = true;
+                break;
+            }
+        }
+        char *error = NULL;
+        if (!d_nav_action(app->session, submit_control->box.action_kind, node, NULL, &error)) {
+            app->restore_action_view = false;
+            set_status(app, error ? error : "The action could not be sent");
+            free(error);
+            return;
+        }
+        set_status(app, "Working\xe2\x80\xa6");
         return;
     }
     if (!submit_control->box.in_form) {
@@ -2984,6 +2924,62 @@ static void load_surface(App *app, const DAppPage *page)
     gtk_widget_set_sensitive(app->forward_button, d_app_history_can_forward(&app->history));
 }
 
+static void restore_gtk_action_view(App *app)
+{
+    if (!app->restore_action_view) return;
+    app->restore_action_view = false;
+    bool focused = false;
+    if (app->restore_action_focus) {
+        for (size_t i = 0; i < app->control_count; ++i) {
+            if (strcmp(app->controls[i].box.node, app->restore_action_node) == 0 &&
+                strcmp(app->controls[i].box.action_kind, app->restore_action_kind) == 0) {
+                gtk_widget_grab_focus(app->controls[i].widget);
+                focused = true;
+                break;
+            }
+        }
+    }
+    if (!focused) grab_page_focus(app);
+    schedule_reader_scroll_restore(app);
+}
+
+static gboolean session_tick(gpointer opaque)
+{
+    App *app = opaque;
+    if (!app || app->closing || !app->session) {
+        if (app) app->session_source = 0;
+        return G_SOURCE_REMOVE;
+    }
+    DNavOutcome outcome = d_nav_service(app->session);
+    if (outcome == D_NAV_RUNNING) return G_SOURCE_CONTINUE;
+    if (outcome == D_NAV_UPDATED) {
+        const DAppPage *page = d_app_history_current(&app->history);
+        if (page) {
+            load_surface(app, page);
+            restore_gtk_action_view(app);
+            gtk_window_set_title(GTK_WINDOW(app->window), page->url ? page->url : "Distill");
+            set_status(app, "Ready");
+        } else {
+            app->restore_action_view = false;
+            set_status(app, "The reader page could not be read");
+        }
+        return G_SOURCE_CONTINUE;
+    }
+    if (outcome == D_NAV_ACTION_REJECTED) {
+        app->restore_action_view = false;
+        set_status(app, d_nav_action_error(app->session));
+        return G_SOURCE_CONTINUE;
+    }
+    if (outcome == D_NAV_SESSION_ENDED) {
+        app->restore_action_view = false;
+        set_status(app, "The page session ended; showing a snapshot");
+        app->session_source = 0;
+        app_end_session(app);
+        return G_SOURCE_REMOVE;
+    }
+    return G_SOURCE_CONTINUE;
+}
+
 static void load_done(GObject *source_object, GAsyncResult *result, gpointer opaque)
 {
     (void)source_object;
@@ -3053,6 +3049,11 @@ static void load_done(GObject *source_object, GAsyncResult *result, gpointer opa
     set_status(app, loaded->challenge
                     ? "Access challenge: page content was not available"
                     : "Ready");
+    app->session = loaded->session;
+    loaded->session = NULL;
+    if (app->session && !app->session_source) {
+        app->session_source = g_timeout_add(50, session_tick, app);
+    }
     free_load_result(loaded);
     app_unref(app);
 }
@@ -3072,6 +3073,7 @@ static void app_begin_load(App *app, const char *uri, const char *method,
         set_status(app, "Navigation blocked: use an http(s), file, or local path URL");
         return;
     }
+    app_end_session(app);
     LoadRequest *request = g_new0(LoadRequest, 1);
     request->url = g_strdup(uri);
     request->method = g_strdup(method ? method : "");
@@ -3079,10 +3081,6 @@ static void app_begin_load(App *app, const char *uri, const char *method,
     request->theme = g_strdup(active_theme_id(app));
     request->zoom = active_zoom(app);
     request->width = reader_page_width(app);
-    request->action = pending_action_kind;
-    request->action_node = pending_action_node;
-    pending_action_kind = NULL;
-    pending_action_node = 0;
     request->progress = load_progress_new();
     load_progress_unref(app->progress);
     app->progress = load_progress_ref(request->progress);
@@ -3145,6 +3143,7 @@ static void url_activate(GtkWidget *widget, gpointer opaque)
 
 static void show_history_page(App *app)
 {
+    app_end_session(app);
     const DAppPage *page = d_app_history_current(&app->history);
     if (!page) return;
     load_surface(app, page);
@@ -3575,6 +3574,7 @@ static void app_destroy(GtkWidget *widget, gpointer opaque)
     cancel_reader_scroll_restore(app);
     cancel_relayout(app);
     stop_load_feedback(app);
+    app_end_session(app);
     release_surface(app);
     if (app->document) d_page_destroy(app->document);
     app->document = NULL;

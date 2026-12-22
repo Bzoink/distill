@@ -303,6 +303,17 @@ target_link_libraries(distill-shell-input-test PRIVATE distill-shell)
 distill_enable_assertions(distill-shell-input-test)
 add_test(NAME distill-shell-input COMMAND distill-shell-input-test)
 
+if(NOT WIN32)
+    add_executable(distill-shell-session-test tests/shell_session_test.c)
+    target_link_libraries(distill-shell-session-test PRIVATE distill-shell)
+    target_compile_definitions(distill-shell-session-test PRIVATE
+        DISTILL_SESSION_FIXTURE="${CMAKE_SOURCE_DIR}/corpus/local/63-persistent.html")
+    add_dependencies(distill-shell-session-test distill)
+    distill_enable_assertions(distill-shell-session-test)
+    add_test(NAME distill-shell-session
+             COMMAND distill-shell-session-test $<TARGET_FILE:distill>)
+endif()
+
 add_executable(distill-settings-test tests/settings_test.c)
 target_link_libraries(distill-settings-test PRIVATE distill-shell)
 # The reader's agreement with GKeyFile is checked against GKeyFile itself

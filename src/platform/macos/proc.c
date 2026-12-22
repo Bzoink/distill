@@ -24,6 +24,7 @@ extern char **environ;
 
 struct DProc {
     pid_t pid;
+    int input;
     int output;
     int errors;
     bool ended;
@@ -61,17 +62,19 @@ static int make_pipe(int handles[2])
     return 0;
 }
 
-DProc *d_proc_spawn(const char *const *argv, DProcStream output, DProcStream errors,
-                    char **error)
+DProc *d_proc_spawn_io(const char *const *argv, bool input_pipe,
+                       DProcStream output, DProcStream errors, char **error)
 {
     if (error) *error = NULL;
     if (output == D_PROC_WITH_OUTPUT) output = D_PROC_DISCARD;
     if (errors == D_PROC_WITH_OUTPUT && output != D_PROC_PIPE) errors = D_PROC_DISCARD;
-    int out[2] = {-1, -1}, err[2] = {-1, -1};
-    if ((output == D_PROC_PIPE && make_pipe(out) != 0) ||
+    int in[2] = {-1, -1}, out[2] = {-1, -1}, err[2] = {-1, -1};
+    if ((input_pipe && make_pipe(in) != 0) ||
+        (output == D_PROC_PIPE && make_pipe(out) != 0) ||
         (errors == D_PROC_PIPE && make_pipe(err) != 0)) {
         int code = errno;
         for (int i = 0; i < 2; ++i) {
+            if (in[i] >= 0) close(in[i]);
             if (out[i] >= 0) close(out[i]);
             if (err[i] >= 0) close(err[i]);
         }
@@ -80,7 +83,10 @@ DProc *d_proc_spawn(const char *const *argv, DProcStream output, DProcStream err
     }
     posix_spawn_file_actions_t actions;
     posix_spawn_file_actions_init(&actions);
-    posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
+    if (input_pipe)
+        posix_spawn_file_actions_adddup2(&actions, in[0], STDIN_FILENO);
+    else
+        posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
     if (output == D_PROC_PIPE)
         posix_spawn_file_actions_adddup2(&actions, out[1], STDOUT_FILENO);
     else
@@ -94,9 +100,11 @@ DProc *d_proc_spawn(const char *const *argv, DProcStream output, DProcStream err
     pid_t pid = 0;
     int spawned = posix_spawnp(&pid, argv[0], &actions, NULL, (char *const *)argv, environ);
     posix_spawn_file_actions_destroy(&actions);
+    if (in[0] >= 0) close(in[0]);
     if (out[1] >= 0) close(out[1]);
     if (err[1] >= 0) close(err[1]);
     if (spawned != 0) {
+        if (in[1] >= 0) close(in[1]);
         if (out[0] >= 0) close(out[0]);
         if (err[0] >= 0) close(err[0]);
         set_error(error, argv[0], spawned);
@@ -104,11 +112,40 @@ DProc *d_proc_spawn(const char *const *argv, DProcStream output, DProcStream err
     }
     DProc *proc = d_xcalloc(1, sizeof(*proc));
     proc->pid = pid;
+    proc->input = in[1];
     proc->output = out[0];
     proc->errors = err[0];
     if (proc->output >= 0) set_nonblocking(proc->output);
     if (proc->errors >= 0) set_nonblocking(proc->errors);
     return proc;
+}
+
+DProc *d_proc_spawn(const char *const *argv, DProcStream output, DProcStream errors,
+                    char **error)
+{
+    return d_proc_spawn_io(argv, false, output, errors, error);
+}
+
+bool d_proc_write(DProc *proc, const char *data, size_t length)
+{
+    if (!proc || proc->input < 0) return false;
+    const char *at = data;
+    while (length) {
+        ssize_t written = write(proc->input, at, length);
+        if (written < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (written == 0) return false;
+        at += written;
+        length -= (size_t)written;
+    }
+    return true;
+}
+
+void d_proc_close_input(DProc *proc)
+{
+    if (proc && proc->input >= 0) { close(proc->input); proc->input = -1; }
 }
 
 int d_proc_output(const DProc *proc)
@@ -176,6 +213,7 @@ void d_proc_terminate(DProc *proc)
 void d_proc_free(DProc *proc)
 {
     if (!proc) return;
+    d_proc_close_input(proc);
     d_proc_close_output(proc);
     d_proc_close_errors(proc);
     free(proc);

@@ -13,7 +13,8 @@
 
 typedef struct DProc DProc;
 
-/* Where a child's output goes. Its input is always empty. */
+/* Where a child's output goes. Its input is empty unless a session asks
+   for a pipe with d_proc_spawn_io. */
 typedef enum {
     D_PROC_DISCARD,      /* nowhere */
     D_PROC_PIPE,         /* to a handle this process reads */
@@ -25,6 +26,17 @@ typedef enum {
    environment. NULL with `*error` set (caller frees) when it cannot start. */
 DProc *d_proc_spawn(const char *const *argv, DProcStream output, DProcStream errors,
                     char **error);
+
+/* The same, optionally giving the child a pipe on standard input. The parent
+   writes commands to it with d_proc_write and closes it with
+   d_proc_close_input; the child sees end of file when it is closed. */
+DProc *d_proc_spawn_io(const char *const *argv, bool input_pipe,
+                       DProcStream output, DProcStream errors, char **error);
+
+/* Write all of `length` bytes to a child started with input_pipe. False when
+   there is no input pipe or the child is no longer reading it. */
+bool d_proc_write(DProc *proc, const char *data, size_t length);
+void d_proc_close_input(DProc *proc);
 
 /* The read handles of a child's piped streams, or -1. Reads never block. */
 int d_proc_output(const DProc *proc);

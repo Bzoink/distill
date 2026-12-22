@@ -4878,6 +4878,14 @@ static void persistent_reply_ok(int generation, const char *actions, long focus,
     free(quoted_action);
 }
 
+static void persistent_reply_ready(int generation, const char *actions, bool challenge)
+{
+    printf("{\"ok\":true,\"generation\":%d,\"focus\":-1,\"actions\":%s,"
+           "\"default_action\":null,\"challenge\":%s}\n",
+           generation, actions ? actions : "[]", challenge ? "true" : "false");
+    fflush(stdout);
+}
+
 static void persistent_reply_error(const char *message)
 {
     char *quoted = persistent_quote(message ? message : "action failed");
@@ -5075,11 +5083,12 @@ static bool persistent_refresh(Engine *engine, const char *initial_html,
 
 static void persistent_session(Engine *engine, const char *initial_html,
                                const char *template_path, const char *browse_template_path,
-                               const char *theme, bool native_forms, int zoom, bool browse)
+                               const char *theme, bool native_forms, int zoom, bool browse,
+                               bool challenge)
 {
     int generation = 0;
     char *actions = persistent_assign_actions(engine);
-    persistent_reply_ok(generation, actions, -1, NULL);
+    persistent_reply_ready(generation, actions, challenge);
     free(actions);
     char line[4096];
     while (fgets(line, sizeof(line), stdin)) {
@@ -5179,7 +5188,7 @@ static int run_page(const DEngineRequest *request)
     }
 #endif
     engine.cap_ms = cap_ms;
-    engine.progress = progress && !request->persistent;
+    engine.progress = progress;
     engine.memory_limit = memory_mb * 1024u * 1024u;
     engine.max_scripts = max_scripts;
     engine.max_fetches = max_fetches;
@@ -5656,7 +5665,7 @@ static int run_page(const DEngineRequest *request)
         free(initial_json); initial_json = NULL;
         free(serialized); serialized = NULL;
         persistent_session(&engine, initial_html, template_path, browse_template_path,
-                           theme, native_forms, zoom, browse);
+                           theme, native_forms, zoom, browse, engine.challenge != NULL);
     }
 #endif
     free(selected_json);

@@ -23,6 +23,7 @@ static PipeReader *readers[64];
 
 struct DProc {
     HANDLE process;
+    HANDLE input;
     int output, errors;
     bool ended;
     DProcStatus status;
@@ -132,8 +133,8 @@ static void append_argument(DBuffer *line, const char *argument)
     dbuf_puts(line, "\"");
 }
 
-DProc *d_proc_spawn(const char *const *argv, DProcStream output, DProcStream errors,
-                    char **error)
+DProc *d_proc_spawn_io(const char *const *argv, bool input_pipe,
+                       DProcStream output, DProcStream errors, char **error)
 {
     if (error) *error = NULL;
     DBuffer command;
@@ -151,19 +152,24 @@ DProc *d_proc_spawn(const char *const *argv, DProcStream output, DProcStream err
 
     int out_slot = -1, err_slot = -1;
     HANDLE out = NULL, err = NULL;
+    HANDLE input_read = NULL, input_write = NULL;
     SECURITY_ATTRIBUTES inherit = {sizeof(inherit), NULL, TRUE};
     HANDLE null_device = CreateFileW(L"NUL", GENERIC_READ | GENERIC_WRITE,
                                      FILE_SHARE_READ | FILE_SHARE_WRITE, &inherit,
                                      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    bool input_ok = !input_pipe ||
+                    (CreatePipe(&input_read, &input_write, &inherit, 0) &&
+                     SetHandleInformation(input_write, HANDLE_FLAG_INHERIT, 0) &&
+                     SetHandleInformation(input_read, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT));
     PROCESS_INFORMATION info;
-    bool started = null_device != INVALID_HANDLE_VALUE &&
+    bool started = null_device != INVALID_HANDLE_VALUE && input_ok &&
                    (output != D_PROC_PIPE || open_stream(&out_slot, &out, &inherit)) &&
                    (errors != D_PROC_PIPE || open_stream(&err_slot, &err, &inherit));
     if (started) {
         STARTUPINFOW startup = {0};
         startup.cb = sizeof(startup);
         startup.dwFlags = STARTF_USESTDHANDLES;
-        startup.hStdInput = null_device;
+        startup.hStdInput = input_pipe ? input_read : null_device;
         startup.hStdOutput = out ? out : null_device;
         startup.hStdError = err ? err : errors == D_PROC_WITH_OUTPUT && out ? out : null_device;
         started = CreateProcessW(NULL, command_line, NULL, NULL, TRUE, CREATE_NO_WINDOW,
@@ -171,6 +177,8 @@ DProc *d_proc_spawn(const char *const *argv, DProcStream output, DProcStream err
     }
     DWORD status = GetLastError();
     if (null_device != INVALID_HANDLE_VALUE) CloseHandle(null_device);
+    if (input_read) CloseHandle(input_read);
+    if (!started && input_write) { CloseHandle(input_write); input_write = NULL; }
     if (out) CloseHandle(out);
     if (err) CloseHandle(err);
     free(command_line);
@@ -183,11 +191,36 @@ DProc *d_proc_spawn(const char *const *argv, DProcStream output, DProcStream err
     CloseHandle(info.hThread);
     DProc *proc = d_xcalloc(1, sizeof(*proc));
     proc->process = info.hProcess;
+    proc->input = input_write;
     proc->output = out_slot;
     proc->errors = err_slot;
     if (out_slot >= 0) issue_read(readers[out_slot]);
     if (err_slot >= 0) issue_read(readers[err_slot]);
     return proc;
+}
+
+DProc *d_proc_spawn(const char *const *argv, DProcStream output, DProcStream errors,
+                    char **error)
+{
+    return d_proc_spawn_io(argv, false, output, errors, error);
+}
+
+bool d_proc_write(DProc *proc, const char *data, size_t length)
+{
+    if (!proc || !proc->input) return false;
+    while (length) {
+        DWORD written = 0;
+        if (!WriteFile(proc->input, data, (DWORD)length, &written, NULL) || !written)
+            return false;
+        data += written;
+        length -= written;
+    }
+    return true;
+}
+
+void d_proc_close_input(DProc *proc)
+{
+    if (proc && proc->input) { CloseHandle(proc->input); proc->input = NULL; }
 }
 
 int d_proc_output(const DProc *proc) { return proc ? proc->output : -1; }
@@ -233,6 +266,7 @@ void d_proc_terminate(DProc *proc)
 void d_proc_free(DProc *proc)
 {
     if (!proc) return;
+    d_proc_close_input(proc);
     d_proc_close_output(proc);
     d_proc_close_errors(proc);
     if (proc->process) CloseHandle(proc->process);

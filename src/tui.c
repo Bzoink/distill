@@ -1,12 +1,12 @@
 /* Distill in a terminal.
 
-   The same process model as the desktop shell: the engine runs once per
-   navigation and writes the reader page to a file; this reads it back, lays
-   it out in cells (reader_cells.h) and draws a window onto it. Everything a
-   front end shares with the desktop -- the form rules, what a typed address
-   means, the settings file, fetching media -- comes from the same code the
-   desktop uses, so the two send the same requests and read the same
-   preferences.
+   The same process model as the desktop shell: the engine loads each page
+   into a live session and writes the reader page to a file; this reads it
+   back, lays it out in cells (reader_cells.h) and draws a window onto it.
+   Everything a front end shares with the desktop -- the form rules, what a
+   typed address means, the settings file, fetching media -- comes from the
+   same code the desktop uses, so the two send the same requests and read the
+   same preferences.
 
    termbox2 owns the terminal: raw mode, the key and mouse decoding, resize,
    and putting the terminal back. Output is written here, through tb_send;
@@ -603,12 +603,10 @@ static FocusKind restore_action_kind;
 static size_t restore_action_index;
 
 static void start_navigation(const char *url, const char *method, const char *body,
-                             bool https_guessed, DNavKind kind,
-                             const char *action, long action_node)
+                             bool https_guessed, DNavKind kind)
 {
     DNavOptions options = {.engine = tui.engine, .theme = tui.theme, .zoom = tui.zoom,
-                           .session_file = tui.session_file, .action = action,
-                           .action_node = action_node};
+                           .session_file = tui.session_file, .persistent = true};
     char *error = NULL;
     if (!d_nav_start(&tui.nav, &options, url, method, body, https_guessed, kind, &error)) {
         set_status("%s", error);
@@ -624,7 +622,22 @@ static void navigate(const char *url, const char *method, const char *body, bool
         set_status("Blocked: not an address a page can be loaded from");
         return;
     }
-    start_navigation(url, method, body, https_guessed, D_NAV_NEW, NULL, 0);
+    start_navigation(url, method, body, https_guessed, D_NAV_NEW);
+}
+
+static void restore_after_action(void)
+{
+    if (!restore_action_view) return;
+    restore_action_view = false;
+    if (restore_action_focus)
+        for (size_t i = 0; i < tui.page.focus_count; ++i)
+            if (tui.page.focusables[i].kind == restore_action_kind &&
+                tui.page.focusables[i].index == restore_action_index) {
+                tui.page.focus = (int)i;
+                break;
+            }
+    tui.page.scroll = restore_action_scroll;
+    clamp_scroll();
 }
 
 static void nav_service(void)
@@ -632,6 +645,28 @@ static void nav_service(void)
     if (!tui.nav.active) return;
     DNavOutcome outcome = d_nav_service(&tui.nav);
     if (outcome == D_NAV_RUNNING) return;
+    if (outcome == D_NAV_UPDATED) {
+        const DAppPage *current = d_app_history_current(&tui.history);
+        if (current && show_history_page(current)) {
+            restore_after_action();
+            set_status("%s", tui.page.layout->title[0] ? tui.page.layout->title : "Ready");
+        } else {
+            restore_action_view = false;
+            set_status("The reader page could not be read");
+        }
+        return;
+    }
+    if (outcome == D_NAV_ACTION_REJECTED) {
+        restore_action_view = false;
+        set_status("%s", d_nav_action_error(&tui.nav));
+        return;
+    }
+    if (outcome == D_NAV_SESSION_ENDED) {
+        restore_action_view = false;
+        set_status("The page session ended; showing a snapshot");
+        d_nav_cleanup(&tui.nav);
+        return;
+    }
     if (outcome == D_NAV_LOADED || outcome == D_NAV_CHALLENGE) {
         char *url = d_strdup(d_nav_final_url(&tui.nav));
         char *template_path = d_nav_take_template(&tui.nav);
@@ -643,19 +678,9 @@ static void nav_service(void)
                                             tui.theme, tui.zoom, browse, dispose_history_page)
             : d_app_history_push(&tui.history, url, template_path, browse_template_path,
                                  tui.theme, tui.zoom, false, dispose_history_page);
-        if (ok && show_history_page(d_app_history_current(&tui.history))) {
-            if (restore_action_view) {
-                restore_action_view = false;
-                if (restore_action_focus)
-                    for (size_t i = 0; i < tui.page.focus_count; ++i)
-                        if (tui.page.focusables[i].kind == restore_action_kind &&
-                            tui.page.focusables[i].index == restore_action_index) {
-                            tui.page.focus = (int)i;
-                            break;
-                        }
-                tui.page.scroll = restore_action_scroll;
-                clamp_scroll();
-            }
+        bool shown = ok && show_history_page(d_app_history_current(&tui.history));
+        if (shown) {
+            restore_after_action();
             if (outcome == D_NAV_CHALLENGE)
                 set_status("This site answered with a bot challenge; Distill shows what it sent and does not solve those");
             else
@@ -667,11 +692,12 @@ static void nav_service(void)
         free(template_path);
         free(browse_template_path);
         free(url);
-    } else {
-        char *why = d_nav_failure(&tui.nav);
-        set_status("Could not load %s: %s", tui.nav.url, why);
-        free(why);
+        if (!shown || outcome == D_NAV_CHALLENGE) d_nav_cleanup(&tui.nav);
+        return;
     }
+    char *why = d_nav_failure(&tui.nav);
+    set_status("Could not load %s: %s", tui.nav.url, why);
+    free(why);
     d_nav_cleanup(&tui.nav);
 }
 
@@ -680,6 +706,18 @@ static void show_history_current(void)
     const DAppPage *page = d_app_history_current(&tui.history);
     if (!page) return;
     if (show_history_page(page)) set_status("%s", page->url);
+}
+
+static void history_back(void)
+{
+    if (d_nav_is_live(&tui.nav)) d_nav_cancel(&tui.nav);
+    if (d_app_history_back(&tui.history)) show_history_current();
+}
+
+static void history_forward(void)
+{
+    if (d_nav_is_live(&tui.nav)) d_nav_cancel(&tui.nav);
+    if (d_app_history_forward(&tui.history)) show_history_current();
 }
 
 /* ---- things the page asks the shell to do -------------------------------- */
@@ -1098,6 +1136,10 @@ static void activate_control(size_t index)
     if (*control->action_kind && *control->node) {
         long node = strtol(control->node, NULL, 10);
         if (node <= 0) { set_status("Invalid action target"); return; }
+        if (!d_nav_is_live(&tui.nav)) {
+            set_status("This page is a snapshot; reload to interact");
+            return;
+        }
         restore_action_view = true;
         restore_action_scroll = tui.page.scroll;
         restore_action_focus = tui.page.focus >= 0 &&
@@ -1106,8 +1148,14 @@ static void activate_control(size_t index)
             restore_action_kind = tui.page.focusables[tui.page.focus].kind;
             restore_action_index = tui.page.focusables[tui.page.focus].index;
         }
-        start_navigation(tui.page.url, NULL, NULL, false, D_NAV_NEW,
-                         control->action_kind, node);
+        char *error = NULL;
+        if (!d_nav_action(&tui.nav, control->action_kind, node, NULL, &error)) {
+            restore_action_view = false;
+            set_status("%s", error ? error : "The action could not be sent");
+            free(error);
+            return;
+        }
+        set_status("Working\xe2\x80\xa6");
         return;
     }
     if (control_type(control, "checkbox")) {
@@ -1471,7 +1519,7 @@ static void draw_status(void)
     Look bar = bar_look();
     d_screen_fill(&tui.screen, 0, y, tui.width, bar.fg, bar.bg, bar.attrs);
     char text[1100];
-    if (tui.nav.active)
+    if (d_nav_is_loading(&tui.nav))
         snprintf(text, sizeof(text), "Loading %d%% %s \xe2\x80\x94 Esc stops", tui.nav.percent, tui.nav.phase);
     else if (tui.transfer)
         snprintf(text, sizeof(text), "%s \xe2\x80\x94 Esc cancels",
@@ -1933,7 +1981,7 @@ static void scroll_table(int direction)
 static void reload(void)
 {
     const DAppPage *page = d_app_history_current(&tui.history);
-    if (page) start_navigation(page->url, NULL, NULL, false, D_NAV_RELOAD, NULL, 0);
+    if (page) start_navigation(page->url, NULL, NULL, false, D_NAV_RELOAD);
 }
 
 static void search_engine_next(void)
@@ -1964,9 +2012,9 @@ static void page_key(const struct tb_event *event)
             size_t index = event->ch - '1';
             if (index < tui.page.layout->anchor_count) jump_to_section(tui.page.layout->anchors[index].id);
         } else if (event->key == TB_KEY_ARROW_LEFT) {
-            if (d_app_history_back(&tui.history)) show_history_current();
+            history_back();
         } else if (event->key == TB_KEY_ARROW_RIGHT) {
-            if (d_app_history_forward(&tui.history)) show_history_current();
+            history_forward();
         }
         return;
     }
@@ -1996,7 +2044,7 @@ static void page_key(const struct tb_event *event)
     case TB_KEY_ARROW_RIGHT: scroll_table(1); return;
     case TB_KEY_BACKSPACE:
     case TB_KEY_BACKSPACE2:
-        if (d_app_history_back(&tui.history)) show_history_current();
+        history_back();
         return;
     case TB_KEY_CTRL_L:
     case TB_KEY_F6:
@@ -2004,7 +2052,7 @@ static void page_key(const struct tb_event *event)
         return;
     case TB_KEY_F5: reload(); return;
     case TB_KEY_ESC:
-        if (tui.nav.active) nav_cancel();
+        if (d_nav_is_loading(&tui.nav)) nav_cancel();
         else if (tui.transfer) transfer_cancel();
         else tui.page.focus = -1;
         return;
@@ -2018,8 +2066,8 @@ static void page_key(const struct tb_event *event)
     case 'g': tui.page.scroll = 0; break;
     case 'G': tui.page.scroll = INT_MAX / 2; clamp_scroll(); break;
     case 'o': prompt_open(PROMPT_ADDRESS, "Go to: ", "", false); break;
-    case 'H': if (d_app_history_back(&tui.history)) show_history_current(); break;
-    case 'L': if (d_app_history_forward(&tui.history)) show_history_current(); break;
+    case 'H': history_back(); break;
+    case 'L': history_forward(); break;
     case 'r': reload(); break;
     case '<': scroll_table(-1); break;
     case '>': scroll_table(1); break;
@@ -2099,8 +2147,8 @@ static void mouse(const struct tb_event *event)
     /* A click away from an open list dismisses it; choosing is by key. */
     if (tui.popup_open) { popup_close(false); return; }
     if (event->y == 0 && !tui.prompt.kind) {
-        if (event->x <= 2) { if (d_app_history_back(&tui.history)) show_history_current(); }
-        else if (event->x <= 4) { if (d_app_history_forward(&tui.history)) show_history_current(); }
+        if (event->x <= 2) { history_back(); }
+        else if (event->x <= 4) { history_forward(); }
         else prompt_open(PROMPT_ADDRESS, "Go to: ", tui.page.url ? tui.page.url : "", false);
         return;
     }

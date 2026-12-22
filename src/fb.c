@@ -1,11 +1,11 @@
 /* Distill on a framebuffer.
 
-   The same process model as the other shells: the engine runs once per
-   navigation and writes the reader page to a file. This lays it out with
-   reader_layout (page.h), paints it with the software painter, draws its own
-   chrome and form controls over it with the same calls, and hands the pixels
-   to a display sink (ddisplay.h) -- the console's framebuffer, a window, or
-   the memory sink the gates drive. It never knows which.
+   The same process model as the other shells: the engine loads each page
+   into a live session and writes the reader page to a file. This lays it out
+   with reader_layout (page.h), paints it with the software painter, draws its
+   own chrome and form controls over it with the same calls, and hands the
+   pixels to a display sink (ddisplay.h) -- the console's framebuffer, a
+   window, or the memory sink the gates drive. It never knows which.
 
    Everything a shell shares with the others comes from the same code: the
    engine run and its progress (shell_nav.h), line editing (line_edit.h), the
@@ -699,12 +699,11 @@ static FocusKind restore_action_kind;
 static size_t restore_action_index;
 
 static void start_navigation(const char *url, const char *method, const char *body,
-                             bool https_guessed, DNavKind kind,
-                             const char *action, long action_node)
+                             bool https_guessed, DNavKind kind)
 {
     DNavOptions options = {.engine = fb.engine, .theme = fb.theme, .zoom = fb.zoom,
                            .session_file = fb.session_file, .width = fb.mode.width,
-                           .native_forms = true, .action = action, .action_node = action_node};
+                           .native_forms = true, .persistent = true};
     char *error = NULL;
     if (!d_nav_start(&fb.nav, &options, url, method, body, https_guessed, kind, &error)) {
         set_status("%s", error);
@@ -720,7 +719,21 @@ static void navigate(const char *url, const char *method, const char *body, bool
         set_status("Blocked: not an address a page can be loaded from");
         return;
     }
-    start_navigation(url, method, body, https_guessed, D_NAV_NEW, NULL, 0);
+    start_navigation(url, method, body, https_guessed, D_NAV_NEW);
+}
+
+static void restore_after_action(void)
+{
+    if (!restore_action_view) return;
+    restore_action_view = false;
+    if (restore_action_focus)
+        for (size_t i = 0; i < fb.page.focus_count; ++i)
+            if (fb.page.focusables[i].kind == restore_action_kind &&
+                fb.page.focusables[i].index == restore_action_index) {
+                fb.page.focus = (int)i;
+                break;
+            }
+    scroll_to(restore_action_scroll);
 }
 
 static void nav_service(void)
@@ -729,6 +742,28 @@ static void nav_service(void)
     DNavOutcome outcome = d_nav_service(&fb.nav);
     fb.dirty = true;
     if (outcome == D_NAV_RUNNING) return;
+    if (outcome == D_NAV_UPDATED) {
+        const DAppPage *current = d_app_history_current(&fb.history);
+        if (current && show_history_page(current)) {
+            restore_after_action();
+            set_status("%s", *fb.page.title ? fb.page.title : "Ready");
+        } else {
+            restore_action_view = false;
+            set_status("The reader page could not be read");
+        }
+        return;
+    }
+    if (outcome == D_NAV_ACTION_REJECTED) {
+        restore_action_view = false;
+        set_status("%s", d_nav_action_error(&fb.nav));
+        return;
+    }
+    if (outcome == D_NAV_SESSION_ENDED) {
+        restore_action_view = false;
+        set_status("The page session ended; showing a snapshot");
+        d_nav_cleanup(&fb.nav);
+        return;
+    }
     if (outcome == D_NAV_LOADED || outcome == D_NAV_CHALLENGE) {
         char *url = d_strdup(d_nav_final_url(&fb.nav));
         char *template_path = d_nav_take_template(&fb.nav);
@@ -740,18 +775,9 @@ static void nav_service(void)
                                             fb.theme, fb.zoom, browse, dispose_history_page)
             : d_app_history_push(&fb.history, url, template_path, browse_template_path,
                                  fb.theme, fb.zoom, false, dispose_history_page);
-        if (ok && show_history_page(d_app_history_current(&fb.history))) {
-            if (restore_action_view) {
-                restore_action_view = false;
-                if (restore_action_focus)
-                    for (size_t i = 0; i < fb.page.focus_count; ++i)
-                        if (fb.page.focusables[i].kind == restore_action_kind &&
-                            fb.page.focusables[i].index == restore_action_index) {
-                            fb.page.focus = (int)i;
-                            break;
-                        }
-                scroll_to(restore_action_scroll);
-            }
+        bool shown = ok && show_history_page(d_app_history_current(&fb.history));
+        if (shown) {
+            restore_after_action();
             if (outcome == D_NAV_CHALLENGE)
                 set_status("This site answered with a bot challenge; Distill shows what it sent and does not solve those");
             else
@@ -763,11 +789,12 @@ static void nav_service(void)
         free(template_path);
         free(browse_template_path);
         free(url);
-    } else {
-        char *why = d_nav_failure(&fb.nav);
-        set_status("Could not load %s: %s", fb.nav.url, why);
-        free(why);
+        if (!shown || outcome == D_NAV_CHALLENGE) d_nav_cleanup(&fb.nav);
+        return;
     }
+    char *why = d_nav_failure(&fb.nav);
+    set_status("Could not load %s: %s", fb.nav.url, why);
+    free(why);
     d_nav_cleanup(&fb.nav);
 }
 
@@ -779,18 +806,20 @@ static void show_history_current(void)
 
 static void go_back(void)
 {
+    if (d_nav_is_live(&fb.nav)) d_nav_cancel(&fb.nav);
     if (d_app_history_back(&fb.history)) show_history_current();
 }
 
 static void go_forward(void)
 {
+    if (d_nav_is_live(&fb.nav)) d_nav_cancel(&fb.nav);
     if (d_app_history_forward(&fb.history)) show_history_current();
 }
 
 static void reload(void)
 {
     const DAppPage *page = d_app_history_current(&fb.history);
-    if (page) start_navigation(page->url, NULL, NULL, false, D_NAV_RELOAD, NULL, 0);
+    if (page) start_navigation(page->url, NULL, NULL, false, D_NAV_RELOAD);
 }
 
 /* ---- settings ------------------------------------------------------------- */
@@ -1541,6 +1570,10 @@ static void activate_control(size_t index)
     if (*box->action_kind && *box->node) {
         long node = strtol(box->node, NULL, 10);
         if (node <= 0) { set_status("Invalid action target"); return; }
+        if (!d_nav_is_live(&fb.nav)) {
+            set_status("This page is a snapshot; reload to interact");
+            return;
+        }
         restore_action_view = true;
         restore_action_scroll = page->scroll;
         restore_action_focus = page->focus >= 0 && (size_t)page->focus < page->focus_count;
@@ -1548,7 +1581,14 @@ static void activate_control(size_t index)
             restore_action_kind = page->focusables[page->focus].kind;
             restore_action_index = page->focusables[page->focus].index;
         }
-        start_navigation(page->url, NULL, NULL, false, D_NAV_NEW, box->action_kind, node);
+        char *error = NULL;
+        if (!d_nav_action(&fb.nav, box->action_kind, node, NULL, &error)) {
+            restore_action_view = false;
+            set_status("%s", error ? error : "The action could not be sent");
+            free(error);
+            return;
+        }
+        set_status("Working\xe2\x80\xa6");
         return;
     }
     fb.page_dirty = fb.dirty = true;
@@ -2153,7 +2193,7 @@ static void draw_top_bar(void)
     int x = fb.ui_px / 2;
     x = draw_chip(x, middle, &fb.symbol, "\xe2\x86\x90", ACTION_BACK, 0, d_app_history_can_back(&fb.history), false);
     x = draw_chip(x, middle, &fb.symbol, "\xe2\x86\x92", ACTION_FORWARD, 0, d_app_history_can_forward(&fb.history), false);
-    x = draw_chip(x, middle, &fb.symbol, fb.nav.active ? "\xe2\x9c\x95" : "\xe2\x86\xbb", ACTION_RELOAD, 0, true, false);
+    x = draw_chip(x, middle, &fb.symbol, d_nav_is_loading(&fb.nav) ? "\xe2\x9c\x95" : "\xe2\x86\xbb", ACTION_RELOAD, 0, true, false);
     /* The menu buttons first, at the right as on the desktop, so the address
        field takes what is left. */
     int pad = fb.ui_px / 2;
@@ -2182,7 +2222,7 @@ static void draw_top_bar(void)
         d_render_del_clip(fb.screen);
         add_button(field, ACTION_ADDRESS, 0);
     }
-    if (fb.nav.active) {
+    if (d_nav_is_loading(&fb.nav)) {
         int done = (int)((long long)width * (fb.nav.percent < 3 ? 3 : fb.nav.percent) / 100);
         fill(fb.screen, 0, height - 3, done, 3, p->link);
     }
@@ -2306,7 +2346,7 @@ static void draw_status(void)
     } else {
         char text[1200];
         if (fb.hover[0]) snprintf(text, sizeof(text), "%s", fb.hover);
-        else if (fb.nav.active)
+        else if (d_nav_is_loading(&fb.nav))
             snprintf(text, sizeof(text), "Loading %d%% %s \xe2\x80\x94 Esc stops", fb.nav.percent, fb.nav.phase);
         else if (fb.transfer)
             snprintf(text, sizeof(text), "%s \xe2\x80\x94 Esc cancels",
@@ -2608,7 +2648,7 @@ static void render(void)
     } else {
         fill(fb.screen, 0, top, fb.mode.width, view_height(), p->page_bg);
         draw_text(fb.screen, &fb.ui, fb.ui_px * 2, top + fb.ui_px * 2,
-                  fb.nav.active ? "Loading\xe2\x80\xa6" : "o goes to an address \xe2\x80\x94 ? for keys", p->muted);
+                  d_nav_is_loading(&fb.nav) ? "Loading\xe2\x80\xa6" : "o goes to an address \xe2\x80\x94 ? for keys", p->muted);
     }
     draw_top_bar();
     draw_transport();
@@ -2659,7 +2699,7 @@ static char *state_line(void)
     json_string(&out, fb.has_page ? page->url : "");
     dbuf_puts(&out, ",\"title\":");
     json_string(&out, fb.has_page ? page->title : "");
-    dbuf_printf(&out, ",\"loading\":%s,\"transfer\":%s,\"status\":", fb.nav.active ? "true" : "false",
+    dbuf_printf(&out, ",\"loading\":%s,\"transfer\":%s,\"status\":", d_nav_is_loading(&fb.nav) ? "true" : "false",
                 fb.transfer ? "true" : "false");
     json_string(&out, fb.status);
     dbuf_printf(&out, ",\"scroll\":%d,\"page_height\":%d,\"view_top\":%d,\"viewport\":%d,\"width\":%d,\"height\":%d",
@@ -2776,7 +2816,7 @@ static void report(void)
     char title[600];
     snprintf(title, sizeof(title), "%s%sDistill", fb.has_page && *fb.page.title ? fb.page.title : "",
              fb.has_page && *fb.page.title ? " \xe2\x80\x94 " : "");
-    d_display_report(fb.display, fb.nav.active || fb.transfer, state, title);
+    d_display_report(fb.display, d_nav_is_loading(&fb.nav) || fb.nav.action_pending || fb.transfer, state, title);
     free(state);
 }
 
@@ -3099,7 +3139,7 @@ static void page_key(const DEvent *event)
     case D_KEY_BACKSPACE: go_back(); return;
     case D_KEY_ESCAPE:
         if (page_text_selected()) clear_page_selection();
-        else if (fb.nav.active) nav_cancel();
+        else if (d_nav_is_loading(&fb.nav)) nav_cancel();
         else if (fb.transfer) transfer_cancel();
         else unfocus();
         return;
@@ -3160,7 +3200,7 @@ static void do_action(const Button *button, int x, int y)
     switch (button->action) {
     case ACTION_BACK: go_back(); break;
     case ACTION_FORWARD: go_forward(); break;
-    case ACTION_RELOAD: if (fb.nav.active) nav_cancel(); else reload(); break;
+    case ACTION_RELOAD: if (d_nav_is_loading(&fb.nav)) nav_cancel(); else reload(); break;
     case ACTION_MENU:
         if (fb.menu[0].id == (MenuId)button->arg) menu_close();
         else menu_open((MenuId)button->arg, false);

@@ -1,14 +1,17 @@
 #ifndef DISTILL_SHELL_NAV_H
 #define DISTILL_SHELL_NAV_H
 
-/* One navigation: the engine run once, as a child, to write a reader page.
+/* The engine as a child: one navigation, then optionally a live session.
 
    What every shell without a toolkit does around that is the same -- write
    the request to a private file rather than argv, start the engine, read its
    progress lines as they come, keep what it says on standard error for the
    message a failure shows, and tell a page from a challenge from a failure
    once it exits -- so the terminal and framebuffer shells share this, and
-   wait on its handles in their own loops. */
+   wait on its handles in their own loops. A persistent navigation keeps the
+   engine alive after the page loads, accepts actions by generation and node
+   id over its standard input, and leaves the last template as a snapshot
+   when the session ends. */
 
 #include "cutil.h"
 #include "dproc.h"
@@ -22,12 +25,22 @@ typedef struct {
     const char *session_file;  /* NULL for none */
     int width;                 /* 0 to leave the engine's default */
     bool native_forms;         /* the shell draws form controls itself */
-    const char *action;        /* optional live action to replay after load */
-    long action_node;          /* engine-assigned node id for that action */
+    bool persistent;           /* keep the engine alive for live actions */
 } DNavOptions;
 
 typedef struct {
     bool active;
+    bool persistent;
+    bool loaded;
+    bool ready;
+    bool challenge;
+    bool action_pending;
+    bool action_updated;
+    bool action_rejected;
+    int generation;
+    long focus;
+    char *default_action;
+    char action_error[256];
     DProc *engine;
     DBuffer pending;           /* progress not yet read as whole lines */
     DBuffer diagnostics;       /* standard error, bounded */
@@ -47,6 +60,9 @@ typedef enum {
     D_NAV_LOADED,              /* a reader page, at d_nav_final_url */
     D_NAV_CHALLENGE,           /* the page is a recognised bot challenge, shown as sent */
     D_NAV_FAILED,              /* d_nav_failure says why */
+    D_NAV_UPDATED,             /* a live action succeeded; templates were rewritten */
+    D_NAV_ACTION_REJECTED,     /* a live action was refused; the page is unchanged */
+    D_NAV_SESSION_ENDED,       /* the live engine exited; the page is a snapshot */
 } DNavOutcome;
 
 /* Start the engine on `url`. A request body (which may hold a password) goes
@@ -74,6 +90,24 @@ char *d_nav_take_browse_template(DShellNav *nav);
 
 /* Why it failed, in the engine's last words. Caller frees. */
 char *d_nav_failure(const DShellNav *nav);
+
+/* True while the active page still has a live engine session. */
+bool d_nav_is_live(const DShellNav *nav);
+
+/* True while the engine is still loading the page. */
+bool d_nav_is_loading(const DShellNav *nav);
+
+/* Send one action to the live session. The reply arrives later from
+   d_nav_service as D_NAV_UPDATED or D_NAV_ACTION_REJECTED. False with
+   `*error` set when the page is a snapshot or an action is already in
+   flight. */
+bool d_nav_action(DShellNav *nav, const char *kind, long node, const char *value,
+                  char **error);
+
+/* The generation after the last accepted action, and why the last action was
+   rejected. */
+int d_nav_generation(const DShellNav *nav);
+const char *d_nav_action_error(const DShellNav *nav);
 
 /* Stop a running navigation and remove what it wrote. */
 void d_nav_cancel(DShellNav *nav);
