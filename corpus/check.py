@@ -535,6 +535,11 @@ def check_persistent(engine, port, cap_ms, timeout_s):
         if len(replies) != 10:
             failures.append(f"expected 10 session replies, got {len(replies)}")
         else:
+            rss = [reply.get("rss_peak_kib") for reply in replies]
+            if any(not isinstance(value, int) or value <= 0 for value in rss):
+                failures.append(f"persistent replies did not report peak RSS: {rss}")
+            elif max(rss) > 256 * 1024:
+                failures.append(f"persistent actions exceeded the 256 MiB RSS budget: {max(rss)} KiB")
             if not replies[0].get("ok") or replies[0].get("generation") != 0:
                 failures.append(f"ready reply was not generation 0: {replies[0]}")
             if not replies[1].get("ok") or replies[1].get("generation") != 1:
@@ -945,6 +950,48 @@ def run_stack_gate(engine, port, manifest, timeout_s):
         return 1
     print(f"{GREEN}OK{RESET}  the engine runs in Muroxi's reservation and the shell in its guarantee")
     return 0
+
+
+def check_http_auth(engine, port, cap_ms, timeout_s):
+    """Basic and Digest authentication, non-interactively, without secret leaks."""
+    failures = []
+    password = "fixture-auth-password"
+    with tempfile.TemporaryDirectory(prefix="distill-auth-") as scratch:
+        good = os.path.join(scratch, "password")
+        with open(good, "w", encoding="utf-8") as fh:
+            fh.write(password + "\n")
+        os.chmod(good, 0o600)
+        bad = os.path.join(scratch, "wrong")
+        with open(bad, "w", encoding="utf-8") as fh:
+            fh.write("wrong-secret\n")
+        os.chmod(bad, 0o600)
+        cases = [
+            ("basic-auth", [], 6, "auth ", "Basic realm="),
+            ("basic-auth", ["--auth-user", "distill", "--auth-password-file", good], 0,
+             "AUTH-OK-BASIC", None),
+            ("digest-auth", ["--auth-user", "distill", "--auth-password-file", good], 0,
+             "AUTH-OK-DIGEST", None),
+            ("digest-auth", ["--auth-user", "distill", "--auth-password-file", bad], 6,
+             "auth ", "Digest realm="),
+        ]
+        for route, extra, expected_exit, expected_out, expected_err in cases:
+            cmd = [engine, "--url", f"http://127.0.0.1:{port}/{route}", "--dump-dom",
+                   "--script-cap-ms", str(cap_ms)] + extra
+            try:
+                r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s)
+            except subprocess.TimeoutExpired:
+                failures.append(f"{route} {extra[0] if extra else 'no-auth'} timed out")
+                continue
+            label = f"{route} ({'credentials' if extra else 'no credentials'})"
+            if r.returncode != expected_exit:
+                failures.append(f"{label} exited {r.returncode}, expected {expected_exit}")
+            if expected_out not in r.stdout:
+                failures.append(f"{label} did not report {expected_out!r}")
+            if expected_err and expected_err not in r.stdout:
+                failures.append(f"{label} did not name the auth challenge")
+            if password in r.stdout or password in r.stderr or "wrong-secret" in r.stderr:
+                failures.append(f"{label} leaked the password into output")
+    return failures
 
 
 def check_engine_files(engine, port, cap_ms, timeout_s):
@@ -1674,6 +1721,17 @@ def main():
             if problems:
                 total_failed += len(problems)
                 gates_failed.append("storage-persistence")
+                print(f"  {label}  {RED}fail{RESET}")
+                for problem in problems:
+                    print(f"    {RED}{problem}{RESET}")
+            else:
+                print(f"  {label}  {GREEN}pass{RESET}\n")
+            problems = check_http_auth(engine, port,
+                                       manifest.get("settle_cap_ms", 5000), args.timeout)
+            label = "auth       HTTP Basic and Digest"
+            if problems:
+                total_failed += len(problems)
+                gates_failed.append("http-auth")
                 print(f"  {label}  {RED}fail{RESET}")
                 for problem in problems:
                     print(f"    {RED}{problem}{RESET}")

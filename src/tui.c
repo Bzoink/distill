@@ -75,7 +75,8 @@ typedef struct {
     bool *checked;
 } Page;
 
-typedef enum { PROMPT_NONE, PROMPT_ADDRESS, PROMPT_FIND, PROMPT_FIELD, PROMPT_SAVE_AS } PromptKind;
+typedef enum { PROMPT_NONE, PROMPT_ADDRESS, PROMPT_FIND, PROMPT_FIELD, PROMPT_SAVE_AS,
+               PROMPT_AUTH_USER, PROMPT_AUTH_PASSWORD } PromptKind;
 typedef struct {
     PromptKind kind;
     char label[160];
@@ -148,10 +149,18 @@ typedef struct {
     char *find_query;
     struct { int row, start, end; } *find_matches;
     size_t find_count, find_current;
+    char *auth_url;
+    char *auth_host;
+    char *auth_challenge;
+    char *auth_user;
+    char *auth_password;
     bool quit;
 } Tui;
 
 static Tui tui;
+
+static void prompt_open(PromptKind kind, const char *label, const char *initial, bool secret);
+static void auth_clear(void);
 
 static void set_status(const char *format, ...) __attribute__((format(printf, 1, 2)));
 static void set_status(const char *format, ...)
@@ -595,12 +604,15 @@ static bool restore_action_focus;
 static FocusKind restore_action_kind;
 static size_t restore_action_index;
 
-static void start_navigation(const char *url, const char *method, const char *body,
-                             const char *content_type, bool https_guessed, DNavKind kind)
+static void start_navigation_auth(const char *url, const char *method, const char *body,
+                                  const char *content_type, const char *auth_user,
+                                  const char *auth_password, bool https_guessed, DNavKind kind)
 {
     DNavOptions options = {.engine = tui.engine, .theme = tui.theme, .zoom = tui.zoom,
                            .session_file = tui.session_file, .storage_file = tui.storage_file,
-                           .request_content_type = content_type, .persistent = true};
+                           .request_content_type = content_type,
+                           .auth_user = auth_user, .auth_password = auth_password,
+                           .persistent = true};
     char *error = NULL;
     if (!d_nav_start(&tui.nav, &options, url, method, body, https_guessed, kind, &error)) {
         set_status("%s", error);
@@ -608,6 +620,12 @@ static void start_navigation(const char *url, const char *method, const char *bo
         return;
     }
     set_status("Loading %s", url);
+}
+
+static void start_navigation(const char *url, const char *method, const char *body,
+                             const char *content_type, bool https_guessed, DNavKind kind)
+{
+    start_navigation_auth(url, method, body, content_type, NULL, NULL, https_guessed, kind);
 }
 
 static void navigate_with_type(const char *url, const char *method, const char *body,
@@ -673,9 +691,26 @@ static void nav_service(void)
         free(next);
         return;
     }
-    if (outcome == D_NAV_SESSION_ENDED || outcome == D_NAV_TIMED_OUT) {
+    if (outcome == D_NAV_AUTH_REQUIRED) {
+        char *url = d_strdup(d_nav_final_url(&tui.nav));
+        char *host = d_strdup(d_nav_auth_host(&tui.nav) ? d_nav_auth_host(&tui.nav) : "");
+        char *challenge = d_strdup(d_nav_auth_challenge(&tui.nav) ? d_nav_auth_challenge(&tui.nav) : "");
+        d_nav_cleanup(&tui.nav);
         restore_action_view = false;
-        set_status(outcome == D_NAV_TIMED_OUT
+        auth_clear();
+        tui.auth_url = url;
+        tui.auth_host = host;
+        tui.auth_challenge = challenge;
+        set_status("Authentication required for %s: %s", host, challenge);
+        prompt_open(PROMPT_AUTH_USER, "Username: ", "", false);
+        return;
+    }
+    if (outcome == D_NAV_SESSION_ENDED || outcome == D_NAV_TIMED_OUT ||
+        outcome == D_NAV_RESOURCE_LIMIT) {
+        restore_action_view = false;
+        set_status(outcome == D_NAV_RESOURCE_LIMIT
+                       ? "The action exceeded its memory limit; showing a snapshot"
+                       : outcome == D_NAV_TIMED_OUT
                        ? "The action timed out; showing a snapshot"
                        : "The page session ended; showing a snapshot");
         d_nav_cleanup(&tui.nav);
@@ -892,6 +927,19 @@ static void prompt_close(void)
     free(tui.prompt.url);
     tui.prompt.url = NULL;
     tb_hide_cursor();
+}
+
+static void auth_clear(void)
+{
+    free(tui.auth_url); tui.auth_url = NULL;
+    free(tui.auth_host); tui.auth_host = NULL;
+    free(tui.auth_challenge); tui.auth_challenge = NULL;
+    free(tui.auth_user); tui.auth_user = NULL;
+    if (tui.auth_password) {
+        memset(tui.auth_password, 0, strlen(tui.auth_password));
+        free(tui.auth_password);
+        tui.auth_password = NULL;
+    }
 }
 
 static void download(const char *url)
@@ -1333,6 +1381,12 @@ static void draw_page(void)
             bool focused = (focused_link >= 0 && cell->link == focused_link) ||
                            (focused_control >= 0 && cell->control == focused_control);
             Look look = look_for(cell->role, cell->attrs, in_column, focused);
+            if (cell->control >= 0 && (size_t)cell->control < layout->control_count) {
+                ReaderLayoutControl *control = &layout->controls[cell->control];
+                if (!control->in_form && *control->action_kind && *control->node &&
+                    !d_nav_is_live(&tui.nav))
+                    look = look_for(READER_ROLE_MUTED, cell->attrs, in_column, false);
+            }
             while (match_index < tui.find_count && tui.find_matches[match_index].row == row &&
                    x >= tui.find_matches[match_index].end) ++match_index;
             if (match_index < tui.find_count && tui.find_matches[match_index].row == row &&
@@ -1531,7 +1585,8 @@ static void draw_status(void)
 {
     int y = tui.height - 1;
     if (tui.prompt.kind == PROMPT_FIND || tui.prompt.kind == PROMPT_FIELD ||
-        tui.prompt.kind == PROMPT_SAVE_AS) { draw_prompt(y); return; }
+        tui.prompt.kind == PROMPT_SAVE_AS || tui.prompt.kind == PROMPT_AUTH_USER ||
+        tui.prompt.kind == PROMPT_AUTH_PASSWORD) { draw_prompt(y); return; }
     Look bar = bar_look();
     d_screen_fill(&tui.screen, 0, y, tui.width, bar.fg, bar.bg, bar.attrs);
     char text[1100];
@@ -1879,6 +1934,24 @@ static void prompt_commit(bool submit, bool advance)
         prompt_close();
         if (url) transfer_start(url, path, TRANSFER_DOWNLOAD);
         free(url); free(path);
+    } else if (kind == PROMPT_AUTH_USER) {
+        free(tui.auth_user);
+        tui.auth_user = d_strdup(text);
+        prompt_open(PROMPT_AUTH_PASSWORD, "Password: ", "", true);
+    } else if (kind == PROMPT_AUTH_PASSWORD) {
+        free(tui.auth_password);
+        tui.auth_password = d_strdup(text);
+        char *url = tui.auth_url ? d_strdup(tui.auth_url) : NULL;
+        char *user = d_strdup(tui.auth_user ? tui.auth_user : "");
+        char *password = d_strdup(tui.auth_password ? tui.auth_password : "");
+        prompt_close();
+        auth_clear();
+        if (url && d_page_uri_allowed(url))
+            start_navigation_auth(url, NULL, NULL, NULL, user, password, false, D_NAV_NEW);
+        else
+            set_status("Blocked navigation: not an address a page can be loaded from");
+        memset(password, 0, strlen(password));
+        free(password); free(user); free(url);
     }
 }
 
@@ -1901,7 +1974,15 @@ static void prompt_key(const struct tb_event *event)
         return;
     }
     switch (event->key) {
-    case TB_KEY_ESC: prompt_close(); return;
+    case TB_KEY_ESC:
+        if (tui.prompt.kind == PROMPT_AUTH_USER || tui.prompt.kind == PROMPT_AUTH_PASSWORD) {
+            prompt_close();
+            auth_clear();
+            set_status("Authentication cancelled");
+        } else {
+            prompt_close();
+        }
+        return;
     case TB_KEY_ENTER: prompt_commit(true, false); return;
     case TB_KEY_TAB: prompt_commit(false, true); return;
     case TB_KEY_BACKSPACE:
@@ -2330,6 +2411,7 @@ int main(int argc, char **argv)
     audio_release();
     viewer_free_image();
     terminal_close();
+    auth_clear();
     page_free_state(&tui.page);
     d_app_history_clear(&tui.history, dispose_history_page);
     free(tui.session_file);

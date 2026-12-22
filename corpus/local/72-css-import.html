@@ -1,0 +1,24 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>CSS import resolution</title>
+<link rel="stylesheet" href="72-css-import.css">
+<main>
+  <h1>Stylesheets that import stylesheets</h1>
+  <p id="content">pending</p>
+  <div id="imported-child"></div>
+  <div id="imported-grandchild"></div>
+  <div id="imported-cycle"></div>
+  <div id="imported-hidden"><span id="imported-hidden-child">IMPORT-HIDDEN-LEAK</span></div>
+</main>
+<script>
+  const child = document.getElementById('imported-child').getBoundingClientRect();
+  const grandchild = document.getElementById('imported-grandchild').getBoundingClientRect();
+  const cycle = document.getElementById('imported-cycle').getBoundingClientRect();
+  const hidden = document.getElementById('imported-hidden');
+  const hiddenChild = document.getElementById('imported-hidden-child').getBoundingClientRect();
+  const ok = child.width === 123 && child.height === 45 &&
+    grandchild.height === 31 && cycle.width === 77 &&
+    getComputedStyle(hidden).display === 'none' &&
+    hiddenChild.width === 0 && hiddenChild.height === 0;
+  document.getElementById('content').textContent = ok ? 'CSS-IMPORT-OK' : 'CSS-IMPORT-FAIL';
+</script>

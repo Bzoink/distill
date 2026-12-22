@@ -103,6 +103,20 @@ static char *read_request_body(const char *path, bool *stdin_used, char **error)
     return data;
 }
 
+static char *read_secret_file(const char *path, const char *what, char **error)
+{
+    size_t length = 0;
+    char *data = d_read_file(path, &length);
+    if (!data) {
+        size_t size = strlen(path) + strlen(what) + 80;
+        *error = d_xmalloc(size);
+        snprintf(*error, size, "unable to read %s from %s: %s", what, path, strerror(errno));
+        return NULL;
+    }
+    while (length && (data[length - 1] == '\n' || data[length - 1] == '\r')) data[--length] = '\0';
+    return data;
+}
+
 int d_engine_args_parse(DEngineArgs *args, int argc, const char *const *argv, char **error)
 {
     *args = (DEngineArgs){0};
@@ -123,6 +137,8 @@ int d_engine_args_parse(DEngineArgs *args, int argc, const char *const *argv, ch
     }
     const char *request_data_file = NULL;
     const char *request_data = NULL;
+    const char *auth_password = NULL;
+    const char *auth_password_file = NULL;
     const char **t = tokens.items;
     size_t n = tokens.length;
     for (size_t i = 0; i < n; ++i) {
@@ -158,6 +174,9 @@ int d_engine_args_parse(DEngineArgs *args, int argc, const char *const *argv, ch
         else if (d_eq(t[i], "--request-data") && more) request_data = t[++i];
         else if (d_eq(t[i], "--request-data-file") && more) request_data_file = t[++i];
         else if (d_eq(t[i], "--request-content-type") && more) r->request_content_type = t[++i];
+        else if (d_eq(t[i], "--auth-user") && more) r->auth_user = t[++i];
+        else if (d_eq(t[i], "--auth-password") && more) auth_password = t[++i];
+        else if (d_eq(t[i], "--auth-password-file") && more) auth_password_file = t[++i];
         else if (d_eq(t[i], "--action") && more) r->action_kind = t[++i];
         else if (d_eq(t[i], "--node-id") && more) r->action_node = strtol(t[++i], NULL, 10);
         else if (d_eq(t[i], "--search-auth-header") && more) r->search_auth_header = t[++i];
@@ -181,6 +200,10 @@ int d_engine_args_parse(DEngineArgs *args, int argc, const char *const *argv, ch
     if (args->help || args->version) return 0;
     if (request_data && request_data_file) {
         *error = d_strdup("use --request-data or --request-data-file, not both");
+        return 2;
+    }
+    if (auth_password && auth_password_file) {
+        *error = d_strdup("use --auth-password or --auth-password-file, not both");
         return 2;
     }
     if (args->markdown_from) return r->markdown_path ? 0 : 2;
@@ -214,6 +237,17 @@ int d_engine_args_parse(DEngineArgs *args, int argc, const char *const *argv, ch
     } else if (request_data) {
         r->request_data = request_data;
     }
+    if (auth_password_file) {
+        args->auth_password = read_secret_file(auth_password_file, "auth password", error);
+        if (!args->auth_password) return 2;
+        r->auth_password = args->auth_password;
+    } else if (auth_password) {
+        r->auth_password = auth_password;
+    }
+    if ((r->auth_user && !r->auth_password) || (!r->auth_user && r->auth_password)) {
+        *error = d_strdup("use --auth-user and --auth-password-file together");
+        return 2;
+    }
     return 0;
 }
 
@@ -225,6 +259,10 @@ void d_engine_args_free(DEngineArgs *args)
         memset(args->request_data, 0, strlen(args->request_data));
         free(args->request_data);
     }
+    if (args->auth_password) {
+        memset(args->auth_password, 0, strlen(args->auth_password));
+        free(args->auth_password);
+    }
     for (size_t i = 0; i < args->owned_count; ++i) {
         memset(args->owned[i], 0, strlen(args->owned[i]));
         free(args->owned[i]);
@@ -235,7 +273,7 @@ void d_engine_args_free(DEngineArgs *args)
 
 void d_engine_args_usage(FILE *out, const char *program)
 {
-    fprintf(out, "usage: %s --url URL [--dump-dom|--extract|--render FILE|--template FILE|--browse-template FILE|--markdown FILE|--dump-cells FILE|--viewer FILE|--fetch-media FILE] [--browse] [--media-index N] [--save-media FILE] [--width N] [--height N|0] [--font-dir DIR] [--theme warm|night|paper] [--zoom PERCENT] [--native-forms] [--progress] [--https-optional] [--request-method GET|POST] [--request-data DATA|--request-data-file FILE|-] [--request-content-type TYPE] [--session-file FILE] [--storage-file FILE] [--script-cap-ms N] [--memory-limit-mb N] [--max-scripts N] [--max-fetches N] [--js-stack-kib N] [--request FILE|-] [--version]\n", program);
+    fprintf(out, "usage: %s --url URL [--dump-dom|--extract|--render FILE|--template FILE|--browse-template FILE|--markdown FILE|--dump-cells FILE|--viewer FILE|--fetch-media FILE] [--browse] [--media-index N] [--save-media FILE] [--width N] [--height N|0] [--font-dir DIR] [--theme warm|night|paper] [--zoom PERCENT] [--native-forms] [--progress] [--https-optional] [--request-method GET|POST] [--request-data DATA|--request-data-file FILE|-] [--request-content-type TYPE] [--auth-user USER] [--auth-password-file FILE] [--session-file FILE] [--storage-file FILE] [--script-cap-ms N] [--memory-limit-mb N] [--max-scripts N] [--max-fetches N] [--js-stack-kib N] [--request FILE|-] [--version]\n", program);
     fprintf(out, "  --request FILE        read the options from FILE, or stdin when FILE is \"-\": one per\n"
         "                        line, the name without its dashes and then its value, so a\n"
         "                        request never has to go on the command line.\n");
@@ -269,6 +307,10 @@ void d_engine_args_usage(FILE *out, const char *program)
     fprintf(out, "  --request-content-type TYPE  Content-Type for the POST body, such as\n");
     fprintf(out, "                        application/x-www-form-urlencoded, text/plain or a\n");
     fprintf(out, "                        multipart/form-data value with its boundary.\n");
+    fprintf(out, "  --auth-user USER      HTTP Basic/Digest username. Pair with\n");
+    fprintf(out, "  --auth-password-file FILE  a private file holding the password, so the\n");
+    fprintf(out, "                        secret never appears in argv or diagnostics.\n");
     fprintf(out, "Exit status: 0 content, 2 failure, 3 render failure, 4 a bot challenge,\n"
-        "5 TLS refused because the system clock is not trusted.\n");
+        "5 TLS refused because the system clock is not trusted, 6 HTTP authentication\n"
+        "required.\n");
 }

@@ -10,6 +10,7 @@
 #include "search.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 
 static char *write_private_body(const char *data)
 {
@@ -116,6 +117,8 @@ bool d_nav_start(DShellNav *nav, const DNavOptions *options, const char *url,
     if (body_path) d_request_file_add(&request, "request-data-file", body_path);
     if (options->request_content_type)
         d_request_file_add(&request, "request-content-type", options->request_content_type);
+    if (options->auth_user) d_request_file_add(&request, "auth-user", options->auth_user);
+    if (options->auth_password) d_request_file_add(&request, "auth-password", options->auth_password);
     if (options->session_file) d_request_file_add(&request, "session-file", options->session_file);
     if (options->storage_file) d_request_file_add(&request, "storage-file", options->storage_file);
     d_request_file_add(&request, "script-cap-ms", "5000");
@@ -192,8 +195,29 @@ static long json_field_long(const char *line, const char *key, long fallback)
     return end == at + strlen(pattern) ? fallback : value;
 }
 
+#define DISTILL_ACTION_RSS_LIMIT_KIB (256L * 1024L)
+
+static long action_rss_limit_kib(void)
+{
+    const char *setting = getenv("DISTILL_ACTION_RSS_LIMIT_KIB");
+    if (setting && *setting) {
+        long value = strtol(setting, NULL, 10);
+        if (value > 0) return value;
+    }
+    return DISTILL_ACTION_RSS_LIMIT_KIB;
+}
+
 static void consume_reply(DShellNav *nav, const char *line)
 {
+    long rss = json_field_long(line, "rss_peak_kib", nav->rss_peak_kib);
+    if (rss > nav->rss_peak_kib) nav->rss_peak_kib = rss;
+    if (nav->loaded && nav->action_pending && nav->rss_peak_kib > action_rss_limit_kib()) {
+        nav->action_pending = false;
+        nav->action_started = 0;
+        nav->resource_limit_hit = true;
+        snprintf(nav->action_error, sizeof(nav->action_error), "action exceeded memory limit");
+        return;
+    }
     bool ok = strstr(line, "\"ok\":true") != NULL;
     if (!nav->loaded) {
         if (!ok) {
@@ -260,6 +284,17 @@ static void consume_lines(DShellNav *nav)
                 nav->navigation_url = d_strdup(space + 1);
                 nav->navigation_pending = true;
             }
+        } else if (!strncmp(start, "auth ", 5) && start[5]) {
+            char *host = start + 5;
+            char *space = strchr(host, ' ');
+            if (space) {
+                *space = '\0';
+                free(nav->auth_host);
+                nav->auth_host = d_strdup(host);
+                free(nav->auth_challenge);
+                nav->auth_challenge = d_strdup(space + 1);
+                nav->auth_pending = true;
+            }
         } else if (nav->persistent && start[0] == '{') {
             consume_reply(nav, start);
         }
@@ -297,6 +332,15 @@ DNavOutcome d_nav_service(DShellNav *nav)
         consume_lines(nav);
     }
     if (d_proc_errors(nav->engine) >= 0) drain(nav, true, &nav->diagnostics);
+    if (nav->resource_limit_hit) {
+        nav->resource_limit_hit = false;
+        return D_NAV_RESOURCE_LIMIT;
+    }
+    if (nav->auth_pending) {
+        nav->auth_pending = false;
+        nav->session_ended = true;
+        return D_NAV_AUTH_REQUIRED;
+    }
     if (nav->navigation_pending) {
         nav->navigation_pending = false;
         return D_NAV_NAVIGATE;
@@ -361,6 +405,21 @@ const char *d_nav_navigation_url(const DShellNav *nav)
 DNavKind d_nav_navigation_kind(const DShellNav *nav)
 {
     return nav ? nav->navigation_kind : D_NAV_NEW;
+}
+
+const char *d_nav_auth_host(const DShellNav *nav)
+{
+    return nav ? nav->auth_host : NULL;
+}
+
+const char *d_nav_auth_challenge(const DShellNav *nav)
+{
+    return nav ? nav->auth_challenge : NULL;
+}
+
+long d_nav_peak_rss_kib(const DShellNav *nav)
+{
+    return nav ? nav->rss_peak_kib : 0;
 }
 
 char *d_nav_take_template(DShellNav *nav)
@@ -524,6 +583,8 @@ void d_nav_cleanup(DShellNav *nav)
     close_engine(nav->engine, nav->persistent && !nav->session_ended);
     d_proc_free(nav->engine);
     free(nav->default_action);
+    if (nav->template_path) d_fs_remove(nav->template_path);
+    if (nav->browse_template_path) d_fs_remove(nav->browse_template_path);
     if (nav->body_path) { d_fs_remove(nav->body_path); free(nav->body_path); }
     if (nav->request_path) { d_fs_remove(nav->request_path); free(nav->request_path); }
     dbuf_free(&nav->pending);
@@ -533,6 +594,8 @@ void d_nav_cleanup(DShellNav *nav)
     free(nav->browse_template_path);
     free(nav->location);
     free(nav->navigation_url);
+    free(nav->auth_host);
+    free(nav->auth_challenge);
     *nav = (DShellNav){0};
 }
 

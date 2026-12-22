@@ -200,5 +200,30 @@ int main(int argc, char **argv)
     assert(d_nav_navigation_kind(&reloading) == D_NAV_RELOAD);
     assert(strstr(d_nav_navigation_url(&reloading), "69-nav-reload.html") != NULL);
     d_nav_cleanup(&reloading);
+
+    /* Repeated persistent actions report their peak RSS, and the shell gates
+       an action that exceeds the configured memory limit. */
+    assert(d_proc_set_environment("DISTILL_ACTION_RSS_LIMIT_KIB", "1"));
+    snprintf(url, sizeof url, "file://%s", DISTILL_SESSION_FIXTURE);
+    DShellNav gated = {0};
+    assert(d_nav_start(&gated, &options, url, NULL, NULL, false, D_NAV_NEW, &error));
+    assert(wait_outcome(&gated) == D_NAV_LOADED);
+    assert(d_nav_peak_rss_kib(&gated) > 0);
+    reader = d_nav_take_template(&gated);
+    browse = d_nav_take_browse_template(&gated);
+    assert(reader && browse);
+    html = read_all(reader);
+    more = node_for_button(html, "More items");
+    assert(more > 0);
+    free(html);
+    assert(d_nav_action(&gated, "click", more, NULL, &error));
+    assert(wait_outcome(&gated) == D_NAV_RESOURCE_LIMIT);
+    assert(strstr(d_nav_action_error(&gated), "memory") != NULL);
+    d_nav_cleanup(&gated);
+    assert(remove(reader) == 0);
+    assert(remove(browse) == 0);
+    free(reader);
+    free(browse);
+    d_proc_set_environment("DISTILL_ACTION_RSS_LIMIT_KIB", "");
     return 0;
 }

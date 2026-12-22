@@ -2,8 +2,9 @@
 
 Assessment, 2026-12-22. Repository revision inspected: `9754010`.
 This document records compatibility weaknesses that are bounded enough to be
-considered part of a browser's normal behaviour. Phases 0, 1, 2 and 3 of the
-implementation plan are implemented; the remaining weaknesses are not yet.
+considered part of a browser's normal behaviour. Phases 0 through 5 of the
+implementation plan are implemented; the deferred layout work in Phase 6
+remains.
 
 Distill already handles ordinary reading pages well, including classic
 server-rendered login forms, URL-encoded POST submissions, hidden CSRF fields,
@@ -151,19 +152,28 @@ The work is divided into phases so each change is testable before the next
 browser surface is widened. Each phase should add focused unit tests and, where
 relevant, a shell-level smoke test.
 
-Status (2026-12-22): Phases 0, 1, 2 and 3 are implemented. The cookie parser
+Status (2026-12-22): Phases 0 through 5 are implemented. The cookie parser
 lives in `src/cookie.c` with unit tests in `tests/cookie_test.c`; the corpus has
-`18b-cookie-contract`, `18c-fetch-contract` and `70-iframe-merge` gates; and the
-framebuffer, TUI and GTK shells share a private `cookies.txt` in the profile,
-flushed by a graceful engine close. `SameSite` is parsed and accepted, though
-libcurl's jar has no field to store it. Phase 2 adds `FormData`, `Blob`, `File`,
-`TextEncoder`, `TextDecoder`, `crypto.subtle.digest` (SHA-256), fetch body
-types and `credentials`/`redirect`/`signal` options, plus `text/plain` and
-text-only `multipart/form-data` form submission; file inputs remain explicitly
-refused. Phase 3 adds engine-to-shell navigation requests for
+`18b-cookie-contract`, `18c-fetch-contract`, `70-iframe-merge`, `72-css-import`
+and `73-css-import-limits` gates; and the framebuffer, TUI and GTK shells share
+a private `cookies.txt` in the profile, flushed by a graceful engine close.
+`SameSite` is parsed and accepted, though libcurl's jar has no field to store
+it. Phase 2 adds `FormData`, `Blob`, `File`, `TextEncoder`, `TextDecoder`,
+`crypto.subtle.digest` (SHA-256), fetch body types and
+`credentials`/`redirect`/`signal` options, plus `text/plain` and text-only
+`multipart/form-data` form submission; file inputs remain explicitly refused.
+Phase 3 adds engine-to-shell navigation requests for
 `location.assign`/`replace`/`reload` and `window.open` (opened in the same
 window), and merges same-origin iframe documents into extraction with depth,
-count and size limits while skipping cross-origin frames.
+count and size limits while skipping cross-origin frames. Phase 4 adds HTTP
+Basic and Digest authentication through libcurl, interactive shell prompts with
+masked passwords and cancellation, and a non-interactive CLI path using
+`--auth-user` with a private `--auth-password-file` (shell request files carry
+the credentials privately and are removed after use). Phase 5 adds bounded
+recursive CSS `@import` resolution (depth 4, 512 KiB per import, 1 MiB total,
+cycle detection, relative URLs and media conditions), mutes standalone action
+controls in ended snapshots, and reports/gates persistent-action peak RSS
+(default 256 MiB, overridable with `DISTILL_ACTION_RSS_LIMIT_KIB` for tests).
 
 ### Phase 0: Baseline and test scaffolding
 

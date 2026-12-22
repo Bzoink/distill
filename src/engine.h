@@ -47,6 +47,8 @@ typedef struct {
     const char *request_method;
     const char *request_data;
     const char *request_content_type;
+    const char *auth_user;
+    const char *auth_password;
     const char *session_file;
     const char *storage_file;       /* persistent localStorage, JSON; NULL in memory only */
     const char *action_kind;        /* one-shot action replay: click, input, ... */
@@ -92,6 +94,7 @@ enum {
     D_ENGINE_RENDER_FAILED = 3,
     D_ENGINE_CHALLENGE = 4,        /* a recognised bot challenge */
     D_ENGINE_UNTRUSTED_TIME = 5,   /* TLS refused: the system clock is not trusted */
+    D_ENGINE_AUTH_REQUIRED = 6,    /* the page asked for HTTP authentication */
 };
 
 /* Reader zoom, as a percentage of the design size. */

@@ -79,7 +79,8 @@ typedef struct {
     Palette palette;
 } Page;
 
-typedef enum { PROMPT_NONE, PROMPT_ADDRESS, PROMPT_FIND, PROMPT_SAVE_AS, PROMPT_EXPORT_HTML, PROMPT_EXPORT_MARKDOWN } PromptKind;
+typedef enum { PROMPT_NONE, PROMPT_ADDRESS, PROMPT_FIND, PROMPT_SAVE_AS, PROMPT_EXPORT_HTML,
+               PROMPT_EXPORT_MARKDOWN, PROMPT_AUTH_USER, PROMPT_AUTH_PASSWORD } PromptKind;
 
 typedef enum {
     ACTION_NONE, ACTION_BACK, ACTION_FORWARD, ACTION_RELOAD, ACTION_ADDRESS, ACTION_MENU,
@@ -192,6 +193,12 @@ static struct {
     char prompt_label[64];
     DLineEdit prompt_edit;
     char *prompt_url;
+    bool prompt_secret;
+    char *auth_url;
+    char *auth_host;
+    char *auth_challenge;
+    char *auth_user;
+    char *auth_password;
     DRenderRect address_inner;
     int address_scroll, address_drag_x;
     /* A text control with focus is being edited in place. */
@@ -239,6 +246,9 @@ static void set_status(const char *format, ...)
     fb.status = d_strdup(buffer);
     fb.dirty = true;
 }
+
+static void prompt_open_secret(PromptKind kind, const char *label, const char *initial, bool secret);
+static void auth_clear(void);
 
 /* Everything this run writes goes in one private directory, removed on a
    clean exit; a crash can still put the console back. The cookie jar lives
@@ -697,12 +707,14 @@ static bool restore_action_focus;
 static FocusKind restore_action_kind;
 static size_t restore_action_index;
 
-static void start_navigation(const char *url, const char *method, const char *body,
-                             const char *content_type, bool https_guessed, DNavKind kind)
+static void start_navigation_auth(const char *url, const char *method, const char *body,
+                                  const char *content_type, const char *auth_user,
+                                  const char *auth_password, bool https_guessed, DNavKind kind)
 {
     DNavOptions options = {.engine = fb.engine, .theme = fb.theme, .zoom = fb.zoom,
                            .session_file = fb.session_file, .storage_file = fb.storage_file,
                            .request_content_type = content_type,
+                           .auth_user = auth_user, .auth_password = auth_password,
                            .width = fb.mode.width, .native_forms = true, .persistent = true};
     char *error = NULL;
     if (!d_nav_start(&fb.nav, &options, url, method, body, https_guessed, kind, &error)) {
@@ -711,6 +723,12 @@ static void start_navigation(const char *url, const char *method, const char *bo
         return;
     }
     set_status("Loading %s", url);
+}
+
+static void start_navigation(const char *url, const char *method, const char *body,
+                             const char *content_type, bool https_guessed, DNavKind kind)
+{
+    start_navigation_auth(url, method, body, content_type, NULL, NULL, https_guessed, kind);
 }
 
 static void navigate_with_type(const char *url, const char *method, const char *body,
@@ -776,9 +794,26 @@ static void nav_service(void)
         free(next);
         return;
     }
-    if (outcome == D_NAV_SESSION_ENDED || outcome == D_NAV_TIMED_OUT) {
+    if (outcome == D_NAV_AUTH_REQUIRED) {
+        char *url = d_strdup(d_nav_final_url(&fb.nav));
+        char *host = d_strdup(d_nav_auth_host(&fb.nav) ? d_nav_auth_host(&fb.nav) : "");
+        char *challenge = d_strdup(d_nav_auth_challenge(&fb.nav) ? d_nav_auth_challenge(&fb.nav) : "");
+        d_nav_cleanup(&fb.nav);
         restore_action_view = false;
-        set_status(outcome == D_NAV_TIMED_OUT
+        auth_clear();
+        fb.auth_url = url;
+        fb.auth_host = host;
+        fb.auth_challenge = challenge;
+        set_status("Authentication required for %s: %s", host, challenge);
+        prompt_open_secret(PROMPT_AUTH_USER, "Username: ", "", false);
+        return;
+    }
+    if (outcome == D_NAV_SESSION_ENDED || outcome == D_NAV_TIMED_OUT ||
+        outcome == D_NAV_RESOURCE_LIMIT) {
+        restore_action_view = false;
+        set_status(outcome == D_NAV_RESOURCE_LIMIT
+                       ? "The action exceeded its memory limit; showing a snapshot"
+                       : outcome == D_NAV_TIMED_OUT
                        ? "The action timed out; showing a snapshot"
                        : "The page session ended; showing a snapshot");
         d_nav_cleanup(&fb.nav);
@@ -1139,25 +1174,45 @@ static char *suggested_path(const char *url, const char *fallback, const char *e
     return path;
 }
 
-static void prompt_open(PromptKind kind, const char *label, const char *initial)
+static void prompt_open_secret(PromptKind kind, const char *label, const char *initial, bool secret)
 {
     if (fb.drag == DRAG_ADDRESS) fb.drag = DRAG_NONE;
     fb.address_scroll = 0;
     fb.prompt = kind;
+    fb.prompt_secret = secret;
     snprintf(fb.prompt_label, sizeof(fb.prompt_label), "%s", label);
     d_line_edit_free(&fb.prompt_edit);
     d_line_edit_init(&fb.prompt_edit, initial);
     fb.dirty = true;
 }
 
+static void prompt_open(PromptKind kind, const char *label, const char *initial)
+{
+    prompt_open_secret(kind, label, initial, false);
+}
+
 static void prompt_close(void)
 {
     if (fb.drag == DRAG_ADDRESS) fb.drag = DRAG_NONE;
     fb.prompt = PROMPT_NONE;
+    fb.prompt_secret = false;
     d_line_edit_free(&fb.prompt_edit);
     free(fb.prompt_url);
     fb.prompt_url = NULL;
     fb.dirty = true;
+}
+
+static void auth_clear(void)
+{
+    free(fb.auth_url); fb.auth_url = NULL;
+    free(fb.auth_host); fb.auth_host = NULL;
+    free(fb.auth_challenge); fb.auth_challenge = NULL;
+    free(fb.auth_user); fb.auth_user = NULL;
+    if (fb.auth_password) {
+        memset(fb.auth_password, 0, strlen(fb.auth_password));
+        free(fb.auth_password);
+        fb.auth_password = NULL;
+    }
 }
 
 static void download(const char *url)
@@ -1934,10 +1989,14 @@ static void draw_control(DRenderContext *context, size_t index, int scroll)
         int pad_x = fb.control_px * 85 / 100, pad_y = fb.control_px * 55 / 100;
         face = (DRenderRect){r.x - pad_x, r.y - pad_y, r.width + 2 * pad_x, r.height + 2 * pad_y};
     }
-    fill(context, face.x, face.y, face.width, face.height, box->disabled ? p->border : p->link);
-    if (focused) d_render_stroke(context, (DRenderRect){face.x - 3, face.y - 3, face.width + 6, face.height + 6}, 2, p->heading);
+    bool snapshot_action = *box->action_kind && *box->node && !d_nav_is_live(&fb.nav);
+    bool unavailable = box->disabled || snapshot_action;
+    fill(context, face.x, face.y, face.width, face.height, unavailable ? p->border : p->link);
+    if (focused) d_render_stroke(context, (DRenderRect){face.x - 3, face.y - 3, face.width + 6, face.height + 6}, 2,
+                                 snapshot_action ? p->muted : p->heading);
     int text = text_width(&fb.control_bold, caption);
-    draw_text(context, &fb.control_bold, face.x + (face.width - text) / 2, face.y + face.height / 2, caption, p->main_bg);
+    draw_text(context, &fb.control_bold, face.x + (face.width - text) / 2, face.y + face.height / 2, caption,
+              snapshot_action ? p->muted : p->main_bg);
 }
 
 /* The page band: painted by the layout, then the controls and the focus
@@ -2360,11 +2419,15 @@ static void draw_status(void)
     if (fb.prompt != PROMPT_NONE && fb.prompt != PROMPT_ADDRESS) {
         int x = draw_text(fb.screen, &fb.bold, pad, middle, fb.prompt_label, p->text);
         const char *text = d_line_edit_text(&fb.prompt_edit);
-        int caret = fb.ui.font ? d_render_text_x_at(fb.ui.font, text, fb.prompt_edit.cursor) : 0;
+        size_t cursor = fb.prompt_edit.cursor;
+        char *shown = fb.prompt_secret ? masked(text, &cursor) : NULL;
+        const char *display = shown ? shown : text;
+        int caret = fb.ui.font ? d_render_text_x_at(fb.ui.font, display, cursor) : 0;
         int room = clip.x + clip.width - x;
         int shift = caret > room - 2 ? caret - (room - 2) : 0;
-        draw_text(fb.screen, &fb.ui, x - shift, middle, text, p->text);
+        draw_text(fb.screen, &fb.ui, x - shift, middle, display, p->text);
         fill(fb.screen, x - shift + caret, middle - fb.ui.metrics.height / 2, 2, fb.ui.metrics.height, p->text);
+        free(shown);
     } else {
         char text[1200];
         if (fb.hover[0]) snprintf(text, sizeof(text), "%s", fb.hover);
@@ -2755,9 +2818,13 @@ static char *state_line(void)
     }
     dbuf_printf(&out, ",\"editing\":%s,\"prompt\":", fb.editing ? "true" : "false");
     if (fb.prompt) {
-        static const char *const kinds[] = {"", "address", "find", "save-as", "export-html", "export-markdown"};
+        static const char *const kinds[] = {"", "address", "find", "save-as", "export-html",
+                                            "export-markdown", "auth-user", "auth-password"};
         dbuf_printf(&out, "{\"kind\":\"%s\",\"text\":", kinds[fb.prompt]);
-        json_string(&out, d_line_edit_text(&fb.prompt_edit));
+        const char *prompt_text = d_line_edit_text(&fb.prompt_edit);
+        char *shown = fb.prompt_secret ? masked(prompt_text, NULL) : NULL;
+        json_string(&out, shown ? shown : prompt_text);
+        free(shown);
         dbuf_puts(&out, "}");
     } else {
         dbuf_puts(&out, "null");
@@ -2890,6 +2957,24 @@ static void prompt_commit(void)
         if (!url) { set_status("Type an address or a search"); return; }
         navigate(url, NULL, NULL, guessed);
         free(url);
+    } else if (fb.prompt == PROMPT_AUTH_USER) {
+        free(fb.auth_user);
+        fb.auth_user = d_strdup(text);
+        prompt_open_secret(PROMPT_AUTH_PASSWORD, "Password: ", "", true);
+    } else if (fb.prompt == PROMPT_AUTH_PASSWORD) {
+        free(fb.auth_password);
+        fb.auth_password = d_strdup(text);
+        char *url = fb.auth_url ? d_strdup(fb.auth_url) : NULL;
+        char *user = d_strdup(fb.auth_user ? fb.auth_user : "");
+        char *password = d_strdup(fb.auth_password ? fb.auth_password : "");
+        prompt_close();
+        auth_clear();
+        if (url && d_page_uri_allowed(url))
+            start_navigation_auth(url, NULL, NULL, NULL, user, password, false, D_NAV_NEW);
+        else
+            set_status("Blocked navigation: not an address a page can be loaded from");
+        memset(password, 0, strlen(password));
+        free(password); free(user); free(url);
     } else {
         PromptKind kind = fb.prompt;
         char *url = fb.prompt_url ? d_strdup(fb.prompt_url) : NULL;
@@ -2975,8 +3060,15 @@ static void address_key(const DEvent *event)
 static void prompt_key(const DEvent *event)
 {
     fb.dirty = true;
-    if (event->key == D_KEY_ESCAPE) prompt_close();
-    else if (event->key == D_KEY_ENTER) prompt_commit();
+    if (event->key == D_KEY_ESCAPE) {
+        if (fb.prompt == PROMPT_AUTH_USER || fb.prompt == PROMPT_AUTH_PASSWORD) {
+            prompt_close();
+            auth_clear();
+            set_status("Authentication cancelled");
+        } else {
+            prompt_close();
+        }
+    } else if (event->key == D_KEY_ENTER) prompt_commit();
     else {
         if (fb.prompt == PROMPT_ADDRESS || fb.prompt == PROMPT_FIND) address_key(event);
         else edit_key(&fb.prompt_edit, event, false);
@@ -3731,6 +3823,7 @@ int main(int argc, char **argv)
         viewer_free_image();
         stop_editing();
         prompt_close();
+        auth_clear();
         popup_close(false);
         d_display_close(fb.display);
     }

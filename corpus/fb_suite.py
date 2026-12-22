@@ -263,6 +263,25 @@ def run(binary, base, defect=None):
     check(s.get("url", "").endswith("/09-article.html") and s.get("title") == "A careful reader",
           "location.assign performs a real navigation", s)
 
+    # HTTP authentication prompts, masks the password and retries.
+    r = fb(f"{base}/basic-auth", ["wait", "STATE", "send distill\\r", "wait", "STATE",
+                                  "send fixture-auth-password", "STATE", "send \\r",
+                                  "wait", "STATE", "quit"])
+    s = r.states
+    if check(len(s) == 4, "the HTTP authentication script ran", r.process.stderr[-300:]):
+        check((s[0].get("prompt") or {}).get("kind") == "auth-user",
+              "HTTP authentication asks for a username", s[0].get("prompt"))
+        password_state = json.dumps(s[2])
+        check((s[2].get("prompt") or {}).get("kind") == "auth-password" and
+              "fixture-auth-password" not in password_state,
+              "an HTTP auth password is masked in the state line", s[2].get("prompt"))
+        check(s[3].get("title") == "Authenticated" and s[3].get("prompt") is None,
+              "Basic authentication succeeds", s[3])
+    r = fb(f"{base}/basic-auth", ["wait", "send \\e", "wait", "STATE", "quit"])
+    s = r.state(0)
+    check("Authentication cancelled" in (s.get("status") or ""),
+          "cancelling HTTP authentication reports it", s.get("status"))
+
     # Choices and lists: a select opened, stepped and chosen; a checkbox
     # toggled by the keyboard and a radio by a click on the screen.
     r = fb(f"{base}/forms-lab.html", ["wait"] + ["send \\t", "STATE"] * 24 + ["quit"], height=900)

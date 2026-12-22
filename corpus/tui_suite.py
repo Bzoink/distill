@@ -321,6 +321,46 @@ def run(binary, base):
     finally:
         t.close()
 
+    # HTTP authentication: prompt, mask, retry after a wrong password, cancel.
+    t = term(f"{base}/basic-auth")
+    try:
+        check(t.wait_for("Username:"), "HTTP authentication asks for a username", t.text()[:300])
+        t.send("distill\t")
+        check(t.wait_for("Password:"), "HTTP authentication asks for a password", t.text()[:300])
+        t.send("fixture-auth-password")
+        check("fixture-auth-password" not in t.text(), "an HTTP auth password is masked")
+        t.send("\r")
+        check(t.wait_for("AUTH-OK-BASIC"), "Basic authentication succeeds", t.text()[:300])
+        t.quit()
+    finally:
+        t.close()
+
+    t = term(f"{base}/digest-auth")
+    try:
+        t.wait_for("Username:")
+        t.send("distill\t")
+        t.wait_for("Password:")
+        t.send("wrong-password\r")
+        check(t.wait_for("Username:"), "a wrong HTTP auth password asks again", t.text()[:300])
+        t.send("distill\t")
+        t.wait_for("Password:")
+        t.send("fixture-auth-password\r")
+        check(t.wait_for("AUTH-OK-DIGEST"), "Digest authentication retries and succeeds",
+              t.text()[:300])
+        t.quit()
+    finally:
+        t.close()
+
+    t = term(f"{base}/basic-auth")
+    try:
+        t.wait_for("Username:")
+        t.send("\x1b")
+        check(t.wait_for("Authentication cancelled"), "cancelling HTTP authentication reports it",
+              t.text()[:300])
+        t.quit()
+    finally:
+        t.close()
+
     # Script-triggered navigation reaches the shell: assign, replace and open
     # each ask for a real navigation instead of only changing the location
     # object in the page.

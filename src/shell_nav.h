@@ -25,6 +25,8 @@ typedef struct {
     const char *session_file;  /* NULL for none */
     const char *storage_file;  /* persistent localStorage, NULL for memory only */
     const char *request_content_type; /* POST Content-Type, NULL for default */
+    const char *auth_user;     /* HTTP authentication credentials, if any */
+    const char *auth_password;
     int width;                 /* 0 to leave the engine's default */
     bool native_forms;         /* the shell draws form controls itself */
     bool persistent;           /* keep the engine alive for live actions */
@@ -40,7 +42,9 @@ typedef struct {
     bool action_pending;
     bool action_updated;
     bool action_rejected;
+    bool resource_limit_hit;
     uint64_t action_started;
+    long rss_peak_kib;
     int generation;
     long focus;
     char *default_action;
@@ -57,6 +61,9 @@ typedef struct {
     char *navigation_url;      /* page-requested navigation, if any */
     DNavKind navigation_kind;
     bool navigation_pending;
+    char *auth_host;
+    char *auth_challenge;
+    bool auth_pending;
     int percent;
     char phase[16];
     DNavKind kind;
@@ -72,6 +79,8 @@ typedef enum {
     D_NAV_SESSION_ENDED,       /* the live engine exited; the page is a snapshot */
     D_NAV_TIMED_OUT,           /* an action exceeded the shell's wait; the page is a snapshot */
     D_NAV_NAVIGATE,            /* the page asked the shell to navigate */
+    D_NAV_AUTH_REQUIRED,       /* the page asked for HTTP authentication */
+    D_NAV_RESOURCE_LIMIT,      /* an action exceeded the shell's memory limit */
 } DNavOutcome;
 
 /* Start the engine on `url`. A request body (which may hold a password) goes
@@ -92,6 +101,9 @@ DNavOutcome d_nav_service(DShellNav *nav);
 const char *d_nav_final_url(const DShellNav *nav);
 const char *d_nav_navigation_url(const DShellNav *nav);
 DNavKind d_nav_navigation_kind(const DShellNav *nav);
+const char *d_nav_auth_host(const DShellNav *nav);
+const char *d_nav_auth_challenge(const DShellNav *nav);
+long d_nav_peak_rss_kib(const DShellNav *nav);
 
 /* The written reader page's path, now the caller's to remove. */
 char *d_nav_take_template(DShellNav *nav);

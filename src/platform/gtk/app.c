@@ -197,6 +197,8 @@ typedef struct {
     char *method;
     char *data;
     char *content_type;
+    char *auth_user;
+    char *auth_password;
     char *theme;
     int zoom;
     int width;
@@ -217,6 +219,10 @@ typedef struct {
     char *error;
     char *navigate_url;
     bool navigate_replace;
+    char *auth_url;
+    char *auth_host;
+    char *auth_challenge;
+    bool auth_replace;
     bool ok;
     bool challenge;
     guint serial;
@@ -875,6 +881,11 @@ static void free_load_request(LoadRequest *request)
     g_free(request->method);
     g_free(request->data);
     g_free(request->content_type);
+    g_free(request->auth_user);
+    if (request->auth_password) {
+        memset(request->auth_password, 0, strlen(request->auth_password));
+        g_free(request->auth_password);
+    }
     g_free(request->theme);
     load_progress_unref(request->progress);
     g_free(request);
@@ -891,6 +902,9 @@ static void free_load_result(LoadResult *result)
     g_free(result->theme);
     g_free(result->error);
     g_free(result->navigate_url);
+    g_free(result->auth_url);
+    g_free(result->auth_host);
+    g_free(result->auth_challenge);
     if (result->session) {
         d_nav_cancel(result->session);
         g_free(result->session);
@@ -1020,6 +1034,9 @@ static void load_worker(GTask *task, gpointer source_object, gpointer task_data,
         .storage_file = storage_file_path(),
         .request_content_type = request->content_type && *request->content_type
                                     ? request->content_type : NULL,
+        .auth_user = request->auth_user && *request->auth_user ? request->auth_user : NULL,
+        .auth_password = request->auth_password && *request->auth_password
+                             ? request->auth_password : NULL,
         .width = request->width,
         .native_forms = true,
         .persistent = true,
@@ -1058,6 +1075,15 @@ static void load_worker(GTask *task, gpointer source_object, gpointer task_data,
             result->navigate_url = g_strdup(d_nav_navigation_url(nav));
             result->navigate_replace = d_nav_navigation_kind(nav) == D_NAV_RELOAD;
             d_nav_cancel(nav);
+            g_free(nav);
+        } else if (outcome == D_NAV_AUTH_REQUIRED) {
+            result->ok = true;
+            result->auth_url = g_strdup(d_nav_final_url(nav));
+            result->auth_host = g_strdup(d_nav_auth_host(nav) ? d_nav_auth_host(nav) : "");
+            result->auth_challenge = g_strdup(d_nav_auth_challenge(nav)
+                                                  ? d_nav_auth_challenge(nav) : "");
+            result->auth_replace = request->replace_current;
+            d_nav_cleanup(nav);
             g_free(nav);
         } else if (outcome == D_NAV_LOADED || outcome == D_NAV_CHALLENGE) {
             result->ok = true;
@@ -1543,6 +1569,12 @@ static void collect_page_media(App *app);
 static void app_navigate(App *app, const char *uri, const char *method,
                          const char *data, const char *content_type,
                          bool replace_current, bool https_guessed);
+static void app_navigate_auth(App *app, const char *uri, const char *method,
+                              const char *data, const char *content_type,
+                              const char *auth_user, const char *auth_password,
+                              bool replace_current, bool https_guessed);
+static void gtk_auth_prompt(App *app, const char *url, const char *host,
+                            const char *challenge, bool replace_current);
 /* One download mechanism serves both media actions. Audio fetches to a private
    temporary file and hands it to the decoder; a download fetches to the
    destination the reader chose. They differ in where the bytes land and what
@@ -2701,6 +2733,18 @@ static void reset_clicked(GtkWidget *widget, gpointer opaque)
             reset_control(&app->controls[i]);
 }
 
+static void update_snapshot_controls(App *app, bool snapshot)
+{
+    for (size_t i = 0; i < app->control_count; ++i) {
+        FormControl *control = &app->controls[i];
+        if (control->box.in_form || !*control->box.action_kind || !*control->box.node ||
+            !control->widget)
+            continue;
+        gtk_widget_set_sensitive(control->widget, !snapshot && !control->box.disabled);
+        gtk_widget_set_opacity(control->widget, snapshot ? 0.45 : 1.0);
+    }
+}
+
 static void add_native_controls(App *app)
 {
     for (size_t i = 0; i < app->form_count; ++i) {
@@ -3036,11 +3080,26 @@ static gboolean session_tick(gpointer opaque)
         g_free(next);
         return G_SOURCE_REMOVE;
     }
-    if (outcome == D_NAV_SESSION_ENDED || outcome == D_NAV_TIMED_OUT) {
+    if (outcome == D_NAV_AUTH_REQUIRED) {
+        char *url = g_strdup(d_nav_final_url(app->session));
+        char *host = g_strdup(d_nav_auth_host(app->session) ? d_nav_auth_host(app->session) : "");
+        char *challenge = g_strdup(d_nav_auth_challenge(app->session)
+                                       ? d_nav_auth_challenge(app->session) : "");
+        app->session_source = 0;
+        app_end_session(app);
+        gtk_auth_prompt(app, url, host, challenge, false);
+        g_free(url); g_free(host); g_free(challenge);
+        return G_SOURCE_REMOVE;
+    }
+    if (outcome == D_NAV_SESSION_ENDED || outcome == D_NAV_TIMED_OUT ||
+        outcome == D_NAV_RESOURCE_LIMIT) {
         app->restore_action_view = false;
-        set_status(app, outcome == D_NAV_TIMED_OUT
+        set_status(app, outcome == D_NAV_RESOURCE_LIMIT
+                           ? "The action exceeded its memory limit; showing a snapshot"
+                           : outcome == D_NAV_TIMED_OUT
                            ? "The action timed out; showing a snapshot"
                            : "The page session ended; showing a snapshot");
+        update_snapshot_controls(app, true);
         app->session_source = 0;
         app_end_session(app);
         return G_SOURCE_REMOVE;
@@ -3097,6 +3156,17 @@ static void load_done(GObject *source_object, GAsyncResult *result, gpointer opa
         app_unref(app);
         return;
     }
+    if (loaded->auth_url) {
+        char *url = g_strdup(loaded->auth_url);
+        char *host = g_strdup(loaded->auth_host ? loaded->auth_host : "");
+        char *challenge = g_strdup(loaded->auth_challenge ? loaded->auth_challenge : "");
+        bool replace = loaded->auth_replace;
+        free_load_result(loaded);
+        gtk_auth_prompt(app, url, host, challenge, replace);
+        g_free(url); g_free(host); g_free(challenge);
+        app_unref(app);
+        return;
+    }
     bool history_ok;
     const DAppPage *previous = d_app_history_current(&app->history);
     bool browse = loaded->replace_current && previous && previous->browse;
@@ -3146,13 +3216,15 @@ static void load_done(GObject *source_object, GAsyncResult *result, gpointer opa
     app_unref(app);
 }
 
-static void app_begin_load(App *app, const char *uri, const char *method,
-                           const char *data, const char *content_type,
-                           bool replace_current, bool https_guessed)
+static void app_begin_load_auth(App *app, const char *uri, const char *method,
+                                const char *data, const char *content_type,
+                                const char *auth_user, const char *auth_password,
+                                bool replace_current, bool https_guessed)
 {
     char *unwrapped = unwrap_redirect(uri);
     if (unwrapped) {
-        app_begin_load(app, unwrapped, method, data, content_type, replace_current, false);
+        app_begin_load_auth(app, unwrapped, method, data, content_type,
+                            auth_user, auth_password, replace_current, false);
         g_free(unwrapped);
         return;
     }
@@ -3167,6 +3239,8 @@ static void app_begin_load(App *app, const char *uri, const char *method,
     request->method = g_strdup(method ? method : "");
     request->data = g_strdup(data ? data : "");
     request->content_type = g_strdup(content_type ? content_type : "");
+    request->auth_user = g_strdup(auth_user ? auth_user : "");
+    request->auth_password = g_strdup(auth_password ? auth_password : "");
     request->theme = g_strdup(active_theme_id(app));
     request->zoom = active_zoom(app);
     request->width = reader_page_width(app);
@@ -3186,15 +3260,68 @@ static void app_begin_load(App *app, const char *uri, const char *method,
     g_object_unref(task);
 }
 
-static void app_navigate(App *app, const char *uri, const char *method,
-                         const char *data, const char *content_type,
-                         bool replace_current, bool https_guessed)
+static void app_begin_load(App *app, const char *uri, const char *method,
+                           const char *data, const char *content_type,
+                           bool replace_current, bool https_guessed)
+{
+    app_begin_load_auth(app, uri, method, data, content_type, NULL, NULL,
+                        replace_current, https_guessed);
+}
+
+static void app_navigate_auth(App *app, const char *uri, const char *method,
+                              const char *data, const char *content_type,
+                              const char *auth_user, const char *auth_password,
+                              bool replace_current, bool https_guessed)
 {
     if (app->loading) {
         set_status(app, "A page is still loading");
         return;
     }
-    app_begin_load(app, uri, method, data, content_type, replace_current, https_guessed);
+    app_begin_load_auth(app, uri, method, data, content_type, auth_user, auth_password,
+                        replace_current, https_guessed);
+}
+
+static void app_navigate(App *app, const char *uri, const char *method,
+                         const char *data, const char *content_type,
+                         bool replace_current, bool https_guessed)
+{
+    app_navigate_auth(app, uri, method, data, content_type, NULL, NULL,
+                      replace_current, https_guessed);
+}
+
+static void gtk_auth_prompt(App *app, const char *url, const char *host,
+                            const char *challenge, bool replace_current)
+{
+    GtkWidget *dialog = gtk_dialog_new_with_buttons(
+        "Authentication required", GTK_WINDOW(app->window),
+        GTK_DIALOG_MODAL | GTK_DIALOG_DESTROY_WITH_PARENT,
+        "_Cancel", GTK_RESPONSE_CANCEL, "_Sign in", GTK_RESPONSE_OK, NULL);
+    GtkWidget *area = gtk_dialog_get_content_area(GTK_DIALOG(dialog));
+    char *summary = g_strdup_printf("Authentication required for %s\n%s",
+                                    host ? host : "", challenge ? challenge : "");
+    GtkWidget *label = gtk_label_new(summary);
+    g_free(summary);
+    GtkWidget *user = gtk_entry_new();
+    GtkWidget *password = gtk_entry_new();
+    gtk_entry_set_placeholder_text(GTK_ENTRY(user), "Username");
+    gtk_entry_set_placeholder_text(GTK_ENTRY(password), "Password");
+    gtk_entry_set_visibility(GTK_ENTRY(password), FALSE);
+    gtk_container_add(GTK_CONTAINER(area), label);
+    gtk_container_add(GTK_CONTAINER(area), user);
+    gtk_container_add(GTK_CONTAINER(area), password);
+    gtk_widget_show_all(dialog);
+    if (gtk_dialog_run(GTK_DIALOG(dialog)) == GTK_RESPONSE_OK) {
+        char *name = g_strdup(gtk_entry_get_text(GTK_ENTRY(user)));
+        char *secret = g_strdup(gtk_entry_get_text(GTK_ENTRY(password)));
+        gtk_widget_destroy(dialog);
+        app_navigate_auth(app, url, NULL, NULL, NULL, name, secret, replace_current, false);
+        memset(secret, 0, strlen(secret));
+        g_free(secret);
+        g_free(name);
+    } else {
+        gtk_widget_destroy(dialog);
+        set_status(app, "Authentication cancelled");
+    }
 }
 
 /* Does this token name a place, or describe one? The address bar accepts

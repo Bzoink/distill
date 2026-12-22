@@ -1,0 +1,4 @@
+@import url("72-css-import-child.css") screen;
+@import "72-css-import-cycle.css";
+#imported-child { width: 123px; }
+#imported-hidden { display: none; }

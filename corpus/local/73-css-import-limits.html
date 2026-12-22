@@ -1,0 +1,24 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>CSS import limits</title>
+<link rel="stylesheet" href="/import-deep/0.css">
+<link rel="stylesheet" href="/import-large.css">
+<main>
+  <h1>Import depth and size limits</h1>
+  <p id="content">pending</p>
+  <div id="depth-0"></div>
+  <div id="depth-1"></div>
+  <div id="depth-2"></div>
+  <div id="depth-3"></div>
+  <div id="depth-4"></div>
+  <div id="depth-5"></div>
+  <div id="import-large"></div>
+</main>
+<script>
+  const styleHeight = id => getComputedStyle(document.getElementById(id)).height;
+  const ok = styleHeight('depth-0') === '10px' && styleHeight('depth-1') === '11px' &&
+    styleHeight('depth-2') === '12px' && styleHeight('depth-3') === '13px' &&
+    styleHeight('depth-4') === '14px' && styleHeight('depth-5') !== '15px' &&
+    styleHeight('import-large') !== '99px';
+  document.getElementById('content').textContent = ok ? 'CSS-IMPORT-LIMITS-OK' : 'CSS-IMPORT-LIMITS-FAIL';
+</script>

@@ -185,6 +185,9 @@ struct Engine {
     char *script_cookies;
     char *navigation_url;
     char *navigation_kind;
+    const char *auth_user;
+    const char *auth_password;
+    char *www_authenticate;
     uint64_t started;
     uint64_t cap_ms;
     uint64_t memory_limit;
@@ -896,6 +899,36 @@ static JSValue storage_write_callback(JSContext *ctx, JSValueConst this_val,
     return JS_UNDEFINED;
 }
 
+typedef struct {
+    char *www_authenticate;
+} SyncHeaders;
+
+static size_t sync_header_callback(void *ptr, size_t size, size_t count, void *opaque)
+{
+    SyncHeaders *headers = opaque;
+    size_t length = size * count;
+    const char *line = ptr;
+    if (length >= 5 && strncmp(line, "HTTP/", 5) == 0) {
+        free(headers->www_authenticate);
+        headers->www_authenticate = NULL;
+        return length;
+    }
+    if (length >= 17 && d_ncasecmp(line, "www-authenticate:", 17) == 0) {
+        char *value = d_trim(d_strndup(line + 17, length - 17));
+        if (*value) {
+            if (headers->www_authenticate) {
+                char *joined = d_cat3(headers->www_authenticate, "; ", value);
+                free(headers->www_authenticate);
+                headers->www_authenticate = joined;
+            } else {
+                headers->www_authenticate = d_strdup(value);
+            }
+        }
+        free(value);
+    }
+    return length;
+}
+
 static size_t response_header_callback(void *ptr, size_t size, size_t count,
                                        void *opaque)
 {
@@ -1032,6 +1065,7 @@ static bool fetch_sync_request(Engine *engine, const char *url, DBuffer *body,
     }
     CURL *easy = curl_easy_init();
     if (!easy) return false;
+    SyncHeaders sync_headers = {0};
     curl_easy_setopt(easy, CURLOPT_URL, url);
     /* A provider key is sent as a custom header. Do not forward it through a
        redirect to a different endpoint or host. */
@@ -1039,7 +1073,16 @@ static bool fetch_sync_request(Engine *engine, const char *url, DBuffer *body,
                      extra_header && *extra_header ? 0L : 1L);
     curl_easy_setopt(easy, CURLOPT_WRITEFUNCTION, curl_write);
     curl_easy_setopt(easy, CURLOPT_WRITEDATA, body);
+    curl_easy_setopt(easy, CURLOPT_HEADERFUNCTION, sync_header_callback);
+    curl_easy_setopt(easy, CURLOPT_HEADERDATA, &sync_headers);
     configure_curl_common(engine, easy, engine->source_url == url ? NULL : engine->source_url);
+    if (engine->auth_user && *engine->auth_user && engine->auth_password &&
+        same_origin_url(url, engine->source_url)) {
+        curl_easy_setopt(easy, CURLOPT_HTTPAUTH,
+                         (long)(CURLAUTH_BASIC | CURLAUTH_DIGEST));
+        curl_easy_setopt(easy, CURLOPT_USERNAME, engine->auth_user);
+        curl_easy_setopt(easy, CURLOPT_PASSWORD, engine->auth_password);
+    }
     bool document_request = d_eq(engine->source_url, url) &&
                             (!request_method || d_ieq(request_method, "GET"));
     /* Only the page itself reports bytes. A sub-resource fetched later is
@@ -1086,6 +1129,8 @@ static bool fetch_sync_request(Engine *engine, const char *url, DBuffer *body,
     }
     curl_slist_free_all(headers);
     curl_easy_cleanup(easy);
+    free(engine->www_authenticate);
+    engine->www_authenticate = sync_headers.www_authenticate;
     if (status) *status = code;
     if (transport) *transport = result;
     return result == CURLE_OK;
@@ -1338,6 +1383,13 @@ static bool attach_request_handle(Engine *engine, Request *request)
     curl_easy_setopt(request->easy, CURLOPT_WRITEDATA, &request->body);
     curl_easy_setopt(request->easy, CURLOPT_PRIVATE, request);
     configure_curl_common(engine, request->easy, engine->source_url);
+    if (engine->auth_user && *engine->auth_user && engine->auth_password &&
+        same_origin_url(request->url, engine->source_url)) {
+        curl_easy_setopt(request->easy, CURLOPT_HTTPAUTH,
+                         (long)(CURLAUTH_BASIC | CURLAUTH_DIGEST));
+        curl_easy_setopt(request->easy, CURLOPT_USERNAME, engine->auth_user);
+        curl_easy_setopt(request->easy, CURLOPT_PASSWORD, engine->auth_password);
+    }
     if (request->credentials_omit ||
         (request->credentials_same_origin &&
          !same_origin_url(request->url, engine->source_url))) {
@@ -6067,6 +6119,7 @@ static void engine_cleanup(Engine *engine)
     free(engine->script_cookies);
     free(engine->navigation_url);
     free(engine->navigation_kind);
+    free(engine->www_authenticate);
     free(engine->external_search);
     free(engine->source_url); free(engine->base_url);
     *engine = (Engine){0};
@@ -6204,6 +6257,186 @@ static bool set_document_base(Engine *engine)
    rather than from a served content type the page controls. Keeping this in
    step with media_is_playable in the extractor is the point: a card offers
    Play only for these, and the fetch refuses anything else. */
+#define DISTILL_CSS_IMPORT_DEPTH 4
+#define DISTILL_CSS_IMPORT_BYTES (512u * 1024u)
+#define DISTILL_CSS_IMPORT_TOTAL (1024u * 1024u)
+
+typedef struct {
+    char **visited;
+    size_t count;
+    size_t total_bytes;
+} CssImportState;
+
+static bool css_import_space(char c)
+{
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\f';
+}
+
+static bool css_import_visited(const CssImportState *state, const char *url)
+{
+    for (size_t i = 0; i < state->count; ++i)
+        if (d_eq(state->visited[i], url)) return true;
+    return false;
+}
+
+static void css_import_mark(CssImportState *state, const char *url)
+{
+    state->visited = d_xrealloc(state->visited, (state->count + 1) * sizeof(*state->visited));
+    state->visited[state->count++] = d_strdup(url);
+}
+
+static char *css_import_parse_href(const char *css, size_t begin, size_t end, size_t *after)
+{
+    size_t at = begin;
+    while (at < end && css_import_space(css[at])) ++at;
+    char quote = 0;
+    size_t start = at, finish = at;
+    if (at + 4 <= end && d_ncasecmp(css + at, "url(", 4) == 0) {
+        at += 4;
+        while (at < end && css_import_space(css[at])) ++at;
+        if (at < end && (css[at] == '"' || css[at] == '\'')) {
+            quote = css[at++];
+            start = at;
+            while (at < end && css[at] != quote) {
+                if (css[at] == '\\' && at + 1 < end) ++at;
+                ++at;
+            }
+            finish = at;
+            if (at < end) ++at;
+        } else {
+            start = at;
+            while (at < end && css[at] != ')' && !css_import_space(css[at])) ++at;
+            finish = at;
+        }
+        while (at < end && css_import_space(css[at])) ++at;
+        if (at < end && css[at] == ')') ++at;
+    } else if (at < end && (css[at] == '"' || css[at] == '\'')) {
+        quote = css[at++];
+        start = at;
+        while (at < end && css[at] != quote) {
+            if (css[at] == '\\' && at + 1 < end) ++at;
+            ++at;
+        }
+        finish = at;
+        if (at < end) ++at;
+    } else {
+        return NULL;
+    }
+    (void)quote;
+    if (after) *after = at;
+    return d_strndup(css + start, finish - start);
+}
+
+static void css_expand_text(Engine *engine, const char *css, size_t length,
+                            const char *base_url, int depth, CssImportState *state,
+                            DBuffer *out);
+
+static void css_expand_import(Engine *engine, const char *css, size_t begin, size_t end,
+                              const char *base_url, int depth, CssImportState *state,
+                              DBuffer *out)
+{
+    size_t after = begin;
+    char *href = css_import_parse_href(css, begin, end, &after);
+    if (!href || !*href) { free(href); return; }
+    char *url = resolve_url(base_url, href);
+    free(href);
+    if (!url) return;
+    if (depth >= DISTILL_CSS_IMPORT_DEPTH || !is_http_url(url) && !d_starts(url, "file://") ||
+        css_import_visited(state, url)) {
+        free(url);
+        return;
+    }
+    css_import_mark(state, url);
+    DBuffer imported;
+    long status = 0;
+    char *effective = NULL;
+    bool ok = fetch_sync(engine, url, &imported, &status, &effective);
+    free(effective);
+    if (!ok || status < 200 || status >= 300 || !imported.length) {
+        dbuf_free(&imported);
+        free(url);
+        return;
+    }
+    size_t limit = imported.length > DISTILL_CSS_IMPORT_BYTES
+                       ? DISTILL_CSS_IMPORT_BYTES : imported.length;
+    if (state->total_bytes + limit > DISTILL_CSS_IMPORT_TOTAL) {
+        dbuf_free(&imported);
+        free(url);
+        return;
+    }
+    state->total_bytes += limit;
+    size_t media_begin = after;
+    while (media_begin < end && css_import_space(css[media_begin])) ++media_begin;
+    char *media = d_trim(d_strndup(css + media_begin, end - media_begin));
+    if (*media) {
+        dbuf_puts(out, "@media ");
+        dbuf_puts(out, media);
+        dbuf_puts(out, "{");
+    }
+    css_expand_text(engine, imported.data ? imported.data : "", limit, url, depth + 1,
+                    state, out);
+    if (*media) dbuf_puts(out, "}");
+    free(media);
+    dbuf_free(&imported);
+    free(url);
+}
+
+static void css_expand_text(Engine *engine, const char *css, size_t length,
+                            const char *base_url, int depth, CssImportState *state,
+                            DBuffer *out)
+{
+    size_t at = 0;
+    while (at < length) {
+        if (css[at] == '/' && at + 1 < length && css[at + 1] == '*') {
+            const char *end = strstr(css + at + 2, "*/");
+            size_t finish = end ? (size_t)(end - css) + 2 : length;
+            if (finish > length) finish = length;
+            dbuf_append(out, css + at, finish - at);
+            at = finish;
+            continue;
+        }
+        if (css[at] != '@') {
+            size_t next = at + 1;
+            while (next < length && css[next] != '@') ++next;
+            dbuf_append(out, css + at, next - at);
+            at = next;
+            continue;
+        }
+        if (at + 7 <= length && d_ncasecmp(css + at, "@import", 7) == 0 &&
+            (at + 7 == length || css_import_space(css[at + 7]) ||
+             css[at + 7] == '"' || css[at + 7] == '\'' || css[at + 7] == '/')) {
+            size_t scan = at + 7;
+            char quote = 0;
+            int parens = 0;
+            while (scan < length) {
+                char c = css[scan];
+                if (quote) {
+                    if (c == '\\' && scan + 1 < length) { scan += 2; continue; }
+                    if (c == quote) quote = 0;
+                } else if (c == '"' || c == '\'') {
+                    quote = c;
+                } else if (c == '(') {
+                    ++parens;
+                } else if (c == ')') {
+                    if (parens > 0) --parens;
+                } else if (c == ';' && parens == 0) {
+                    break;
+                }
+                ++scan;
+            }
+            if (scan >= length) {
+                dbuf_append(out, css + at, length - at);
+                break;
+            }
+            css_expand_import(engine, css, at + 7, scan, base_url, depth, state, out);
+            at = scan + 1;
+            continue;
+        }
+        dbuf_append(out, css + at, 1);
+        ++at;
+    }
+}
+
 static bool load_external_stylesheets(Engine *engine)
 {
     const char *source =
@@ -6225,6 +6458,7 @@ static bool load_external_stylesheets(Engine *engine)
     char *list = js_string(engine->context, value);
     JS_FreeValue(engine->context, value);
     int loaded = 0;
+    CssImportState import_state = {0};
     for (char *cursor = list; cursor && *cursor && loaded < 16; ) {
         char *record = strchr(cursor, '\x1e');
         if (record) *record = '\0';
@@ -6245,24 +6479,31 @@ static bool load_external_stylesheets(Engine *engine)
         char *effective = NULL;
         bool ok = fetch_sync(engine, url, &css, &status, &effective);
         free(effective);
-        free(url);
         if (!ok || status < 200 || status >= 300 || !css.length) {
             dbuf_free(&css);
+            free(url);
             free(media);
             continue;
         }
         if (css.length > 512 * 1024) css.length = 512 * 1024;
+        css_import_mark(&import_state, url);
+        DBuffer expanded;
+        dbuf_init(&expanded);
+        css_expand_text(engine, css.data ? css.data : "", css.length, url, 0,
+                        &import_state, &expanded);
+        free(url);
         DBuffer wrapped;
         dbuf_init(&wrapped);
         if (media && *media && !d_ieq(media, "all")) {
             dbuf_puts(&wrapped, "@media ");
             dbuf_puts(&wrapped, media);
             dbuf_puts(&wrapped, "{");
-            dbuf_append(&wrapped, css.data ? css.data : "", css.length);
+            dbuf_append(&wrapped, expanded.data ? expanded.data : "", expanded.length);
             dbuf_puts(&wrapped, "}");
         } else {
-            dbuf_append(&wrapped, css.data ? css.data : "", css.length);
+            dbuf_append(&wrapped, expanded.data ? expanded.data : "", expanded.length);
         }
+        dbuf_free(&expanded);
         dbuf_free(&css);
         free(media);
         JS_SetPropertyStr(engine->context, engine->global, "__distillLoadedCss",
@@ -6282,6 +6523,8 @@ static bool load_external_stylesheets(Engine *engine)
         JS_SetPropertyStr(engine->context, engine->global, "__distillLoadedCss", JS_UNDEFINED);
         ++loaded;
     }
+    for (size_t i = 0; i < import_state.count; ++i) free(import_state.visited[i]);
+    free(import_state.visited);
     free(list);
     return true;
 }
@@ -6438,9 +6681,10 @@ static void persistent_reply_ok(int generation, const char *actions, long focus,
                                 const char *default_action)
 {
     char *quoted_action = default_action ? persistent_quote(default_action) : NULL;
-    printf("{\"ok\":true,\"generation\":%d,\"focus\":%ld,\"actions\":%s,\"default_action\":%s}\n",
+    printf("{\"ok\":true,\"generation\":%d,\"focus\":%ld,\"actions\":%s,\"default_action\":%s,"
+           "\"rss_peak_kib\":%ld}\n",
            generation, focus, actions ? actions : "[]",
-           quoted_action ? quoted_action : "null");
+           quoted_action ? quoted_action : "null", d_measure_peak_rss_kib());
     fflush(stdout);
     free(quoted_action);
 }
@@ -6448,8 +6692,9 @@ static void persistent_reply_ok(int generation, const char *actions, long focus,
 static void persistent_reply_ready(int generation, const char *actions, bool challenge)
 {
     printf("{\"ok\":true,\"generation\":%d,\"focus\":-1,\"actions\":%s,"
-           "\"default_action\":null,\"challenge\":%s}\n",
-           generation, actions ? actions : "[]", challenge ? "true" : "false");
+           "\"default_action\":null,\"challenge\":%s,\"rss_peak_kib\":%ld}\n",
+           generation, actions ? actions : "[]", challenge ? "true" : "false",
+           d_measure_peak_rss_kib());
     fflush(stdout);
 }
 
@@ -6469,7 +6714,8 @@ static void persistent_emit_navigation(Engine *engine)
 static void persistent_reply_error(const char *message)
 {
     char *quoted = persistent_quote(message ? message : "action failed");
-    printf("{\"ok\":false,\"error\":%s}\n", quoted);
+    printf("{\"ok\":false,\"error\":%s,\"rss_peak_kib\":%ld}\n",
+           quoted, d_measure_peak_rss_kib());
     fflush(stdout);
     free(quoted);
 }
@@ -6859,7 +7105,8 @@ static void persistent_session(Engine *engine, const char *initial_html,
         char *command = strtok_r(line, " \t", &save);
         if (!command) continue;
         if (d_eq(command, "CLOSE")) {
-            printf("{\"ok\":true,\"event\":\"closed\"}\n");
+            printf("{\"ok\":true,\"event\":\"closed\",\"rss_peak_kib\":%ld}\n",
+                   d_measure_peak_rss_kib());
             fflush(stdout);
             break;
         }
@@ -6981,6 +7228,8 @@ static int run_page(const DEngineRequest *request)
 #endif
     engine.cap_ms = cap_ms;
     engine.storage_file = request->storage_file;
+    engine.auth_user = request->auth_user;
+    engine.auth_password = request->auth_password;
     engine.progress = progress;
     engine.memory_limit = memory_mb * 1024u * 1024u;
     engine.max_scripts = max_scripts;
@@ -7056,6 +7305,27 @@ static int run_page(const DEngineRequest *request)
 #endif
         free(effective_url);
         return 2;
+    }
+    if (status == 401 && engine.www_authenticate && *engine.www_authenticate) {
+        char *host = url_cookie_domain(engine.source_url);
+        DBuffer line;
+        dbuf_init(&line);
+        dbuf_printf(&line, "auth %s ", host);
+        for (const char *p = engine.www_authenticate; *p && line.length < 1024; ++p) {
+            if (*p == '\r' || *p == '\n' || *p == '\t') dbuf_puts(&line, " ");
+            else dbuf_append(&line, p, 1);
+        }
+        printf("%s\n", line.data ? line.data : "auth");
+        fflush(stdout);
+        dbuf_free(&line);
+        free(host);
+        dbuf_free(&html);
+        free(effective_url);
+        engine_cleanup(&engine);
+#ifdef DISTILL_RENDER
+        free(owned_font_dir);
+#endif
+        return D_ENGINE_AUTH_REQUIRED;
     }
     if (request->search_json) {
         DBuffer normalized;

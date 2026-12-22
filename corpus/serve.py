@@ -14,9 +14,12 @@ lying) declaration stays authoritative -- see local/08-messy.html.
 """
 
 import argparse
+import base64
+import hashlib
 from html import escape
 import json
 import os
+import re
 import sys
 import threading
 import time
@@ -38,6 +41,13 @@ FORM_COOKIE = "login_form"
 SESSION_COOKIE = "corpus_session"
 SESSION_VALUE = "session-ok"
 
+# Fixed HTTP authentication fixtures, local and guarding nothing.
+AUTH_USER = "distill"
+AUTH_PASSWORD = "fixture-auth-password"
+DIGEST_REALM = "Distill Digest"
+DIGEST_NONCE = "distillnonce123"
+DIGEST_OPAQUE = "distillopaque"
+
 
 class CorpusHandler(SimpleHTTPRequestHandler):
     quiet = False
@@ -47,6 +57,32 @@ class CorpusHandler(SimpleHTTPRequestHandler):
 
     def do_GET(self):
         route = urlparse(self.path)
+
+        if route.path == "/import-large.css":
+            self._css_response("/*" + ("x" * (600 * 1024)) +
+                               "*/#import-large { height: 99px; }")
+            return
+        if route.path.startswith("/import-deep/"):
+            try:
+                depth = int(route.path.rsplit("/", 1)[1].removesuffix(".css"))
+            except ValueError:
+                self.send_error(404)
+                return
+            if depth > 8:
+                self.send_error(404)
+                return
+            self._css_response(
+                f'@import url("/import-deep/{depth + 1}.css");'
+                f"#depth-{depth} {{ height: {10 + depth}px; }}"
+            )
+            return
+        if route.path == "/basic-auth":
+            self._basic_auth()
+            return
+
+        if route.path == "/digest-auth":
+            self._digest_auth(route.path)
+            return
 
         if route.path == "/network-contract":
             self._request_contract("")
@@ -252,6 +288,75 @@ class CorpusHandler(SimpleHTTPRequestHandler):
             self._form_echo("POST", body)
             return
         self.send_error(405)
+
+    def _css_response(self, text):
+        body = text.encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/css; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _auth_page(self, status, body, challenge=None):
+        title = "Authenticated" if status == 200 else "Authentication"
+        page = (
+            f"<!doctype html><meta charset=\"utf-8\"><title>{title}</title>"
+            f"<main><p id=\"content\">{escape(body)}</p></main>"
+        ).encode("utf-8")
+        self.send_response(status)
+        if challenge:
+            self.send_header("WWW-Authenticate", challenge)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(page)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(page)
+
+    def _basic_auth(self):
+        challenge = 'Basic realm="Distill Basic"'
+        header = self.headers.get("Authorization", "")
+        if header.startswith("Basic "):
+            try:
+                decoded = base64.b64decode(header[6:]).decode("utf-8")
+            except Exception:
+                decoded = ""
+            if decoded == f"{AUTH_USER}:{AUTH_PASSWORD}":
+                self._auth_page(200, "AUTH-OK-BASIC")
+                return
+        self._auth_page(401, "AUTH-REQUIRED-BASIC", challenge)
+
+    def _digest_auth(self, uri):
+        challenge = (
+            f'Digest realm="{DIGEST_REALM}", nonce="{DIGEST_NONCE}", '
+            f'qop="auth", algorithm=MD5, opaque="{DIGEST_OPAQUE}"'
+        )
+        header = self.headers.get("Authorization", "")
+        if header.startswith("Digest "):
+            params = {}
+            for match in re.finditer(r'(\w+)=("([^"]*)"|([^,\s]*))', header[7:]):
+                params[match.group(1).lower()] = (
+                    match.group(3) if match.group(3) is not None else match.group(4)
+                )
+            if params.get("username") == AUTH_USER and params.get("uri") == uri:
+                ha1 = hashlib.md5(
+                    f"{AUTH_USER}:{DIGEST_REALM}:{AUTH_PASSWORD}".encode()
+                ).hexdigest()
+                ha2 = hashlib.md5(f"GET:{uri}".encode()).hexdigest()
+                qop = params.get("qop")
+                if qop:
+                    expected = hashlib.md5(
+                        f"{ha1}:{params.get('nonce', '')}:{params.get('nc', '')}:"
+                        f"{params.get('cnonce', '')}:{qop}:{ha2}".encode()
+                    ).hexdigest()
+                else:
+                    expected = hashlib.md5(
+                        f"{ha1}:{params.get('nonce', '')}:{ha2}".encode()
+                    ).hexdigest()
+                if params.get("response", "").lower() == expected:
+                    self._auth_page(200, "AUTH-OK-DIGEST")
+                    return
+        self._auth_page(401, "AUTH-REQUIRED-DIGEST", challenge)
 
     def _request_contract(self, body):
         payload = {

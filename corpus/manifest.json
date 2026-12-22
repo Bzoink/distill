@@ -1959,6 +1959,29 @@
       ]
     },
     {
+      "id": "73-css-import-limits",
+      "path": "73-css-import-limits.html",
+      "gate": true,
+      "plan_section": "CSS and extraction fidelity",
+      "exercises": ["css-import-depth-limit", "css-import-size-limit"],
+      "why": "Recursive @import resolution must stop at its depth and size bounds instead of following an unbounded chain or reading an oversized stylesheet forever.",
+      "assertions": [
+        {"stage": "dom", "selector": "#content", "expect": "CSS-IMPORT-LIMITS-OK"}
+      ]
+    },
+    {
+      "id": "72-css-import",
+      "path": "72-css-import.html",
+      "gate": true,
+      "plan_section": "CSS and extraction fidelity",
+      "exercises": ["css-import", "css-import-relative", "css-import-cycle"],
+      "why": "External stylesheets can import other stylesheets, with relative URLs and media conditions. A cycle must terminate, and the imported rules must apply to layout, visibility and extraction.",
+      "assertions": [
+        {"stage": "dom", "selector": "#content", "expect": "CSS-IMPORT-OK"},
+        {"stage": "extract", "expect_absent": ["IMPORT-HIDDEN-LEAK"]}
+      ]
+    },
+    {
       "id": "70-iframe-merge",
       "path": "70-iframe-merge.html",
       "gate": true,
