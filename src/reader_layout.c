@@ -281,7 +281,10 @@ typedef struct {
     Declaration *declarations;
     int declaration_count;
     int order;
+    int layer;
 } Rule;
+
+#define CSS_LAYERS_MAX 16
 
 typedef struct {
     Rule *rules;
@@ -289,6 +292,8 @@ typedef struct {
     Declaration *variables;   /* custom properties from :root */
     size_t variable_count, variable_capacity;
     int order;
+    const char *layer_names[CSS_LAYERS_MAX];
+    int layer_count;
 } Sheet;
 
 static bool is_name_char(char c)
@@ -398,7 +403,179 @@ static void push_variable(Sheet *sheet, Declaration declaration)
 /* A stylesheet into rules. Comments, @-rules and anything unparsable are
    skipped: this reads Distill's own stylesheet and its defaults, and a rule
    it cannot read must cost that rule only. */
+static bool supports_property_supported(const char *name, size_t length,
+                                        const char *value, size_t value_length)
+{
+    char property[64];
+    if (!length || length >= sizeof(property)) return false;
+    for (size_t i = 0; i < length; ++i) {
+        char c = name[i];
+        property[i] = (c >= 'A' && c <= 'Z') ? (char)(c - 'A' + 'a') : c;
+    }
+    property[length] = '\0';
+    if (property[0] == '-' && property[1] == '-') return true;
+    static const char *const supported[] = {
+        "display", "position", "top", "right", "bottom", "left", "z-index",
+        "visibility", "overflow", "opacity", "color", "background",
+        "background-color", "background-image", "background-size", "margin",
+        "margin-top", "margin-right", "margin-bottom", "margin-left", "padding",
+        "padding-top", "padding-right", "padding-bottom", "padding-left", "border",
+        "border-top", "border-right", "border-bottom", "border-left",
+        "border-width", "border-style", "border-color", "box-sizing", "width",
+        "height", "min-width", "max-width", "min-height", "max-height", "font",
+        "font-family", "font-size", "font-weight", "font-style", "line-height",
+        "letter-spacing", "text-align", "text-decoration", "text-decoration-line",
+        "text-transform", "white-space", "vertical-align", "list-style",
+        "list-style-type", "border-collapse", "border-spacing", "flex",
+        "flex-direction", "flex-wrap", "flex-flow", "flex-grow", "flex-shrink",
+        "flex-basis", "justify-content", "align-items", "align-content", "gap",
+        "row-gap", "column-gap", "grid", "grid-template-columns",
+        "grid-template-rows", "grid-template-areas", "grid-column",
+        "grid-column-start", "grid-column-end", "grid-row", "grid-row-start",
+        "grid-row-end", "grid-area", "content"
+    };
+    bool found = false;
+    for (size_t i = 0; i < sizeof(supported) / sizeof(supported[0]); ++i)
+        if (!strcmp(property, supported[i])) { found = true; break; }
+    if (!found || !value_length) return false;
+    char val[64];
+    if (value_length >= sizeof(val)) value_length = sizeof(val) - 1;
+    for (size_t i = 0; i < value_length; ++i) {
+        char c = value[i];
+        val[i] = (c >= 'A' && c <= 'Z') ? (char)(c - 'A' + 'a') : c;
+    }
+    val[value_length] = '\0';
+    if (!strcmp(property, "display")) {
+        static const char *const values[] = {
+            "none", "block", "inline", "inline-block", "list-item", "table",
+            "table-row", "table-cell", "flex", "inline-flex", "grid", "inline-grid"
+        };
+        for (size_t i = 0; i < sizeof(values) / sizeof(values[0]); ++i)
+            if (!strcmp(val, values[i])) return true;
+        return false;
+    }
+    if (!strcmp(property, "position")) {
+        return !strcmp(val, "static") || !strcmp(val, "relative") ||
+               !strcmp(val, "absolute") || !strcmp(val, "fixed") ||
+               !strcmp(val, "sticky");
+    }
+    return true;
+}
+
+static size_t supports_find_operator(const char *text, size_t length, const char *word)
+{
+    size_t word_length = strlen(word);
+    int depth = 0;
+    char quote = 0;
+    for (size_t i = 0; i + word_length <= length; ++i) {
+        char c = text[i];
+        if (quote) {
+            if (c == quote) quote = 0;
+            continue;
+        }
+        if (c == '"' || c == '\'') { quote = c; continue; }
+        if (c == '(') { ++depth; continue; }
+        if (c == ')') { if (depth > 0) --depth; continue; }
+        if (depth != 0) continue;
+        if (i > 0 && !d_isspace(text[i - 1])) continue;
+        if (d_ncasecmp(text + i, word, word_length) != 0) continue;
+        if (i + word_length < length && !d_isspace(text[i + word_length])) continue;
+        return i;
+    }
+    return (size_t)-1;
+}
+
+static bool supports_condition(const char *text, size_t length);
+
+static bool supports_property_condition(const char *text, size_t length)
+{
+    int depth = 0;
+    char quote = 0;
+    size_t colon = (size_t)-1;
+    for (size_t i = 0; i < length; ++i) {
+        char c = text[i];
+        if (quote) { if (c == quote) quote = 0; continue; }
+        if (c == '"' || c == '\'') { quote = c; continue; }
+        if (c == '(') { ++depth; continue; }
+        if (c == ')') { if (depth > 0) --depth; continue; }
+        if (c == ':' && depth == 0) { colon = i; break; }
+    }
+    if (colon == (size_t)-1) return false;
+    const char *name = text, *name_end = text + colon;
+    const char *value = text + colon + 1, *value_end = text + length;
+    while (name < name_end && d_isspace(*name)) ++name;
+    while (name_end > name && d_isspace(name_end[-1])) --name_end;
+    while (value < value_end && d_isspace(*value)) ++value;
+    while (value_end > value && d_isspace(value_end[-1])) --value_end;
+    return supports_property_supported(name, (size_t)(name_end - name), value,
+                                       (size_t)(value_end - value));
+}
+
+static bool supports_condition(const char *text, size_t length)
+{
+    while (length && d_isspace(*text)) { ++text; --length; }
+    while (length && d_isspace(text[length - 1])) --length;
+    if (!length) return false;
+    size_t at = supports_find_operator(text, length, "or");
+    if (at != (size_t)-1)
+        return supports_condition(text, at) ||
+               supports_condition(text + at + 2, length - at - 2);
+    at = supports_find_operator(text, length, "and");
+    if (at != (size_t)-1)
+        return supports_condition(text, at) &&
+               supports_condition(text + at + 3, length - at - 3);
+    if (length >= 3 && d_ncasecmp(text, "not", 3) == 0 &&
+        (length == 3 || d_isspace(text[3])))
+        return !supports_condition(text + 3, length - 3);
+    if (text[0] == '(') {
+        int depth = 0;
+        char quote = 0;
+        size_t close = (size_t)-1;
+        for (size_t i = 0; i < length; ++i) {
+            char c = text[i];
+            if (quote) { if (c == quote) quote = 0; continue; }
+            if (c == '"' || c == '\'') { quote = c; continue; }
+            if (c == '(') ++depth;
+            else if (c == ')') {
+                --depth;
+                if (depth == 0) { close = i; break; }
+            }
+        }
+        if (close == length - 1) {
+            const char *inner = text + 1;
+            size_t inner_length = length - 2;
+            if (supports_property_condition(inner, inner_length)) return true;
+            return supports_condition(inner, inner_length);
+        }
+    }
+    return false;
+}
+
+static int sheet_layer_index(Arena *arena, Sheet *sheet, const char *name, size_t length)
+{
+    while (length && d_isspace(*name)) { ++name; --length; }
+    while (length && d_isspace(name[length - 1])) --length;
+    if (!length) {
+        if (sheet->layer_count < CSS_LAYERS_MAX) return sheet->layer_count++;
+        return CSS_LAYERS_MAX - 1;
+    }
+    for (int i = 0; i < sheet->layer_count; ++i)
+        if (strlen(sheet->layer_names[i]) == length && !memcmp(sheet->layer_names[i], name, length))
+            return i;
+    if (sheet->layer_count >= CSS_LAYERS_MAX) return CSS_LAYERS_MAX - 1;
+    int index = sheet->layer_count++;
+    sheet->layer_names[index] = arena_strndup(arena, name, length);
+    return index;
+}
+
+static void parse_css_layer(Arena *arena, Sheet *sheet, const char *css, int layer);
+
 static void parse_css(Arena *arena, Sheet *sheet, const char *css)
+{
+    parse_css_layer(arena, sheet, css, CSS_LAYERS_MAX);
+}
+
+static void parse_css_layer(Arena *arena, Sheet *sheet, const char *css, int layer)
 {
     const char *p = css;
     while (*p) {
@@ -409,22 +586,77 @@ static void parse_css(Arena *arena, Sheet *sheet, const char *css)
             p = close ? close + 2 : p + strlen(p);
             continue;
         }
-        const char *open = strchr(p, '{');
-        if (!open) break;
         if (*p == '@') {
-            /* Skip the block, nested braces included. */
+            const char *scan = p;
+            int paren = 0;
+            char quote = 0;
+            while (*scan) {
+                char c = *scan;
+                if (quote) {
+                    if (c == '\\' && scan[1]) { scan += 2; continue; }
+                    if (c == quote) quote = 0;
+                } else if (c == '"' || c == '\'') {
+                    quote = c;
+                } else if (c == '(') {
+                    ++paren;
+                } else if (c == ')') {
+                    if (paren > 0) --paren;
+                } else if (paren == 0 && (c == ';' || c == '{')) {
+                    break;
+                }
+                ++scan;
+            }
+            if (!*scan) break;
+            if (*scan == ';') {
+                if (scan - p >= 7 && d_ncasecmp(p, "@layer", 6) == 0 &&
+                    (p[6] == ' ' || p[6] == '\t')) {
+                    const char *start = p + 6, *end = scan;
+                    while (start < end) {
+                        const char *comma = memchr(start, ',', (size_t)(end - start));
+                        const char *piece_end = comma ? comma : end;
+                        sheet_layer_index(arena, sheet, start, (size_t)(piece_end - start));
+                        if (!comma) break;
+                        start = comma + 1;
+                    }
+                }
+                p = scan + 1;
+                continue;
+            }
+            const char *open = scan;
             int depth = 0;
             const char *q = open;
             for (; *q; ++q) {
                 if (*q == '{') ++depth;
                 else if (*q == '}' && --depth == 0) break;
             }
+            if (!*q) break;
+            const char *prelude = p;
+            size_t prelude_length = (size_t)(open - p);
+            const char *body = open + 1;
+            size_t body_length = (size_t)(q - body);
+            if (prelude_length >= 7 && d_ncasecmp(prelude, "@layer", 6) == 0 &&
+                (prelude_length == 6 || d_isspace(prelude[6]))) {
+                const char *name = prelude + 6;
+                size_t name_length = prelude_length - 6;
+                int child_layer = sheet_layer_index(arena, sheet, name, name_length);
+                char *copy = arena_strndup(arena, body, body_length);
+                parse_css_layer(arena, sheet, copy, child_layer);
+            } else if (prelude_length >= 9 && d_ncasecmp(prelude, "@supports", 9) == 0 &&
+                       (prelude_length == 9 || d_isspace(prelude[9]))) {
+                const char *condition = prelude + 9;
+                size_t condition_length = prelude_length - 9;
+                if (supports_condition(condition, condition_length)) {
+                    char *copy = arena_strndup(arena, body, body_length);
+                    parse_css_layer(arena, sheet, copy, layer);
+                }
+            }
             p = *q ? q + 1 : q;
             continue;
         }
+        const char *open = strchr(p, '{');
+        if (!open) break;
         const char *close = strchr(open, '}');
         if (!close) break;
-        /* Declarations, split on ';' outside parentheses and quotes. */
         Declaration *declarations = NULL;
         size_t count = 0, capacity = 0;
         const char *d = open + 1;
@@ -459,13 +691,13 @@ static void parse_css(Arena *arena, Sheet *sheet, const char *css)
         Declaration *kept = count ? arena_alloc(arena, count * sizeof(*kept)) : NULL;
         if (count) memcpy(kept, declarations, count * sizeof(*kept));
         free(declarations);
-        /* One rule per selector in the list. */
         const char *s = p;
         while (s < open) {
             const char *comma = s;
             while (comma < open && *comma != ',') ++comma;
             const char *begin = s, *end = trim_span(&begin, comma);
-            Rule rule = {.declarations = kept, .declaration_count = (int)count, .order = sheet->order++};
+            Rule rule = {.declarations = kept, .declaration_count = (int)count,
+                         .order = sheet->order++, .layer = layer};
             if (end > begin && parse_selector(arena, begin, end, &rule.selector)) {
                 bool root = rule.selector.compound_count == 1 && rule.selector.compounds[0].part_count == 1 &&
                             rule.selector.compounds[0].parts[0].kind == SEL_ROOT;
@@ -1304,6 +1536,7 @@ typedef struct {
 static int compare_matches(const void *a, const void *b)
 {
     const Match *x = a, *y = b;
+    if (x->rule->layer != y->rule->layer) return x->rule->layer < y->rule->layer ? -1 : 1;
     if (x->specificity != y->specificity) return x->specificity < y->specificity ? -1 : 1;
     return x->order < y->order ? -1 : x->order > y->order;
 }

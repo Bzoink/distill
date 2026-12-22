@@ -318,10 +318,14 @@ These are not required to close the original plan, but are useful next steps.
      and richer font metrics. Geometry and paint assertions were added to
      `distill-layout-phase6`.
 
-6. **CSS fidelity**
-   - Resolve `@import` inside inline `<style>` blocks as well as linked
-     stylesheets.
-   - Consider `@supports`, CSS layers and remaining cascade/selector edge cases.
+6. **Implemented: CSS fidelity**
+   - `@import` is resolved recursively with depth, size, cycle and media
+     limits inside inline `<style>` blocks as well as linked stylesheets.
+   - Conditional `@supports` blocks and named cascade `@layer` ordering are
+     handled by both the DOM computed-style parser and `reader_layout`.
+   - `:is()`, `:where()` and `:not()` specificity is accounted for in the DOM
+     style parser; broader selector syntax and full layer `!important`
+     semantics remain bounded edge cases.
 
 ### Navigation and documents
 
@@ -354,7 +358,7 @@ These are not required to close the original plan, but are useful next steps.
 
 ### Recommended next order
 
-1. CSS fidelity and `@import` in inline styles.
-2. Remaining Phase 6 layout coverage: scroll sticky, stacking contexts and
+1. Remaining Phase 6 layout coverage: scroll sticky, stacking contexts and
    font metrics.
-3. Cross-origin iframe policy and `window.open` policy.
+2. Cross-origin iframe policy and `window.open` policy.
+3. HTTP authentication beyond main documents.

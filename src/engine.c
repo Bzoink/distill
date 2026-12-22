@@ -6701,6 +6701,47 @@ static void css_expand_text(Engine *engine, const char *css, size_t length,
     }
 }
 
+static bool css_contains_import(const char *css)
+{
+    for (const char *p = css; p && *p; ++p)
+        if (*p == '@' && p[1] && d_ncasecmp(p, "@import", 7) == 0) return true;
+    return false;
+}
+
+static void load_inline_style_imports(Engine *engine, CssImportState *state)
+{
+    const char *collect =
+        "(function(){return Array.from(document.querySelectorAll('style')).filter(function(s){"
+        "return !(s.hasAttribute && s.hasAttribute('data-distill-external'));});})()";
+    JSValue styles = JS_Eval(engine->context, collect, strlen(collect),
+                             "distill-inline-styles.js", JS_EVAL_TYPE_GLOBAL);
+    if (JS_IsException(styles)) {
+        JS_FreeValue(engine->context, JS_GetException(engine->context));
+        return;
+    }
+    int64_t count = json_array_length_for_context(engine->context, styles);
+    const char *base = engine->base_url && *engine->base_url ? engine->base_url : engine->source_url;
+    for (int64_t i = 0; i < count; ++i) {
+        JSValue node = JS_GetPropertyUint32(engine->context, styles, (uint32_t)i);
+        JSValue text_value = JS_GetPropertyStr(engine->context, node, "textContent");
+        char *text = js_string(engine->context, text_value);
+        JS_FreeValue(engine->context, text_value);
+        if (text && css_contains_import(text)) {
+            DBuffer expanded;
+            dbuf_init(&expanded);
+            css_expand_text(engine, text, strlen(text), base, 0, state, &expanded);
+            const char *result = expanded.data ? expanded.data : "";
+            if (expanded.length != strlen(text) || memcmp(result, text, expanded.length) != 0)
+                JS_SetPropertyStr(engine->context, node, "textContent",
+                                  js_strn(engine->context, result, expanded.length));
+            dbuf_free(&expanded);
+        }
+        free(text);
+        JS_FreeValue(engine->context, node);
+    }
+    JS_FreeValue(engine->context, styles);
+}
+
 static bool load_external_stylesheets(Engine *engine)
 {
     const char *source =
@@ -6723,6 +6764,7 @@ static bool load_external_stylesheets(Engine *engine)
     JS_FreeValue(engine->context, value);
     int loaded = 0;
     CssImportState import_state = {0};
+    load_inline_style_imports(engine, &import_state);
     for (char *cursor = list; cursor && *cursor && loaded < 16; ) {
         char *record = strchr(cursor, '\x1e');
         if (record) *record = '\0';

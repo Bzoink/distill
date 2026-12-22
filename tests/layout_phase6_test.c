@@ -296,6 +296,36 @@ static void test_table_spans(void)
     d_page_destroy(page);
 }
 
+static void test_supports_and_layers(void)
+{
+    const char *html =
+        "<!doctype html><style>html,body{margin:0}body{font-size:18px;line-height:20px}"
+        ".row{display:flex;width:400px}"
+        "@layer base, override;"
+        "@layer base { .a{width:100px;height:20px} .b{width:50px;height:20px} }"
+        "@layer override { .a{width:200px} }"
+        ".b{width:75px}"
+        "@supports (display: grid) { .grid{display:grid;width:300px;"
+        "grid-template-columns:80px 1fr;column-gap:10px} }"
+        "@supports not (display: grid) { .grid{display:block} }"
+        "@supports (unknown-prop: 1) { .grid{display:block} }"
+        "</style>"
+        "<div class='row'><div class='a'>A</div><div class='b'>B</div></div>"
+        "<div class='grid'><div>G1</div><div>G2</div></div>";
+    DPage *page = d_page_create(html, 500, 400, DISTILL_TEST_FONT_DIR);
+    assert(page);
+    Runs runs = runs_of(page);
+    const DTextBox *a = run_with(&runs, "A");
+    const DTextBox *b = run_with(&runs, "B");
+    const DTextBox *g1 = run_with(&runs, "G1");
+    const DTextBox *g2 = run_with(&runs, "G2");
+    assert(a && b && g1 && g2);
+    assert(b->x - a->x == 200);
+    assert(g2->x - g1->x == 90 && g2->y == g1->y);
+    runs_free(&runs);
+    d_page_destroy(page);
+}
+
 static void test_sticky_static_offset(void)
 {
     const char *html =
@@ -342,6 +372,7 @@ int main(void)
     test_flex_percentage_gap_and_shrink();
     test_grid_areas_and_spans();
     test_table_spans();
+    test_supports_and_layers();
     test_sticky_static_offset();
     test_stacking_order_paint();
     puts("layout phase6: ok");

@@ -1,0 +1,2 @@
+@import "78-css-inline-import-grandchild.css";
+#inline-imported { width: 123px; }

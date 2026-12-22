@@ -2014,6 +2014,29 @@
       ]
     },
     {
+      "id": "79-css-supports-layers",
+      "path": "79-css-supports-layers.html",
+      "gate": true,
+      "plan_section": "CSS and extraction fidelity",
+      "exercises": ["css-supports", "css-cascade-layers"],
+      "why": "Conditional @supports blocks apply only when the tested feature is supported, and cascade layers order rules before specificity while unlayered rules retain highest normal priority.",
+      "assertions": [
+        {"stage": "dom", "selector": "#content", "expect": "CSS-SUPPORTS-LAYERS-OK"}
+      ]
+    },
+    {
+      "id": "78-css-inline-import",
+      "path": "78-css-inline-import.html",
+      "gate": true,
+      "plan_section": "CSS and extraction fidelity",
+      "exercises": ["css-inline-import", "css-import-relative", "css-import-cycle"],
+      "why": "An inline style block can import external stylesheets, recursively and with media conditions, and a cycle must terminate.",
+      "assertions": [
+        {"stage": "dom", "selector": "#content", "expect": "INLINE-IMPORT-OK"},
+        {"stage": "extract", "expect_absent": ["INLINE-IMPORT-HIDDEN-LEAK"]}
+      ]
+    },
+    {
       "id": "73-css-import-limits",
       "path": "73-css-import-limits.html",
       "gate": true,

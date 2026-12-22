@@ -1,0 +1,36 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>CSS supports and layers</title>
+<style>
+@layer base, override;
+@layer base {
+  #layered { width: 100px; color: #111; }
+  #unlayered { width: 50px; }
+}
+@layer override { #layered { width: 200px; } }
+#unlayered { width: 75px; }
+@supports (display: grid) {
+  #supports-grid { display: grid; grid-template-columns: 100px 1fr; }
+}
+@supports not (display: grid) { #supports-not { display: flex; } }
+@supports (unknown-prop: 1) { #supports-unknown { display: flex; } }
+</style>
+<main>
+  <h1>@supports and cascade layers</h1>
+  <p id="content">pending</p>
+  <div id="layered"></div>
+  <div id="unlayered"></div>
+  <div id="supports-grid"></div>
+  <div id="supports-not"></div>
+  <div id="supports-unknown"></div>
+</main>
+<script>
+  const style = id => getComputedStyle(document.getElementById(id));
+  const ok = style('layered').width === '200px' &&
+    style('unlayered').width === '75px' &&
+    style('supports-grid').display === 'grid' &&
+    style('supports-not').display === 'block' &&
+    style('supports-unknown').display === 'block';
+  document.getElementById('content').textContent =
+    ok ? 'CSS-SUPPORTS-LAYERS-OK' : 'CSS-SUPPORTS-LAYERS-FAIL';
+</script>

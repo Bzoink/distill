@@ -1,0 +1,29 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Inline CSS import resolution</title>
+<style>
+@import url("78-css-inline-import.css") screen;
+@import "78-css-inline-import-cycle.css";
+#inline-child { width: 123px; height: 45px; }
+#inline-hidden { display: none; }
+</style>
+<main>
+  <h1>Inline styles that import stylesheets</h1>
+  <p id="content">pending</p>
+  <div id="inline-imported"></div>
+  <div id="inline-grandchild"></div>
+  <div id="inline-cycle"></div>
+  <div id="inline-hidden"><span id="inline-hidden-child">INLINE-IMPORT-HIDDEN-LEAK</span></div>
+</main>
+<script>
+  const imported = document.getElementById('inline-imported').getBoundingClientRect();
+  const grandchild = document.getElementById('inline-grandchild').getBoundingClientRect();
+  const cycle = document.getElementById('inline-cycle').getBoundingClientRect();
+  const hidden = document.getElementById('inline-hidden');
+  const hiddenChild = document.getElementById('inline-hidden-child').getBoundingClientRect();
+  const ok = imported.width === 123 && imported.height === 45 &&
+    grandchild.height === 31 && cycle.width === 77 &&
+    getComputedStyle(hidden).display === 'none' &&
+    hiddenChild.width === 0 && hiddenChild.height === 0;
+  document.getElementById('content').textContent = ok ? 'INLINE-IMPORT-OK' : 'INLINE-IMPORT-FAIL';
+</script>
