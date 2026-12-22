@@ -482,6 +482,8 @@ class CorpusHandler(SimpleHTTPRequestHandler):
             "accept": self.headers.get("Accept", ""),
             "language": self.headers.get("Accept-Language", ""),
             "referer": self.headers.get("Referer", ""),
+            "cache_control": self.headers.get("Cache-Control", ""),
+            "pragma": self.headers.get("Pragma", ""),
             "cookie": self.headers.get("Cookie", ""),
         }
         response = json.dumps(payload).encode("utf-8")

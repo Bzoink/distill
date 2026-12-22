@@ -1981,6 +1981,39 @@
       ]
     },
     {
+      "id": "75-webcrypto",
+      "path": "75-webcrypto.html",
+      "gate": true,
+      "plan_section": "Fetch and form bodies",
+      "exercises": ["crypto.subtle.digest", "HMAC", "PBKDF2", "AES-GCM", "CryptoKey"],
+      "why": "WebCrypto algorithms beyond SHA-256 are needed by modern login and SPA flows: SHA-1/384/512 digests, HMAC signing, PBKDF2 key derivation and authenticated AES-GCM encryption.",
+      "assertions": [
+        {"stage": "dom", "selector": "#content", "expect": "WEBCRYPTO-OK"}
+      ]
+    },
+    {
+      "id": "76-fetch-response",
+      "path": "76-fetch-response.html",
+      "gate": true,
+      "plan_section": "Fetch and form bodies",
+      "exercises": ["Response", "Request", "ReadableStream", "AbortSignal.timeout", "fetch-options"],
+      "why": "Fetch callers construct Response and Request objects, read streaming bodies, clone responses and use AbortSignal.timeout plus cache, mode and referrerPolicy options.",
+      "assertions": [
+        {"stage": "dom", "selector": "#content", "expect": "FETCH-RESPONSE-OK"}
+      ]
+    },
+    {
+      "id": "77-xhr-advanced",
+      "path": "77-xhr-advanced.html",
+      "gate": true,
+      "plan_section": "Fetch and form bodies",
+      "exercises": ["xhr-responseType", "xhr-progress", "xhr-abort", "xhr-timeout"],
+      "why": "XMLHttpRequest supports binary and JSON response types, lifecycle and progress events, and cancellation through abort and timeout.",
+      "assertions": [
+        {"stage": "dom", "selector": "#content", "expect": "XHR-ADVANCED-OK"}
+      ]
+    },
+    {
       "id": "73-css-import-limits",
       "path": "73-css-import-limits.html",
       "gate": true,

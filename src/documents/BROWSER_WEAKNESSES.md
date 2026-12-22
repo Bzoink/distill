@@ -295,12 +295,15 @@ These are not required to close the original plan, but are useful next steps.
      request protocol and engine.
    - Text-only multipart and `text/plain` submissions remain supported.
 
-4. **Broader WebCrypto, fetch and Response support**
-   - `crypto.subtle`: SHA-1/SHA-384/SHA-512, HMAC, PBKDF2 and AES-GCM.
-   - Fetch/Response: streaming bodies, `Response`/`Request` constructors,
-     `AbortSignal.timeout`, cache/mode/referrer policy options.
-   - XHR: `responseType` for `blob` and `arraybuffer`, progress events and
-     abort.
+4. **Implemented: Broader WebCrypto, fetch and Response support**
+   - `crypto.subtle` provides SHA-1/SHA-256/SHA-384/SHA-512 digests, HMAC
+     signing and verification, PBKDF2 key derivation and authenticated
+     AES-GCM encryption/decryption with import/export/generateKey.
+   - Fetch supports `Response` and `Request` constructors, response clones,
+     arrayBuffer/blob/bytes/text/json/body streams, `ReadableStream`,
+     `AbortSignal.timeout`/`abort`, and cache/mode/referrerPolicy handling.
+   - XHR supports `arraybuffer`, `blob` and `json` response types, lifecycle
+     and progress events, `abort()` and `timeout`.
 
 ### Layout and extraction
 
@@ -347,6 +350,6 @@ These are not required to close the original plan, but are useful next steps.
 
 ### Recommended next order
 
-1. Broader WebCrypto/fetch/XHR support.
-2. Expanded Phase 6 layout coverage.
-3. CSS fidelity and `@import` in inline styles.
+1. Expanded Phase 6 layout coverage.
+2. CSS fidelity and `@import` in inline styles.
+3. Cross-origin iframe policy and `window.open` policy.

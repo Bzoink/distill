@@ -1,0 +1,84 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>XMLHttpRequest contract</title>
+<main><p id="content">XHR-ADVANCED-PENDING</p></main>
+<script>
+(async () => {
+  const checks = {};
+  const dec = new TextDecoder();
+  const request = options => new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open(options.method || 'GET', options.url);
+    if (options.responseType) xhr.responseType = options.responseType;
+    if (options.timeout) xhr.timeout = options.timeout;
+    xhr.onload = event => resolve({xhr, event});
+    xhr.onerror = () => reject(new Error('xhr error'));
+    xhr.send(options.body);
+  });
+  try {
+    const arrayBufferResult = await request({url: '/network-contract', responseType: 'arraybuffer'});
+    checks.arrayBuffer = arrayBufferResult.xhr.status === 200 &&
+      arrayBufferResult.xhr.response instanceof ArrayBuffer &&
+      dec.decode(arrayBufferResult.xhr.response).includes('"method"');
+
+    const blobResult = await request({url: '/network-contract', responseType: 'blob'});
+    checks.blob = blobResult.xhr.response instanceof Blob &&
+      blobResult.xhr.response.type.includes('application/json') &&
+      blobResult.xhr.response.size > 0 &&
+      (await blobResult.xhr.response.text()).includes('"method"');
+
+    const jsonResult = await request({url: '/network-contract', responseType: 'json'});
+    checks.json = jsonResult.xhr.response && jsonResult.xhr.response.method === 'GET' &&
+      jsonResult.xhr.statusText === 'OK';
+
+    const events = [];
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', '/network-contract');
+    xhr.onreadystatechange = () => events.push('state' + xhr.readyState);
+    xhr.addEventListener('loadstart', () => events.push('loadstart'));
+    xhr.addEventListener('progress', event => {
+      if (event.loaded > 0 && event.lengthComputable) events.push('progress');
+    });
+    xhr.addEventListener('load', () => events.push('load'));
+    xhr.addEventListener('loadend', () => events.push('loadend'));
+    xhr.setRequestHeader('X-Contract', 'xhr-events');
+    const completed = new Promise(resolve => { xhr.onload = resolve; xhr.onerror = resolve; });
+    xhr.send('x=1');
+    await completed;
+    const echoed = JSON.parse(xhr.responseText);
+    checks.events = events.includes('loadstart') && events.includes('progress') &&
+      events.includes('load') && events.includes('loadend') &&
+      events.includes('state4') && xhr.readyState === 4 && xhr.status === 200 &&
+      echoed.method === 'POST' && echoed.body === 'x=1' && echoed.x_contract === 'xhr-events';
+
+    const abortXhr = new XMLHttpRequest();
+    const abortEvents = [];
+    abortXhr.open('GET', '/slow?ms=2000');
+    abortXhr.onabort = () => abortEvents.push('abort');
+    abortXhr.onloadend = () => abortEvents.push('loadend');
+    abortXhr.send();
+    await new Promise(resolve => setTimeout(resolve, 20));
+    abortXhr.abort();
+    checks.abort = abortXhr.readyState === 4 && abortXhr.status === 0 &&
+      abortEvents.includes('abort') && abortEvents.includes('loadend');
+
+    const timeoutXhr = new XMLHttpRequest();
+    const timeoutEvents = [];
+    timeoutXhr.open('GET', '/slow?ms=2000');
+    timeoutXhr.timeout = 20;
+    timeoutXhr.ontimeout = () => timeoutEvents.push('timeout');
+    timeoutXhr.onloadend = () => timeoutEvents.push('loadend');
+    timeoutXhr.send();
+    await new Promise(resolve => {
+      timeoutXhr.onloadend = () => { timeoutEvents.push('loadend'); resolve(); };
+      setTimeout(resolve, 1000);
+    });
+    checks.timeout = timeoutEvents.includes('timeout') &&
+      timeoutEvents.includes('loadend') && timeoutXhr.readyState === 4;
+  } catch (error) {
+    checks.error = String(error) + ' ' + (error && error.stack);
+  }
+  document.querySelector('#content').textContent =
+    Object.values(checks).every(Boolean) ? 'XHR-ADVANCED-OK' : 'XHR-ADVANCED-FAIL:' + JSON.stringify(checks);
+})();
+</script>

@@ -1,4 +1,5 @@
 #include "browser_api_js.h"
+#include "webcrypto_js.h"
 #include "cookie.h"
 #include "cutil.h"
 #include "datadir.h"
@@ -112,6 +113,7 @@ typedef struct Request {
     struct curl_slist *headers;
     bool credentials_omit;
     bool credentials_same_origin;
+    bool omit_referrer;
     bool cookies_manual;
     bool store_cookies;
     RedirectMode redirect_mode;
@@ -125,6 +127,7 @@ typedef struct Request {
     bool queued;
     unsigned attempts;
     char *effective_url;
+    char *status_text;
     struct curl_slist *wire_headers;
     HeaderVec response_headers;
 } Request;
@@ -1021,6 +1024,21 @@ static size_t response_header_callback(void *ptr, size_t size, size_t count,
     const char *line = ptr;
     if (length >= 5 && strncmp(line, "HTTP/", 5) == 0) {
         header_vec_clear(&request->response_headers);
+        free(request->status_text);
+        request->status_text = NULL;
+        const char *end = line + length;
+        const char *space = memchr(line, ' ', length);
+        if (space) {
+            const char *p = space + 1;
+            while (p < end && *p != ' ' && *p != '\r' && *p != '\n') ++p;
+            if (p < end && *p == ' ') {
+                const char *start = p + 1;
+                const char *reason_end = start;
+                while (reason_end < end && *reason_end != '\r' && *reason_end != '\n') ++reason_end;
+                if (reason_end > start)
+                    request->status_text = d_strndup(start, (size_t)(reason_end - start));
+            }
+        }
         return length;
     }
     if (!length || line[0] == '\r' || line[0] == '\n') return length;
@@ -1461,6 +1479,7 @@ static void free_request(Engine *engine, Request *request)
         free(request->request_data);
     }
     free(request->effective_url);
+    free(request->status_text);
     dbuf_free(&request->body);
     if (!JS_IsUndefined(request->resolve)) JS_FreeValue(engine->context, request->resolve);
     if (!JS_IsUndefined(request->reject)) JS_FreeValue(engine->context, request->reject);
@@ -1490,7 +1509,9 @@ static bool attach_request_handle(Engine *engine, Request *request)
     curl_easy_setopt(request->easy, CURLOPT_WRITEFUNCTION, curl_write);
     curl_easy_setopt(request->easy, CURLOPT_WRITEDATA, &request->body);
     curl_easy_setopt(request->easy, CURLOPT_PRIVATE, request);
-    configure_curl_common(engine, request->easy, engine->source_url);
+    const char *referer = request->omit_referrer ? NULL : engine->source_url;
+    configure_curl_common(engine, request->easy, referer);
+    if (request->omit_referrer) curl_easy_setopt(request->easy, CURLOPT_AUTOREFERER, 0L);
     if (engine->auth_user && *engine->auth_user && engine->auth_password &&
         same_origin_url(request->url, engine->source_url)) {
         curl_easy_setopt(request->easy, CURLOPT_HTTPAUTH,
@@ -1512,7 +1533,7 @@ static bool attach_request_handle(Engine *engine, Request *request)
     curl_easy_setopt(request->easy, CURLOPT_HEADERFUNCTION, response_header_callback);
     curl_easy_setopt(request->easy, CURLOPT_HEADERDATA, request);
     curl_slist_free_all(request->wire_headers);
-    request->wire_headers = default_request_headers(engine->source_url, request->headers, false);
+    request->wire_headers = default_request_headers(referer, request->headers, false);
     if (manual_cookies) {
         char *allowed = cookie_request_string_for_url(engine, request->url, false);
         if (allowed && *allowed) {
@@ -1565,7 +1586,7 @@ static Request *start_request(Engine *engine, RequestKind kind, const char *url,
                               const char *method, const char *request_data,
                               size_t request_data_length, struct curl_slist *headers,
                               bool credentials_omit, bool credentials_same_origin,
-                              RedirectMode redirect_mode, JSValue signal)
+                              bool omit_referrer, RedirectMode redirect_mode, JSValue signal)
 {
     Request *request = d_xcalloc(1, sizeof(*request));
     request->kind = kind;
@@ -1584,6 +1605,7 @@ static Request *start_request(Engine *engine, RequestKind kind, const char *url,
     request->signal = signal;
     request->credentials_omit = credentials_omit;
     request->credentials_same_origin = credentials_same_origin;
+    request->omit_referrer = omit_referrer;
     request->store_cookies = true;
     request->redirect_mode = redirect_mode;
     dbuf_init(&request->body);
@@ -1857,7 +1879,13 @@ static JSValue make_response(Engine *engine, Request *request)
     JS_SetPropertyStr(ctx, response, "ok", JS_NewBool(ctx, request->status >= 200 && request->status < 300));
     JS_SetPropertyStr(ctx, response, "status", JS_NewInt32(ctx, (int32_t)request->status));
     JS_SetPropertyStr(ctx, response, "url", js_str(ctx, response_url));
+    JS_SetPropertyStr(ctx, response, "statusText",
+                      js_str(ctx, request->status_text ? request->status_text : ""));
     JS_SetPropertyStr(ctx, response, "_body", js_strn(ctx, request->body.data, request->body.length));
+    JS_SetPropertyStr(ctx, response, "_bodyBytes",
+                      JS_NewArrayBufferCopy(ctx,
+                          (const uint8_t *)(request->body.data ? request->body.data : ""),
+                          request->body.length));
     JS_SetPropertyStr(ctx, response, "text", JS_NewCFunction(ctx, response_text, "text", 0));
     JS_SetPropertyStr(ctx, response, "json", JS_NewCFunction(ctx, response_json, "json", 0));
     JS_SetPropertyStr(ctx, response, "redirected", JS_NewBool(ctx, !d_eq(response_url, request->url)));
@@ -1931,6 +1959,7 @@ static JSValue fetch_callback(JSContext *ctx, JSValueConst this_val, int argc, J
     struct curl_slist *headers = NULL;
     char *credentials = d_strdup("same-origin");
     char *redirect = d_strdup("follow");
+    bool omit_referrer = false;
     JSValue signal = JS_UNDEFINED;
     if (argc > 1 && JS_IsObject(argv[1])) {
         JSValue options = argv[1];
@@ -1967,6 +1996,11 @@ static JSValue fetch_callback(JSContext *ctx, JSValueConst this_val, int argc, J
         if (!JS_IsUndefined(signal_value) && !JS_IsNull(signal_value))
             signal = JS_DupValue(ctx, signal_value);
         JS_FreeValue(ctx, signal_value);
+
+        JSValue omit_value = JS_GetPropertyStr(ctx, options, "omitReferrer");
+        if (!JS_IsUndefined(omit_value) && !JS_IsNull(omit_value))
+            omit_referrer = JS_ToBool(ctx, omit_value) > 0;
+        JS_FreeValue(ctx, omit_value);
 
         JSValue has_body_value = JS_GetPropertyStr(ctx, options, "__hasBody");
         bool has_body = JS_ToBool(ctx, has_body_value) > 0;
@@ -2025,7 +2059,7 @@ static JSValue fetch_callback(JSContext *ctx, JSValueConst this_val, int argc, J
 
     Request *request = start_request(engine, REQUEST_FETCH, url, method, request_data,
                                      request_data_length, headers, omit, same_origin,
-                                     redirect_mode, signal);
+                                     omit_referrer, redirect_mode, signal);
     free(method);
     free(request_data);
     free(credentials);
@@ -3048,7 +3082,7 @@ static const char *const HOST_JS[] = {
 "  location.reload = function() { __distillNavigate('reload', location.href); };",
 "} catch (error) {}",
 "globalThis.open = function(url, target, features) { if (url == null || String(url) === '') return null; const resolved = __resolveURL(String(url), location.href); __distillNavigate('open', resolved); return null; }; __setWindow('open', globalThis.open);",
-"globalThis.__resolveURL = function(value, baseValue) { const raw = String(value || ''); const fallback = (document.querySelector('base') && document.querySelector('base').getAttribute('href')) || location.href; const base = String(baseValue || fallback); const schemeAt = base.indexOf('://'); const baseOrigin = schemeAt < 0 ? '' : base.slice(0, schemeAt + 3) + base.slice(schemeAt + 3).split(/[/?#]/)[0]; if (/^[a-z]+:/i.test(raw)) return raw; if (raw.startsWith('//')) return (location.protocol || 'https:') + raw; if (raw.startsWith('/')) return baseOrigin + raw; const basePathEnd = base.search(/[?#]/); const basePath = basePathEnd < 0 ? base : base.slice(0, basePathEnd); const prefix = basePath.endsWith('/') ? basePath : basePath.slice(0, basePath.lastIndexOf('/') + 1); const pieces = (prefix + raw).split('/'); const clean = []; for (const piece of pieces) { if (!piece || piece === '.') continue; if (piece === '..') clean.pop(); else clean.push(piece); } return baseOrigin + '/' + clean.join('/'); };",
+"globalThis.__resolveURL = function(value, baseValue) { const raw = String(value || ''); const fallback = (document.querySelector('base') && document.querySelector('base').getAttribute('href')) || location.href; const base = String(baseValue || fallback); const schemeAt = base.indexOf('://'); const baseOrigin = schemeAt < 0 ? '' : base.slice(0, schemeAt + 3) + base.slice(schemeAt + 3).split(/[/?#]/)[0]; if (/^[a-z]+:/i.test(raw)) return raw; if (raw.startsWith('//')) return (location.protocol || 'https:') + raw; if (raw.startsWith('/')) return baseOrigin + raw; const basePathEnd = base.search(/[?#]/); const basePath = basePathEnd < 0 ? base : base.slice(0, basePathEnd); const prefix = basePath.endsWith('/') ? basePath : basePath.slice(0, basePath.lastIndexOf('/') + 1); const relativePrefix = baseOrigin && prefix.startsWith(baseOrigin) ? prefix.slice(baseOrigin.length) : prefix; const pieces = (relativePrefix + raw).split('/'); const clean = []; for (const piece of pieces) { if (!piece || piece === '.') continue; if (piece === '..') clean.pop(); else clean.push(piece); } return baseOrigin + '/' + clean.join('/'); };",
 "globalThis.URLSearchParams = class { constructor(value='') { this.__pairs=[]; const source=String(value).replace(/^\\?/, ''); for (const part of source ? source.split('&') : []) { const at=part.indexOf('='); const key=decodeURIComponent((at < 0 ? part : part.slice(0, at)).replace(/\\+/g, ' ')); const val=decodeURIComponent((at < 0 ? '' : part.slice(at + 1)).replace(/\\+/g, ' ')); this.__pairs.push([key, val]); } } append(key, value) { this.__pairs.push([String(key), String(value)]); } set(key, value) { this.delete(key); this.append(key, value); } get(key) { const item=this.__pairs.find(pair => pair[0] === String(key)); return item ? item[1] : null; } getAll(key) { return this.__pairs.filter(pair => pair[0] === String(key)).map(pair => pair[1]); } has(key) { return this.__pairs.some(pair => pair[0] === String(key)); } delete(key) { this.__pairs=this.__pairs.filter(pair => pair[0] !== String(key)); } forEach(callback, thisArg) { this.__pairs.forEach(pair => callback.call(thisArg, pair[1], pair[0], this)); } entries() { return this.__pairs[Symbol.iterator](); } keys() { return this.__pairs.map(pair => pair[0])[Symbol.iterator](); } values() { return this.__pairs.map(pair => pair[1])[Symbol.iterator](); } toString() { return this.__pairs.map(pair => encodeURIComponent(pair[0]).replace(/%20/g, '+') + '=' + encodeURIComponent(pair[1]).replace(/%20/g, '+')).join('&'); } [Symbol.iterator]() { return this.entries(); } };",
 "globalThis.Headers = class { constructor(init) { this.__items=Object.create(null); if (init) { if (typeof init.forEach === 'function') init.forEach((v,k) => this.append(k,v)); else if (Array.isArray(init)) init.forEach(pair => this.append(pair[0], pair[1])); else Object.keys(init).forEach(k => this.append(k, init[k])); } } append(name,value) { const key=String(name).toLowerCase(); this.__items[key]=this.__items[key] ? this.__items[key]+', '+String(value) : String(value); } set(name,value) { this.__items[String(name).toLowerCase()]=String(value); } get(name) { const value=this.__items[String(name).toLowerCase()]; return value === undefined ? null : value; } has(name) { return Object.prototype.hasOwnProperty.call(this.__items, String(name).toLowerCase()); } delete(name) { delete this.__items[String(name).toLowerCase()]; } forEach(callback,thisArg) { Object.keys(this.__items).forEach(k => callback.call(thisArg,this.__items[k],k,this)); } entries() { return Object.keys(this.__items).map(k => [k,this.__items[k]]); } keys() { return Object.keys(this.__items); } values() { return Object.keys(this.__items).map(k => this.__items[k]); } [Symbol.iterator]() { return this.entries()[Symbol.iterator](); } }; __setWindow('Headers', Headers);",
 "globalThis.URL = class { constructor(value, base) { const href=__resolveURL(value, base); const scheme=href.indexOf('://'); const authorityStart=scheme < 0 ? 0 : scheme + 3; const tail=href.slice(authorityStart); const authorityEnd=tail.search(/[/?#]/); const authority=authorityEnd < 0 ? tail : tail.slice(0, authorityEnd); const rest=authorityEnd < 0 ? '' : tail.slice(authorityEnd); const pathEnd=rest.search(/[?#]/); this.protocol=scheme < 0 ? '' : href.slice(0, scheme + 1); this.origin=scheme < 0 ? '' : href.slice(0, authorityStart) + authority; this.host=authority; this.hostname=authority.replace(/^.*@/, '').replace(/:\\d+$/, ''); this.port=(this.hostname === authority ? '' : authority.slice(authority.lastIndexOf(':') + 1)); this.pathname=pathEnd < 0 ? (rest || '/') : (rest.slice(0, pathEnd) || '/'); const query=rest.indexOf('?'); const hash=rest.indexOf('#'); this.search=query < 0 ? '' : rest.slice(query, hash < 0 ? rest.length : hash); this.hash=hash < 0 ? '' : rest.slice(hash); this.username=''; this.password=''; this.href=this.origin + this.pathname + this.search + this.hash; this.searchParams=new URLSearchParams(this.search); } toString() { return this.href; } toJSON() { return this.href; } static canParse(value, base) { try { new URL(value, base); return true; } catch (e) { return false; } } }; globalThis.URL.createObjectURL = () => 'blob:distill'; globalThis.URL.revokeObjectURL = () => {}; __setWindow('URL', URL); __setWindow('URLSearchParams', URLSearchParams);",
@@ -4141,6 +4175,8 @@ static bool install_host(Engine *engine)
     dbuf_init(&script);
     for (size_t i = 0; i < sizeof(BROWSER_API_JS) / sizeof(BROWSER_API_JS[0]); ++i)
         dbuf_puts(&script, BROWSER_API_JS[i]);
+    for (size_t i = 0; i < sizeof(WEBCRYPTO_JS) / sizeof(WEBCRYPTO_JS[0]); ++i)
+        dbuf_puts(&script, WEBCRYPTO_JS[i]);
     ok = evaluate(engine, script.data, script.length, "distill-browser-api.js",
                   JS_EVAL_TYPE_GLOBAL, JS_UNDEFINED);
     dbuf_free(&script);
@@ -4189,7 +4225,7 @@ static bool discover_scripts(Engine *engine)
         if (is_async && url) {
             ++engine->async_pending;
             Request *request = start_request(engine, REQUEST_ASYNC_SCRIPT, url, "GET", NULL, 0,
-                                             NULL, false, false, REDIRECT_FOLLOW,
+                                             NULL, false, false, false, REDIRECT_FOLLOW,
                                              JS_UNDEFINED);
             if (!request) {
                 --engine->async_pending;

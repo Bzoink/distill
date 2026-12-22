@@ -1,0 +1,102 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>WebCrypto contract</title>
+<main><p id="content">WEBCRYPTO-PENDING</p></main>
+<script>
+(async () => {
+  const checks = {};
+  const hex = bytes => Array.from(new Uint8Array(bytes))
+    .map(b => b.toString(16).padStart(2, '0')).join('');
+  const enc = new TextEncoder();
+  const digest = async (algorithm, text) => hex(await crypto.subtle.digest(algorithm, enc.encode(text)));
+  try {
+    checks.sha1 = await digest('SHA-1', 'abc') === 'a9993e364706816aba3e25717850c26c9cd0d89d';
+    checks.sha256 = await digest('SHA-256', 'abc') ===
+      'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad';
+    checks.sha384 = await digest('SHA-384', 'abc') ===
+      'cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed' +
+      '8086072ba1e7cc2358baeca134c825a7';
+    checks.sha512 = await digest('SHA-512', 'abc') ===
+      'ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a' +
+      '2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f';
+
+    const hmacKey = await crypto.subtle.importKey(
+      'raw', enc.encode('key'), {name: 'HMAC', hash: 'SHA-256'}, true, ['sign', 'verify']);
+    const message = enc.encode('The quick brown fox jumps over the lazy dog');
+    const signature = await crypto.subtle.sign('HMAC', hmacKey, message);
+    checks.hmac = hmacKey instanceof CryptoKey &&
+      hex(signature) === 'f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8';
+    checks.hmacVerify = await crypto.subtle.verify('HMAC', hmacKey, signature, message);
+    const wrong = new Uint8Array(signature);
+    wrong[0] ^= 1;
+    checks.hmacReject = !(await crypto.subtle.verify('HMAC', hmacKey, wrong, message));
+    checks.hmacExport = hex(await crypto.subtle.exportKey('raw', hmacKey)) === '6b6579';
+    const generated = await crypto.subtle.generateKey(
+      {name: 'HMAC', hash: 'SHA-384', length: 256}, true, ['sign', 'verify']);
+    const generatedSig = await crypto.subtle.sign('HMAC', generated, message);
+    checks.hmacGenerated = generatedSig.byteLength === 48 &&
+      await crypto.subtle.verify('HMAC', generated, generatedSig, message);
+
+    const password = await crypto.subtle.importKey(
+      'raw', enc.encode('password'), 'PBKDF2', false, ['deriveBits', 'deriveKey']);
+    const pbkdf2 = async iterations => hex(await crypto.subtle.deriveBits(
+      {name: 'PBKDF2', salt: enc.encode('salt'), iterations, hash: 'SHA-256'}, password, 256));
+    checks.pbkdf2One = await pbkdf2(1) ===
+      '120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b';
+    checks.pbkdf2Two = await pbkdf2(2) ===
+      'ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43';
+    const derived = await crypto.subtle.deriveKey(
+      {name: 'PBKDF2', salt: enc.encode('salt'), iterations: 2, hash: 'SHA-256'}, password,
+      {name: 'AES-GCM', length: 128}, true, ['encrypt', 'decrypt']);
+    const derivedIv = new Uint8Array(12);
+    const derivedCipher = await crypto.subtle.encrypt(
+      {name: 'AES-GCM', iv: derivedIv}, derived, enc.encode('derived'));
+    checks.pbkdf2Key = derived.algorithm.name === 'AES-GCM' &&
+      derived.algorithm.length === 128 &&
+      new TextDecoder().decode(await crypto.subtle.decrypt(
+        {name: 'AES-GCM', iv: derivedIv}, derived, derivedCipher)) === 'derived';
+
+    const zeroKey = await crypto.subtle.importKey(
+      'raw', new Uint8Array(16), {name: 'AES-GCM'}, true, ['encrypt', 'decrypt']);
+    const zeroIv = new Uint8Array(12);
+    checks.aesEmpty = hex(await crypto.subtle.encrypt(
+      {name: 'AES-GCM', iv: zeroIv, tagLength: 128}, zeroKey, new Uint8Array(0))) ===
+      '58e2fccefa7e3061367f1d57a4e7455a';
+    checks.aesBlock = hex(await crypto.subtle.encrypt(
+      {name: 'AES-GCM', iv: zeroIv, tagLength: 128}, zeroKey, new Uint8Array(16))) ===
+      '0388dace60b6a392f328c2b971b2fe78ab6e47d42cec13bdf53a67b21257bddf';
+    const aesKey = await crypto.subtle.generateKey(
+      {name: 'AES-GCM', length: 256}, true, ['encrypt', 'decrypt']);
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const aad = enc.encode('additional');
+    const plaintext = enc.encode('secret message');
+    const ciphertext = await crypto.subtle.encrypt(
+      {name: 'AES-GCM', iv, additionalData: aad, tagLength: 128}, aesKey, plaintext);
+    const decrypted = await crypto.subtle.decrypt(
+      {name: 'AES-GCM', iv, additionalData: aad, tagLength: 128}, aesKey, ciphertext);
+    checks.aesRoundTrip = new TextDecoder().decode(decrypted) === 'secret message';
+    const tampered = new Uint8Array(ciphertext);
+    tampered[tampered.length - 1] ^= 1;
+    let rejected = false;
+    try {
+      await crypto.subtle.decrypt(
+        {name: 'AES-GCM', iv, additionalData: aad, tagLength: 128}, aesKey, tampered);
+    } catch (error) { rejected = true; }
+    checks.aesReject = rejected;
+    const otherKey = await crypto.subtle.generateKey(
+      {name: 'AES-GCM', length: 256}, true, ['encrypt', 'decrypt']);
+    checks.randomKeys = hex(await crypto.subtle.exportKey('raw', aesKey)) !==
+      hex(await crypto.subtle.exportKey('raw', otherKey));
+    const nonExtractable = await crypto.subtle.generateKey(
+      {name: 'AES-GCM', length: 128}, false, ['encrypt', 'decrypt']);
+    let exportRefused = false;
+    try { await crypto.subtle.exportKey('raw', nonExtractable); }
+    catch (error) { exportRefused = true; }
+    checks.nonExtractable = exportRefused;
+  } catch (error) {
+    checks.error = String(error) + ' ' + (error && error.stack);
+  }
+  document.querySelector('#content').textContent =
+    Object.values(checks).every(Boolean) ? 'WEBCRYPTO-OK' : 'WEBCRYPTO-FAIL:' + JSON.stringify(checks);
+})();
+</script>

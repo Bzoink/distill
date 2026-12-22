@@ -1,0 +1,110 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Fetch and Response contract</title>
+<main><p id="content">FETCH-RESPONSE-PENDING</p></main>
+<script>
+(async () => {
+  const checks = {};
+  const dec = new TextDecoder();
+  try {
+    const response = new Response('hello', {
+      status: 201, statusText: 'Created', headers: {'X-Test': 'yes'}
+    });
+    checks.construct = response instanceof Response && response.ok &&
+      response.status === 201 && response.statusText === 'Created' &&
+      response.headers.get('x-test') === 'yes' && !response.bodyUsed;
+    const clone = response.clone();
+    checks.clone = await clone.text() === 'hello' && !response.bodyUsed;
+    checks.text = await response.text() === 'hello' && response.bodyUsed;
+    let reused = false;
+    try { await response.text(); } catch (error) { reused = true; }
+    checks.bodyUsedReject = reused;
+    checks.arrayBuffer = dec.decode(await new Response('bytes').arrayBuffer()) === 'bytes';
+    const byteView = await new Response(new Uint8Array([0, 1, 255])).bytes();
+    checks.bytes = byteView.length === 3 && byteView[2] === 255;
+    const blob = await new Response('blob body', {headers: {'Content-Type': 'text/plain'}}).blob();
+    checks.blob = blob instanceof Blob && blob.type === 'text/plain' && await blob.text() === 'blob body';
+    checks.jsonStatic = (await Response.json({answer: 42}).json()).answer === 42;
+    const redirect = Response.redirect('/somewhere', 302);
+    checks.redirect = redirect.status === 302 &&
+      (redirect.headers.get('location') || '').endsWith('/somewhere');
+    const failed = Response.error();
+    checks.error = failed.status === 0 && !failed.ok && failed.type === 'error';
+
+    const streamResponse = new Response('streamed');
+    const reader = streamResponse.body.getReader();
+    const first = await reader.read();
+    checks.stream = !first.done && dec.decode(first.value) === 'streamed' &&
+      (await reader.read()).done && streamResponse.bodyUsed;
+    const manual = new ReadableStream({
+      start(controller) {
+        controller.enqueue(new Uint8Array([65, 66]));
+        controller.enqueue(new Uint8Array([67]));
+        controller.close();
+      }
+    });
+    const manualReader = manual.getReader();
+    let manualText = '';
+    for (;;) {
+      const item = await manualReader.read();
+      if (item.done) break;
+      manualText += dec.decode(item.value);
+    }
+    checks.readableStream = manualText === 'ABC';
+
+    const request = new Request('/network-contract', {
+      method: 'POST',
+      headers: {'X-Contract': 'request-object'},
+      body: 'alpha=beta',
+      credentials: 'omit',
+      cache: 'no-store',
+      mode: 'same-origin',
+      referrerPolicy: 'no-referrer',
+      redirect: 'manual'
+    });
+    checks.request = request instanceof Request &&
+      request.url.endsWith('/network-contract') && request.method === 'POST' &&
+      request.headers.get('x-contract') === 'request-object' &&
+      request.headers.get('content-type') === 'text/plain;charset=UTF-8' &&
+      request.credentials === 'omit' && request.cache === 'no-store' &&
+      request.mode === 'same-origin' && request.referrerPolicy === 'no-referrer' &&
+      request.redirect === 'manual';
+    const requestResponse = await fetch(request);
+    const requestData = await requestResponse.json();
+    checks.requestFetch = requestResponse instanceof Response &&
+      requestData.x_contract === 'request-object' && requestData.body === 'alpha=beta' &&
+      requestData.referer === '' && requestData.cache_control === 'no-cache';
+
+    let sameOriginBlocked = false;
+    try {
+      await fetch(`http://localhost:${location.port}/cookie-echo`, {mode: 'same-origin'});
+    } catch (error) { sameOriginBlocked = true; }
+    checks.mode = sameOriginBlocked;
+
+    const fetchResponse = await fetch('/network-contract');
+    const fetchClone = fetchResponse.clone();
+    const streamedFetch = await fetchResponse.body.getReader().read();
+    checks.fetchStream = !streamedFetch.done &&
+      dec.decode(streamedFetch.value).includes('"method"') && fetchResponse.bodyUsed;
+    const fetchData = await fetchClone.json();
+    checks.fetchJson = fetchData.method === 'GET' &&
+      fetchClone.headers.get('x-contract-response') === 'response-ok';
+
+    const timeoutSignal = AbortSignal.timeout(20);
+    let timedOut = false;
+    try { await fetch('/slow?ms=2000', {signal: timeoutSignal}); }
+    catch (error) { timedOut = true; }
+    checks.timeout = timedOut && timeoutSignal.aborted &&
+      timeoutSignal.reason && timeoutSignal.reason.name === 'TimeoutError';
+    const abortedSignal = AbortSignal.abort(new Error('stop now'));
+    let preAborted = false;
+    try { await fetch('/network-contract', {signal: abortedSignal}); }
+    catch (error) { preAborted = true; }
+    checks.preAborted = preAborted && abortedSignal.aborted;
+  } catch (error) {
+    checks.error = String(error) + ' ' + (error && error.stack);
+  }
+  document.querySelector('#content').textContent =
+    Object.values(checks).every(Boolean) ? 'FETCH-RESPONSE-OK' : 'FETCH-RESPONSE-FAIL:' + JSON.stringify(checks);
+})();
+</script>
