@@ -1449,6 +1449,9 @@ def main():
             if not pages:
                 sys.exit("--viewer requires the 15-gallery fixture")
         for page in pages:
+            if args.baseline and page.get("session"):
+                print(f"  {page['id']}  {DIM}skipped: engine session prerequisites{RESET}\n")
+                continue
             url = f"http://127.0.0.1:{port}/{page['path']}"
             t0 = time.time()
             template = None
@@ -1459,7 +1462,7 @@ def main():
             browse_cells = None
             session_path = None
             session_error = None
-            if page.get("session"):
+            if page.get("session") and not args.baseline:
                 handle, session_path = tempfile.mkstemp(prefix="corpus-session-")
                 os.close(handle)
                 os.chmod(session_path, 0o600)

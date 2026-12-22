@@ -284,17 +284,23 @@ def extraction_information(data):
         if isinstance(form, dict):
             for field in form.get("fields", []):
                 if isinstance(field, dict) and field.get("type") != "hidden":
-                    parts.extend((field.get("label", ""), field.get("value", "")))
+                    parts.extend((field.get("label", ""), field.get("value", ""),
+                                  field.get("caption", ""), field.get("placeholder", "")))
     for video in data.get("videos", []):
         if isinstance(video, dict):
             parts.append(video.get("title", ""))
+    for audio in data.get("audio", []):
+        if isinstance(audio, dict):
+            parts.append(audio.get("title", ""))
     for media in data.get("media", []):
         if isinstance(media, dict):
-            parts.append(media.get("alt", ""))
-    if data.get("extractor") in {"media-reference", "video-metadata"}:
-        for link in data.get("links", []):
-            if isinstance(link, dict):
-                parts.append(link.get("text", ""))
+            parts.extend((media.get("alt", ""), media.get("caption", "")))
+    for link in data.get("links", []):
+        if isinstance(link, dict):
+            parts.append(link.get("text", ""))
+    for record in data.get("structured_data", []):
+        if isinstance(record, dict):
+            parts.extend((record.get("name", ""), record.get("description", "")))
     return clean_text(" ".join(str(part) for part in parts if part))
 
 

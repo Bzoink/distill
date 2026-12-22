@@ -6885,7 +6885,9 @@ static int run_page(const DEngineRequest *request)
     phase_started = clock_ms();
     report_progress(&engine, PROGRESS_SCRIPTS_END, "extract");
 #ifdef DISTILL_READER
-    if (!engine.challenge && (template_path || request->persistent)) {
+    if (!engine.challenge &&
+        (template_path || request->persistent || extract || render_path ||
+         markdown_path || cells_path)) {
         char *actions = persistent_assign_actions(&engine);
         free(actions);
     }

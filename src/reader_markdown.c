@@ -245,7 +245,8 @@ static void on_control(void *opaque, const ReaderControl *control)
     if (d_ieq(control->type_attr, "hidden")) return;
     /* What the control declares, not the text a textarea holds or the option
        a select settled on. */
-    const char *label = *control->placeholder ? control->placeholder
+    const char *label = *control->caption ? control->caption
+                      : *control->placeholder ? control->placeholder
                       : *control->value_attr ? control->value_attr : control->name;
     md_newline(md);
     dbuf_printf(&md->out, "`[%s%s%s]`", *control->type_attr ? control->type_attr : control->tag,
