@@ -1,0 +1,25 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Browser API behaviour</title>
+<main>
+  <h1>Browser API behaviour</h1>
+  <p id="out">pending</p>
+</main>
+<script>
+  const results = {};
+  results.minWidth = window.matchMedia("(min-width: 600px)").matches;
+  results.maxWidth = window.matchMedia("(max-width: 300px)").matches;
+  results.dark = window.matchMedia("(prefers-color-scheme: dark)").matches;
+  let scrollEvents = 0;
+  window.addEventListener("scroll", () => { scrollEvents++; });
+  window.scrollTo(0, 120);
+  results.scrollY = window.scrollY;
+  results.pageYOffset = window.pageYOffset;
+  results.scrollEvents = scrollEvents;
+  window.scrollBy(0, 30);
+  results.scrollYAfter = window.scrollY;
+  history.pushState({ page: 2 }, "", "?page=2");
+  results.historyState = history.state && history.state.page;
+  results.historySearch = location.search;
+  document.getElementById("out").textContent = JSON.stringify(results);
+</script>

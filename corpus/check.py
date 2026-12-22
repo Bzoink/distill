@@ -580,6 +580,38 @@ def check_persistent(engine, port, cap_ms, timeout_s):
     return failures
 
 
+def check_action_replay(engine, port, cap_ms, timeout_s):
+    """A shell action reaches the live DOM through the engine action replay."""
+    failures = []
+    scratch = tempfile.mkdtemp(prefix="distill-action-")
+    url = f"http://127.0.0.1:{port}/63-persistent.html"
+    try:
+        for label, node, want_product in (("click", "2", True), ("stale", "999", False)):
+            template = os.path.join(scratch, label + ".html")
+            cmd = [engine, "--url", url, "--template", template,
+                   "--action", "CLICK", "--node-id", node,
+                   "--script-cap-ms", str(cap_ms)]
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s)
+            if r.returncode != 0:
+                failures.append(f"action replay {label} exited {r.returncode}: {r.stderr.strip()[:200]}")
+                continue
+            try:
+                html = open(template, encoding="utf-8").read()
+            except OSError:
+                failures.append(f"action replay {label} wrote no template")
+                continue
+            has = "Product B" in html
+            if has != want_product:
+                failures.append(f"action replay {label}: Product B present={has}, expected={want_product}")
+            if "data-distill-node" not in html:
+                failures.append(f"action replay {label} template has no engine action node")
+    except subprocess.TimeoutExpired:
+        failures.append(f"action replay timed out after {timeout_s}s")
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+    return failures
+
+
 def check_transport(engine, port, cap_ms, timeout_s):
     """A host that serves no TLS at all.
 
@@ -1589,6 +1621,17 @@ def main():
             if problems:
                 total_failed += len(problems)
                 gates_failed.append("persistent")
+                print(f"  {label}  {RED}fail{RESET}")
+                for problem in problems:
+                    print(f"    {RED}{problem}{RESET}")
+            else:
+                print(f"  {label}  {GREEN}pass{RESET}\n")
+            problems = check_action_replay(engine, port,
+                                           manifest.get("settle_cap_ms", 5000), args.timeout)
+            label = "action     Shell action replay"
+            if problems:
+                total_failed += len(problems)
+                gates_failed.append("action-replay")
                 print(f"  {label}  {RED}fail{RESET}")
                 for problem in problems:
                     print(f"    {RED}{problem}{RESET}")

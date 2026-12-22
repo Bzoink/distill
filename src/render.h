@@ -71,6 +71,9 @@ typedef struct {
     char action[2048];
     char method[16];
     char enctype[128];
+    char node[32];
+    char action_kind[16];
+    bool in_form;
     bool checked;
     bool disabled;
     bool required;

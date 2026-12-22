@@ -157,6 +157,8 @@ int d_engine_args_parse(DEngineArgs *args, int argc, const char *const *argv, ch
         else if (d_eq(t[i], "--request-method") && more) r->request_method = t[++i];
         else if (d_eq(t[i], "--request-data") && more) request_data = t[++i];
         else if (d_eq(t[i], "--request-data-file") && more) request_data_file = t[++i];
+        else if (d_eq(t[i], "--action") && more) r->action_kind = t[++i];
+        else if (d_eq(t[i], "--node-id") && more) r->action_node = strtol(t[++i], NULL, 10);
         else if (d_eq(t[i], "--search-auth-header") && more) r->search_auth_header = t[++i];
         else if (d_eq(t[i], "--search-credential") && more) r->search_credential = t[++i];
         else if (d_eq(t[i], "--search-results-path") && more) r->search_results_path = t[++i];

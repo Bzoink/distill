@@ -195,6 +195,8 @@ typedef struct {
     char *method;
     char *data;
     char *theme;
+    char *action;
+    long action_node;
     int zoom;
     int width;
     LoadProgress *progress;
@@ -860,6 +862,7 @@ static void free_load_request(LoadRequest *request)
     g_free(request->method);
     g_free(request->data);
     g_free(request->theme);
+    g_free(request->action);
     load_progress_unref(request->progress);
     g_free(request);
 }
@@ -886,6 +889,8 @@ static void add_arg(GPtrArray *arguments, const char *value)
    engine process, so without a shared cookie file a user who signs in is
    signed out again by their next click. */
 static char *session_file = NULL;
+static char *pending_action_kind = NULL;
+static long pending_action_node = 0;
 
 static const char *session_file_path(void)
 {
@@ -1044,6 +1049,14 @@ static bool run_engine(const LoadRequest *request, const char *template_path,
     g_free(zoom);
     add_arg(arguments, "--native-forms");
     add_arg(arguments, "--progress");
+    if (request->action && *request->action && request->action_node > 0) {
+        add_arg(arguments, "--action");
+        add_arg(arguments, request->action);
+        char *node = g_strdup_printf("%ld", request->action_node);
+        add_arg(arguments, "--node-id");
+        add_arg(arguments, node);
+        g_free(node);
+    }
     if (request->https_guessed) add_arg(arguments, "--https-optional");
     if (request->method && *request->method) {
         add_arg(arguments, "--request-method");
@@ -2802,6 +2815,22 @@ static const char *control_value(const FormControl *control, char **owned)
 static void form_submit(App *app, const FormControl *submit_control)
 {
     if (!submit_control) return;
+    if (!submit_control->box.in_form &&
+        *submit_control->box.action_kind && *submit_control->box.node) {
+        const DAppPage *page = d_app_history_current(&app->history);
+        if (!page) return;
+        long node = strtol(submit_control->box.node, NULL, 10);
+        if (node <= 0) { set_status(app, "Invalid action target"); return; }
+        g_free(pending_action_kind);
+        pending_action_kind = g_strdup(submit_control->box.action_kind);
+        pending_action_node = node;
+        app_navigate(app, page->url, NULL, NULL, false, false);
+        return;
+    }
+    if (!submit_control->box.in_form) {
+        set_status(app, "This control belongs to no form");
+        return;
+    }
     /* What each control holds now, handed to the rules every front end
        submits by: the terminal sends exactly what this sends. */
     DFormField *fields = app->control_count ? g_new0(DFormField, app->control_count) : NULL;
@@ -3050,6 +3079,10 @@ static void app_begin_load(App *app, const char *uri, const char *method,
     request->theme = g_strdup(active_theme_id(app));
     request->zoom = active_zoom(app);
     request->width = reader_page_width(app);
+    request->action = pending_action_kind;
+    request->action_node = pending_action_node;
+    pending_action_kind = NULL;
+    pending_action_node = 0;
     request->progress = load_progress_new();
     load_progress_unref(app->progress);
     app->progress = load_progress_ref(request->progress);

@@ -153,6 +153,8 @@ static void walk_control(Walk *walk, lxb_dom_node_t *node, const char *tag)
     char *form_action = attr_value(element, "formaction");
     char *form_method = attr_value(element, "formmethod");
     char *form_enctype = attr_value(element, "formenctype");
+    char *node_id = attr_value(element, "data-distill-node");
+    char *action_kind = attr_value(element, "data-distill-action");
     const char *action = *form_action ? form_action : (walk->in_form ? walk->action : "");
     const char *method = *form_method ? form_method : (walk->in_form ? walk->method : "get");
     const char *enctype = *form_enctype ? form_enctype
@@ -164,6 +166,8 @@ static void walk_control(Walk *walk, lxb_dom_node_t *node, const char *tag)
         .action = action,
         .method = method,
         .enctype = enctype,
+        .node = node_id,
+        .action_kind = action_kind,
         .tag = tag,
         .type_attr = type_attr,
         .type = *distill_type ? distill_type : (*type_attr ? type_attr : "text"),
@@ -183,6 +187,7 @@ static void walk_control(Walk *walk, lxb_dom_node_t *node, const char *tag)
     free(type_attr); free(distill_type); free(id); free(name); free(value); free(value_attr);
     free(placeholder); free(caption); free(options_text);
     free(form_action); free(form_method); free(form_enctype);
+    free(node_id); free(action_kind);
 }
 
 static void walk_form(Walk *walk, lxb_dom_node_t *node)

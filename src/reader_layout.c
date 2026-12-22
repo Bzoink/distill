@@ -2894,7 +2894,10 @@ static void collect_forms(const Box *box, bool in_form, unsigned form, const cha
         enctype = element_attr(element, "enctype");
         if (!enctype || !*enctype) enctype = "application/x-www-form-urlencoded";
     }
-    if (in_form && is_control(box->tag)) {
+    const char *standalone_action = is_control(box->tag)
+                                        ? element_attr(element, "data-distill-action") : NULL;
+    bool action_control = standalone_action && *standalone_action;
+    if ((in_form || action_control) && is_control(box->tag)) {
         if (out->count < out->capacity) {
             DFormBox *f = &out->boxes[out->count];
             memset(f, 0, sizeof(*f));
@@ -2903,6 +2906,9 @@ static void collect_forms(const Box *box, bool in_form, unsigned form, const cha
             f->width = box->width;
             f->height = box->height;
             f->form_index = form;
+            f->in_form = in_form;
+            copy_field(f->node, sizeof(f->node), element_attr(element, "data-distill-node"));
+            copy_field(f->action_kind, sizeof(f->action_kind), standalone_action ? standalone_action : "");
             copy_field(f->tag, sizeof(f->tag), box->tag);
             const char *distill_type = element_attr(element, "data-distill-type");
             const char *type = element_attr(element, "type");

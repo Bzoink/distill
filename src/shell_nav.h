@@ -22,6 +22,8 @@ typedef struct {
     const char *session_file;  /* NULL for none */
     int width;                 /* 0 to leave the engine's default */
     bool native_forms;         /* the shell draws form controls itself */
+    const char *action;        /* optional live action to replay after load */
+    long action_node;          /* engine-assigned node id for that action */
 } DNavOptions;
 
 typedef struct {

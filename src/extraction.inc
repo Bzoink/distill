@@ -2379,6 +2379,32 @@ static void block_walk_node(BlockWalk *walk, lxb_dom_node_t *node, bool at_item_
     }
     if (node->local_name == LXB_TAG_FIGCAPTION) return;
     char *tag = node_tag(node);
+    if (!walk->images_only) {
+        lxb_dom_element_t *element = lxb_dom_interface_element(node);
+        bool action_button = d_eq(tag, "button");
+        if (!action_button) {
+            char *role = attr_value(element, "role");
+            action_button = d_eq(role, "button");
+            free(role);
+        }
+        if (action_button) {
+            char *node_id = attr_value(element, "data-distill-node");
+            if (*node_id) {
+                char *text = compact_text(node);
+                if (*text) {
+                    char *href = d_cat2("distill-action:", node_id);
+                    block_walk_flush(walk, run);
+                    block_walk_emit(walk, "button", text, href, node);
+                    free(href);
+                }
+                free(text);
+                free(node_id);
+                free(tag);
+                return;
+            }
+            free(node_id);
+        }
+    }
     if (walk->sequence && (d_eq(tag, "form") || d_eq(tag, "table"))) {
         if (d_eq(tag, "form")) {
             size_t index = node_index_in_vec(walk->sequence->forms, node);

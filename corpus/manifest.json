@@ -1855,6 +1855,25 @@
         {"stage": "extract", "path": "blocks", "expect": "DOM fallback only."},
         {"stage": "template", "expect": "DOM fallback only."}
       ]
+    },
+    {
+      "id": "64-browser-apis",
+      "path": "64-browser-apis.html",
+      "gate": true,
+      "plan_section": "Browser API compatibility",
+      "exercises": ["matchMedia", "scroll-state", "scroll-events", "history-state"],
+      "why": "Media queries resolve against the viewport, scroll methods update window scroll state and dispatch scroll events, and history state/query updates are observable.",
+      "assertions": [
+        {"stage": "dom", "selector": "#out", "expect": "\"minWidth\":true"},
+        {"stage": "dom", "selector": "#out", "expect": "\"maxWidth\":false"},
+        {"stage": "dom", "selector": "#out", "expect": "\"dark\":false"},
+        {"stage": "dom", "selector": "#out", "expect": "\"scrollY\":120"},
+        {"stage": "dom", "selector": "#out", "expect": "\"pageYOffset\":120"},
+        {"stage": "dom", "selector": "#out", "expect": "\"scrollEvents\":1"},
+        {"stage": "dom", "selector": "#out", "expect": "\"scrollYAfter\":150"},
+        {"stage": "dom", "selector": "#out", "expect": "\"historyState\":2"},
+        {"stage": "dom", "selector": "#out", "expect": "\"historySearch\":\"?page=2\""}
+      ]
     }
   ],
   "live": [

@@ -47,6 +47,8 @@ typedef struct {
     const char *request_method;
     const char *request_data;
     const char *session_file;
+    const char *action_kind;        /* one-shot action replay: click, input, ... */
+    long action_node;               /* node id assigned before the action */
     /* A search request is generated from a provider config in the shell and
        carried here so keys never enter argv or the visible page URL. */
     const char *search_auth_header;

@@ -2163,7 +2163,17 @@ static const char *const HOST_JS[] = {
 "globalThis.requestIdleCallback = callback => setTimeout(() => callback({didTimeout:false, timeRemaining:() => 50}), 1); globalThis.cancelIdleCallback = id => clearTimeout(id); __setWindow('requestIdleCallback', requestIdleCallback); __setWindow('cancelIdleCallback', cancelIdleCallback);",
 "__setWindow('requestAnimationFrame', requestAnimationFrame); __setWindow('fetch', fetch); __setWindow('console', console);",
 "if (typeof requestAnimationFrame !== 'function') globalThis.requestAnimationFrame = callback => setTimeout(callback, 16); __setWindow('requestAnimationFrame', requestAnimationFrame);",
-"__setWindow('scrollTo', () => {}); __setWindow('scrollBy', () => {});",
+"globalThis.__distillScroll = {x:0, y:0};",
+"globalThis.__distillScrollUpdate = function(x, y) { x=Math.max(0, Number(x)||0); y=Math.max(0, Number(y)||0); if(x===__distillScroll.x && y===__distillScroll.y) return; __distillScroll.x=x; __distillScroll.y=y; __dispatch('window','scroll'); };",
+"globalThis.__distillScrollBy = function(x, y) { __distillScrollUpdate(__distillScroll.x + (Number(x)||0), __distillScroll.y + (Number(y)||0)); };",
+"__setWindow('scrollTo', (x, y) => { if (typeof x === 'object' && x) __distillScrollUpdate(x.left ?? __distillScroll.x, x.top ?? __distillScroll.y); else __distillScrollUpdate(x, y); });",
+"__setWindow('scroll', window.scrollTo);",
+"__setWindow('scrollBy', (x, y) => { if (typeof x === 'object' && x) __distillScrollBy(x.left||0, x.top||0); else __distillScrollBy(x, y); });",
+"Object.defineProperty(window, 'scrollX', {get(){ return __distillScroll.x; }, configurable:true});",
+"Object.defineProperty(window, 'scrollY', {get(){ return __distillScroll.y; }, configurable:true});",
+"Object.defineProperty(window, 'pageXOffset', {get(){ return __distillScroll.x; }, configurable:true});",
+"Object.defineProperty(window, 'pageYOffset', {get(){ return __distillScroll.y; }, configurable:true});",
+"if (typeof Element !== 'undefined') { try { Object.defineProperty(Element.prototype, 'scrollTop', {get(){ return (this === document.documentElement || this === document.body) ? __distillScroll.y : 0; }, set(value){ if (this === document.documentElement || this === document.body) __distillScrollUpdate(__distillScroll.x, value); }, configurable:true}); } catch (e) {} }",
 "Object.defineProperty(document, 'addEventListener', {value:(type, callback) => __add('document', type, callback), configurable:true});",
 "Object.defineProperty(document, 'removeEventListener', {value:() => {}, configurable:true});",
 "Object.defineProperty(document, 'dispatchEvent', {value:event => __dispatch('document', event.type), configurable:true});",
@@ -2204,11 +2214,11 @@ static const char *const HOST_JS[] = {
 "globalThis.AbortController = class { constructor() { this.signal=new AbortSignal(); } abort(reason) { if (this.signal.aborted) return; this.signal.aborted=true; this.signal.reason=reason || new Error('The operation was aborted'); this.signal.dispatchEvent({type:'abort', target:this.signal}); } }; __setWindow('AbortSignal', AbortSignal); __setWindow('AbortController', AbortController);",
 "globalThis.CustomEvent = class extends Event { constructor(type, init={}) { super(type, init); this.detail=init.detail; } }; __setWindow('CustomEvent', CustomEvent);",
 "__setWindow('Intl', Intl);",
-"globalThis.matchMedia = q => ({matches: false, media: q, addListener() {}, removeListener() {}, addEventListener() {}, removeEventListener() {}}); __setWindow('matchMedia', matchMedia);",
+"globalThis.matchMedia = function(q) { const query=String(q||''); const vw=Number(window.innerWidth)||1280, vh=Number(window.innerHeight)||1024; const minW=/min-width:\\s*(\\d+(?:\\.\\d+)?)px/i.exec(query); const maxW=/max-width:\\s*(\\d+(?:\\.\\d+)?)px/i.exec(query); const minH=/min-height:\\s*(\\d+(?:\\.\\d+)?)px/i.exec(query); const maxH=/max-height:\\s*(\\d+(?:\\.\\d+)?)px/i.exec(query); let matches=true; if(!minW&&!maxW&&!minH&&!maxH) matches=/all|screen/i.test(query) && !/print/i.test(query); if(minW) matches=matches&&vw>=Number(minW[1]); if(maxW) matches=matches&&vw<=Number(maxW[1]); if(minH) matches=matches&&vh>=Number(minH[1]); if(maxH) matches=matches&&vh<=Number(maxH[1]); if(/prefers-color-scheme:\\s*dark/i.test(query)) matches=false; if(/prefers-color-scheme:\\s*light/i.test(query)) matches=true; return {matches, media:query, onchange:null, addListener() {}, removeListener() {}, addEventListener() {}, removeEventListener() {}}; }; __setWindow('matchMedia', matchMedia);",
 "globalThis.performance = {now: () => Date.now(), mark() {}, measure() {}, getEntries() { return []; }, getEntriesByName() { return []; }, getEntriesByType() { return []; }, clearMarks() {}, clearMeasures() {}}; __setWindow('performance', performance);",
 "globalThis.PerformanceObserver = class { constructor(callback) { this.callback=callback; } observe() {} disconnect() {} takeRecords() { return []; } }; PerformanceObserver.supportedEntryTypes=[]; __setWindow('PerformanceObserver', PerformanceObserver);",
 "globalThis.NodeFilter = {SHOW_ALL:4294967295, SHOW_ELEMENT:1, SHOW_TEXT:4, SHOW_COMMENT:128, FILTER_ACCEPT:1, FILTER_REJECT:2, FILTER_SKIP:3}; __setWindow('NodeFilter', NodeFilter);",
-"globalThis.history = {pushState(s,t,u) { const suffix = String(u); location.search = suffix[0] === '?' ? suffix : ''; location.href = location.href.split('?')[0] + location.search; }, replaceState(s,t,u) { this.pushState(s,t,u); }}; __setWindow('history', history);",
+"globalThis.history = {state:null, pushState(s,t,u) { this.state=s; const suffix=String(u==null?'':u); const at=suffix.indexOf('?'); if(at>=0) location.search=suffix.slice(at); else if(suffix[0]==='?') location.search=suffix; }, replaceState(s,t,u) { this.state=s; const suffix=String(u==null?'':u); const at=suffix.indexOf('?'); if(at>=0) location.search=suffix.slice(at); else if(suffix[0]==='?') location.search=suffix; }, back() {}, forward() {}, go() {}}; __setWindow('history', history);",
 "if (typeof Element !== 'undefined') Element.prototype.getBoundingClientRect = function() { return {x:0,y:0,top:0,left:0,width:800,height:20,right:800,bottom:20}; };",
 "if (typeof Element !== 'undefined') { Object.defineProperty(Element.prototype, 'offsetHeight', {get() { return 20; }}); Object.defineProperty(Element.prototype, 'offsetWidth', {get() { return 800; }}); }",
 "if (document.createRange) { const __createRange=document.createRange.bind(document); document.createRange=() => { const range=__createRange(); range.getBoundingClientRect=() => ({x:0,y:0,top:0,left:0,width:800,height:20,right:800,bottom:20}); range.getClientRects=() => [range.getBoundingClientRect()]; return range; }; }",
@@ -3081,6 +3091,16 @@ static void append_json_block(Engine *engine, JSValueConst block, DBuffer *outpu
         free(alt); free(caption);
     } else if (d_eq(type, "h1")) {
         /* The reader title is already displayed above the block stream. */
+    } else if (d_eq(type, "button")) {
+        const char *prefix = "distill-action:";
+        if (d_starts(href, prefix)) {
+            dbuf_puts(output, "<button class=\"form-submit\" type=\"button\" "
+                              "data-distill-type=\"button\" data-distill-node=\"");
+            append_html_escaped(output, href + strlen(prefix));
+            dbuf_puts(output, "\" data-distill-action=\"click\">");
+            append_html_escaped(output, text);
+            dbuf_puts(output, "</button>");
+        }
     } else if (d_eq(type, "h2") || d_eq(type, "h3")) {
         dbuf_printf(output, "<%s>", type);
         /* A headline that was a link stays one. On a front page this is
@@ -5436,6 +5456,22 @@ static int run_page(const DEngineRequest *request)
     run_stats.cap_hit = engine.cap_hit;
     phase_started = clock_ms();
     report_progress(&engine, PROGRESS_SCRIPTS_END, "extract");
+#ifdef DISTILL_READER
+    if (!engine.challenge && (template_path || request->persistent)) {
+        char *actions = persistent_assign_actions(&engine);
+        free(actions);
+    }
+    if (!engine.challenge && request->action_node > 0 &&
+        request->action_kind && *request->action_kind) {
+        char *error = NULL, *default_action = NULL;
+        if (!persistent_dispatch(&engine, request->action_kind, request->action_node, "",
+                                 &error, &default_action))
+            note("action rejected: %s\n", error ? error : "action failed");
+        free(error);
+        free(default_action);
+        persistent_settle(&engine);
+    }
+#endif
     char *serialized = serialize_document(&engine);
     /* Some challenges write their message from script, so the served HTML
        carries no marker and only the settled DOM does. Detecting it here is

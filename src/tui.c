@@ -596,11 +596,19 @@ static void nav_cancel(void)
     set_status("Stopped");
 }
 
+static bool restore_action_view;
+static int restore_action_scroll;
+static bool restore_action_focus;
+static FocusKind restore_action_kind;
+static size_t restore_action_index;
+
 static void start_navigation(const char *url, const char *method, const char *body,
-                             bool https_guessed, DNavKind kind)
+                             bool https_guessed, DNavKind kind,
+                             const char *action, long action_node)
 {
     DNavOptions options = {.engine = tui.engine, .theme = tui.theme, .zoom = tui.zoom,
-                           .session_file = tui.session_file};
+                           .session_file = tui.session_file, .action = action,
+                           .action_node = action_node};
     char *error = NULL;
     if (!d_nav_start(&tui.nav, &options, url, method, body, https_guessed, kind, &error)) {
         set_status("%s", error);
@@ -616,7 +624,7 @@ static void navigate(const char *url, const char *method, const char *body, bool
         set_status("Blocked: not an address a page can be loaded from");
         return;
     }
-    start_navigation(url, method, body, https_guessed, D_NAV_NEW);
+    start_navigation(url, method, body, https_guessed, D_NAV_NEW, NULL, 0);
 }
 
 static void nav_service(void)
@@ -636,11 +644,24 @@ static void nav_service(void)
             : d_app_history_push(&tui.history, url, template_path, browse_template_path,
                                  tui.theme, tui.zoom, false, dispose_history_page);
         if (ok && show_history_page(d_app_history_current(&tui.history))) {
+            if (restore_action_view) {
+                restore_action_view = false;
+                if (restore_action_focus)
+                    for (size_t i = 0; i < tui.page.focus_count; ++i)
+                        if (tui.page.focusables[i].kind == restore_action_kind &&
+                            tui.page.focusables[i].index == restore_action_index) {
+                            tui.page.focus = (int)i;
+                            break;
+                        }
+                tui.page.scroll = restore_action_scroll;
+                clamp_scroll();
+            }
             if (outcome == D_NAV_CHALLENGE)
                 set_status("This site answered with a bot challenge; Distill shows what it sent and does not solve those");
             else
                 set_status("%s", tui.page.layout->title[0] ? tui.page.layout->title : "Ready");
         } else {
+            restore_action_view = false;
             set_status("The reader page could not be read");
         }
         free(template_path);
@@ -1074,6 +1095,21 @@ static void activate_control(size_t index)
     ReaderLayout *layout = tui.page.layout;
     ReaderLayoutControl *control = &layout->controls[index];
     if (control->disabled) return;
+    if (*control->action_kind && *control->node) {
+        long node = strtol(control->node, NULL, 10);
+        if (node <= 0) { set_status("Invalid action target"); return; }
+        restore_action_view = true;
+        restore_action_scroll = tui.page.scroll;
+        restore_action_focus = tui.page.focus >= 0 &&
+                               (size_t)tui.page.focus < tui.page.focus_count;
+        if (restore_action_focus) {
+            restore_action_kind = tui.page.focusables[tui.page.focus].kind;
+            restore_action_index = tui.page.focusables[tui.page.focus].index;
+        }
+        start_navigation(tui.page.url, NULL, NULL, false, D_NAV_NEW,
+                         control->action_kind, node);
+        return;
+    }
     if (control_type(control, "checkbox")) {
         tui.page.checked[index] = !tui.page.checked[index];
         paint(index);
@@ -1897,7 +1933,7 @@ static void scroll_table(int direction)
 static void reload(void)
 {
     const DAppPage *page = d_app_history_current(&tui.history);
-    if (page) start_navigation(page->url, NULL, NULL, false, D_NAV_RELOAD);
+    if (page) start_navigation(page->url, NULL, NULL, false, D_NAV_RELOAD, NULL, 0);
 }
 
 static void search_engine_next(void)

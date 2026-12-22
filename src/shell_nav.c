@@ -111,6 +111,11 @@ bool d_nav_start(DShellNav *nav, const DNavOptions *options, const char *url,
     d_request_file_add(&request, "progress", NULL);
     if (https_guessed) d_request_file_add(&request, "https-optional", NULL);
     if (method && *method) d_request_file_add(&request, "request-method", method);
+    if (options->action && *options->action && options->action_node > 0) {
+        d_request_file_add(&request, "action", options->action);
+        snprintf(number, sizeof(number), "%ld", options->action_node);
+        d_request_file_add(&request, "node-id", number);
+    }
     if (body_path) d_request_file_add(&request, "request-data-file", body_path);
     if (options->session_file) d_request_file_add(&request, "session-file", options->session_file);
     d_request_file_add(&request, "script-cap-ms", "5000");

@@ -59,7 +59,8 @@ typedef struct {
 typedef struct {
     bool in_form;
     unsigned form_index;
-    char *action, *method, *enctype, *tag, *type, *id, *name, *value, *placeholder, *caption, *options;
+    char *action, *method, *enctype, *node, *action_kind;
+    char *tag, *type, *id, *name, *value, *placeholder, *caption, *options;
     bool checked, disabled, required;
     int row, column, width;
 } ReaderLayoutControl;
