@@ -1808,54 +1808,245 @@ static void append_image_block(DBuffer *out, ImageReferences *images, lxb_dom_no
     }
 }
 
-/* The page-level block list is grouped by tag, which is harmless for a stream
-   of headlines but would separate this item's headline from its paragraphs.
-   Walk the subtree in document order instead, and stop at the first block
-   element on each branch so that a list item containing a paragraph is one
-   block rather than the same words twice. Returns the characters emitted. */
+/* One traversal for both block lists. It walks visible nodes in document
+   order, stops at the first block element on each branch so nested blocks do
+   not repeat their parent's words, and emits text runs from generic
+   containers such as a product row made of spans. Images are optional: the
+   promoted main-content list places them inline, while the page-level list
+   leaves them to the media extractor. */
+typedef struct {
+    DBuffer text;
+    char *href;
+    lxb_dom_node_t *node;
+} BlockInlineRun;
+
+typedef struct {
+    Engine *engine;
+    lxb_dom_node_t *root;
+    ImageReferences *images;
+    size_t *rejected;
+    DBuffer *out;
+    bool first;
+    const MainContent *main_item;
+    bool include_main_flag;
+    bool images_only;
+    size_t chars;
+} BlockWalk;
+
+static bool block_skip_subtree(const char *tag)
+{
+    static const char *const tags[] = {
+        "script", "style", "noscript", "template", "head", "title", "meta", "link",
+        "base", "nav", "footer", "aside", "form", "table", "select", "option",
+        "optgroup", "textarea", "input", "button", "svg", "canvas", "iframe",
+        "video", "audio", "object", "embed", "source", "track", "map", "area",
+        "datalist", "output", "progress", "meter"
+    };
+    for (size_t i = 0; i < sizeof(tags) / sizeof(tags[0]); ++i)
+        if (d_eq(tag, tags[i])) return true;
+    return false;
+}
+
+static bool block_container_tag(const char *tag)
+{
+    static const char *const tags[] = {
+        "html", "body", "div", "section", "article", "main", "header", "footer",
+        "nav", "aside", "ul", "ol", "dl", "li", "figure", "details", "summary",
+        "fieldset", "legend", "dialog"
+    };
+    for (size_t i = 0; i < sizeof(tags) / sizeof(tags[0]); ++i)
+        if (d_eq(tag, tags[i])) return true;
+    return false;
+}
+
+static char *compact_block_run(const char *raw)
+{
+    DBuffer out; dbuf_init(&out);
+    bool space = false;
+    size_t length = strlen(raw ? raw : "");
+    for (size_t i = 0; i < length;) {
+        size_t whitespace = 0;
+        const unsigned char *current = (const unsigned char *)raw + i;
+        if (d_isspace((char)*current)) whitespace = 1;
+        else if (i + 1 < length && current[0] == 0xc2 && current[1] == 0xa0) whitespace = 2;
+        else if (i + 2 < length && current[0] == 0xe2 && current[1] == 0x80 &&
+                 ((current[2] >= 0x80 && current[2] <= 0x8a) || current[2] == 0xaf)) whitespace = 3;
+        else if (i + 2 < length && current[0] == 0xe3 && current[1] == 0x80 && current[2] == 0x80) whitespace = 3;
+        if (whitespace) { if (out.length) space = true; i += whitespace; continue; }
+        if (space && out.length) dbuf_puts(&out, " ");
+        space = false;
+        dbuf_append(&out, raw + i, 1);
+        ++i;
+    }
+    return dbuf_take(&out);
+}
+
+static void block_walk_emit(BlockWalk *walk, const char *type, const char *text,
+                            const char *href, lxb_dom_node_t *node)
+{
+    if (!text || !*text) return;
+    if (!walk->first) dbuf_puts(walk->out, ",");
+    walk->first = false;
+    char *qt = json_quote(type), *qx = json_quote(text), *qh = json_quote(href ? href : "");
+    if (walk->include_main_flag) {
+        dbuf_printf(walk->out, "{\"type\":%s,\"text\":%s,\"href\":%s,\"main\":%s}",
+                    qt, qx, qh,
+                    main_content_holds(walk->main_item, node) ? "true" : "false");
+    } else {
+        dbuf_printf(walk->out, "{\"type\":%s,\"text\":%s,\"href\":%s}", qt, qx, qh);
+    }
+    walk->chars += strlen(text);
+    free(qt); free(qx); free(qh);
+}
+
+static void block_walk_flush(BlockWalk *walk, BlockInlineRun *run)
+{
+    if (!run) return;
+    if (!run->text.length) {
+        free(run->href);
+        run->href = NULL;
+        run->node = NULL;
+        return;
+    }
+    char *text = compact_block_run(run->text.data ? run->text.data : "");
+    char *href = run->href;
+    lxb_dom_node_t *node = run->node;
+    run->href = NULL;
+    run->node = NULL;
+    dbuf_free(&run->text);
+    dbuf_init(&run->text);
+    if (*text) block_walk_emit(walk, "p", text, href ? href : "", node);
+    free(text);
+    free(href);
+}
+
+static void block_walk_append_text(BlockInlineRun *run, lxb_dom_node_t *node,
+                                   const char *text)
+{
+    if (!text || !*text) return;
+    if (!run->node) run->node = node;
+    dbuf_puts(&run->text, text);
+}
+
+static void block_walk_note_href(BlockWalk *walk, BlockInlineRun *run,
+                                 lxb_dom_node_t *node)
+{
+    if (run->href && *run->href) return;
+    char *raw = attr_value(lxb_dom_interface_element(node), "href");
+    char *url = safe_uri(walk->engine, raw, walk->rejected);
+    free(raw);
+    if (*url) { free(run->href); run->href = url; }
+    else free(url);
+}
+
+static void block_walk_node(BlockWalk *walk, lxb_dom_node_t *node, bool at_item_root,
+                            BlockInlineRun *run)
+{
+    if (!node) return;
+    if (!is_element(node)) {
+        if (node->type == LXB_DOM_NODE_TYPE_TEXT) {
+            if (!walk->images_only) {
+                char *text = node_text(node);
+                block_walk_append_text(run, node, text);
+                free(text);
+            }
+            return;
+        }
+        for (lxb_dom_node_t *child = node->first_child; child; child = child->next)
+            block_walk_node(walk, child, false, run);
+        return;
+    }
+    if (hidden_node(walk->root, node)) return;
+    if (node->local_name == LXB_TAG_IMG) {
+        if (walk->images) {
+            block_walk_flush(walk, run);
+            append_image_block(walk->out, walk->images, node, &walk->first);
+        }
+        return;
+    }
+    if (node->local_name == LXB_TAG_FIGCAPTION) return;
+    char *tag = node_tag(node);
+    if (block_skip_subtree(tag)) {
+        bool inline_control = d_eq(tag, "input") || d_eq(tag, "textarea") ||
+                              d_eq(tag, "select") || d_eq(tag, "option") ||
+                              d_eq(tag, "optgroup") || d_eq(tag, "datalist") ||
+                              d_eq(tag, "output") || d_eq(tag, "progress") ||
+                              d_eq(tag, "meter") || d_eq(tag, "source") ||
+                              d_eq(tag, "track") || d_eq(tag, "map") ||
+                              d_eq(tag, "area");
+        if (!inline_control) block_walk_flush(walk, run);
+        free(tag);
+        return;
+    }
+    if (walk->images_only) {
+        for (lxb_dom_node_t *child = node->first_child; child; child = child->next)
+            block_walk_node(walk, child, false, run);
+        free(tag);
+        return;
+    }
+    /* An entry wrapper can itself be a <li>. Do not collapse that wrapper
+       into one reader-list-item; its heading and paragraphs are the readable
+       blocks the promoted item is meant to preserve. */
+    bool entry_list_wrapper = at_item_root && d_eq(tag, "li");
+    if (block_tag(tag) && !entry_list_wrapper) {
+        block_walk_flush(walk, run);
+        char *text = compact_text(node);
+        if (*text) {
+            char *href = block_href(walk->engine, walk->root, node, walk->rejected);
+            block_walk_emit(walk, tag, text, href, node);
+            free(href);
+        }
+        free(text);
+        if (walk->images && walk->images->length) {
+            BlockWalk images_walk = *walk;
+            images_walk.images_only = true;
+            BlockInlineRun unused = {0};
+            dbuf_init(&unused.text);
+            for (lxb_dom_node_t *child = node->first_child; child; child = child->next)
+                block_walk_node(&images_walk, child, false, &unused);
+            walk->first = images_walk.first;
+            dbuf_free(&unused.text);
+            free(unused.href);
+        }
+        free(tag);
+        return;
+    }
+    if (block_container_tag(tag) || entry_list_wrapper) {
+        for (lxb_dom_node_t *child = node->first_child; child; child = child->next)
+            block_walk_node(walk, child, false, run);
+        block_walk_flush(walk, run);
+        free(tag);
+        return;
+    }
+    if (d_eq(tag, "a")) block_walk_note_href(walk, run, node);
+    if (d_eq(tag, "br")) {
+        if (run->text.length) dbuf_puts(&run->text, " ");
+        free(tag);
+        return;
+    }
+    for (lxb_dom_node_t *child = node->first_child; child; child = child->next)
+        block_walk_node(walk, child, false, run);
+    free(tag);
+}
+
+/* Returns the characters emitted. */
 static size_t append_main_blocks(Engine *engine, DBuffer *out, lxb_dom_node_t *root,
                                  lxb_dom_node_t *node, ImageReferences *images,
                                  size_t *rejected, bool *first, bool at_item_root,
                                  bool images_only)
 {
-    if (!node) return 0;
-    if (is_element(node)) {
-        if (hidden_node(root, node)) return 0;
-        if (node->local_name == LXB_TAG_IMG) {
-            append_image_block(out, images, node, first);
-            return 0;
-        }
-        if (node->local_name == LXB_TAG_FIGCAPTION) return 0;
-        char *tag = node_tag(node);
-        /* An entry wrapper can itself be a <li>. Do not collapse that wrapper
-           into one reader-list-item; its heading and paragraphs are the
-           readable blocks the promoted item is meant to preserve. */
-        bool entry_list_wrapper = at_item_root && d_eq(tag, "li");
-        if (!images_only && block_tag(tag) && !entry_list_wrapper) {
-            size_t chars = 0;
-            char *text = compact_text(node);
-            if (*text) {
-                char *href = block_href(engine, root, node, rejected);
-                if (!*first) dbuf_puts(out, ",");
-                *first = false;
-                char *qt = json_quote(tag), *qx = json_quote(text), *qh = json_quote(href);
-                dbuf_printf(out, "{\"type\":%s,\"text\":%s,\"href\":%s}", qt, qx, qh);
-                free(qt); free(qx); free(qh); free(href);
-                chars = strlen(text);
-            }
-            free(text); free(tag);
-            if (images->length)
-                for (lxb_dom_node_t *child = node->first_child; child; child = child->next)
-                    append_main_blocks(engine, out, root, child, images, rejected, first, false, true);
-            return chars;
-        }
-        free(tag);
-    }
-    size_t chars = 0;
-    for (lxb_dom_node_t *child = node->first_child; child; child = child->next)
-        chars += append_main_blocks(engine, out, root, child, images, rejected, first, false,
-                                    images_only);
-    return chars;
+    BlockWalk walk = {
+        .engine = engine, .root = root, .images = images, .rejected = rejected,
+        .out = out, .first = *first, .images_only = images_only
+    };
+    BlockInlineRun run = {0};
+    dbuf_init(&run.text);
+    block_walk_node(&walk, node, at_item_root, &run);
+    block_walk_flush(&walk, &run);
+    dbuf_free(&run.text);
+    free(run.href);
+    *first = walk.first;
+    return walk.chars;
 }
 
 /* Enough text that the located region is worth promoting. A selector that
@@ -1889,25 +2080,18 @@ static bool main_content_is_a_minority(lxb_dom_node_t *root, const MainContent *
 static void append_blocks(Engine *engine, DBuffer *out, lxb_dom_node_t *root,
                           const MainContent *item, size_t *rejected)
 {
-    bool first = true; dbuf_puts(out, "[");
-    for (size_t t = 0; t < sizeof(kBlockTags) / sizeof(kBlockTags[0]); ++t) {
-        NodeVec nodes = find_selector(root, kBlockTags[t]);
-        for (size_t i = 0; i < nodes.length; ++i) {
-            if (hidden_node(root, nodes.items[i])) continue;
-            char *text = compact_text(nodes.items[i]); if (!*text) { free(text); continue; }
-            char *href = block_href(engine, root, nodes.items[i], rejected);
-            if (!first) dbuf_puts(out, ","); first = false;
-            char *qt = json_quote(kBlockTags[t]), *qx = json_quote(text), *qh = json_quote(href);
-            /* The page list stays complete -- the shell walks it for keyboard
-               navigation -- so a block that was promoted is marked rather than
-               removed, and the reader is what decides not to show it twice. */
-            dbuf_printf(out, "{\"type\":%s,\"text\":%s,\"href\":%s,\"main\":%s}", qt, qx, qh,
-                        main_content_holds(item, nodes.items[i]) ? "true" : "false");
-            free(qt); free(qx); free(qh); free(text); free(href);
-        }
-        free(nodes.items);
-    }
+    BlockWalk walk = {
+        .engine = engine, .root = root, .rejected = rejected, .out = out,
+        .first = true, .main_item = item, .include_main_flag = true
+    };
+    BlockInlineRun run = {0};
+    dbuf_init(&run.text);
+    dbuf_puts(out, "[");
+    block_walk_node(&walk, root, false, &run);
+    block_walk_flush(&walk, &run);
     dbuf_puts(out, "]");
+    dbuf_free(&run.text);
+    free(run.href);
 }
 
 /* The document's own title. Readability supplies one when it runs, but it

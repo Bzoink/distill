@@ -1,0 +1,19 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Catalogue</title>
+<!--
+  A catalogue row made from generic containers. The product and price live in
+  spans, the standalone button is outside any form, and the next-page link is
+  outside a text block. The reader must keep the product and price together in
+  document order and keep the next page reachable.
+-->
+<main>
+  <h1>Catalogue</h1>
+  <div><span>Product A</span> <span>99 SEK</span></div>
+  <button id="load">More items</button>
+  <a href="/next">Next page</a>
+</main>
+<script>
+  document.getElementById("load").onclick = () =>
+    document.querySelector("main").insertAdjacentHTML("beforeend", "<p>Product B</p>")
+</script>

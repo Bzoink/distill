@@ -1615,6 +1615,42 @@
         {"stage": "markdown", "expect": "images/shore.png)\n\nA flock gathering at high tide."},
         {"stage": "markdown", "expect_absent": ["[](", "/catalog"]}
       ]
+    },
+    {
+      "id": "50-catalogue-order",
+      "path": "50-catalogue-order.html",
+      "gate": true,
+      "plan_section": "Extraction breadth, generic containers and links",
+      "exercises": ["document-order", "generic-container", "standalone-link"],
+      "why": "A catalogue row made of spans must keep its product and price together in document order, and a standalone next-page link must remain reachable from the reader.",
+      "assertions": [
+        {"stage": "extract", "path": "blocks", "expect_order": ["Catalogue", "Product A 99 SEK", "Next page"]},
+        {"stage": "extract", "path": "blocks", "expect_count": [{"text": "Product A", "count": 1}, {"text": "99 SEK", "count": 1}]},
+        {"stage": "extract", "path": "blocks[1].type", "expect": "p"},
+        {"stage": "extract", "path": "blocks[2].href", "expect": "/next"},
+        {"stage": "template", "expect_order": ["Product A 99 SEK", "Next page"]},
+        {"stage": "template", "expect": "href=\"http://127.0.0.1"},
+        {"stage": "cells", "columns": 80, "expect_order": ["Catalogue", "Product A 99 SEK", "Next page"]},
+        {"stage": "markdown", "expect_order": ["Product A 99 SEK", "Next page"]}
+      ]
+    },
+    {
+      "id": "51-manual-order",
+      "path": "51-manual-order.html",
+      "gate": true,
+      "plan_section": "Extraction breadth, documentation order and forms",
+      "exercises": ["document-order", "documentation-form", "inline-links"],
+      "why": "Documentation steps must stay with their instructions and code, and the documentation template branch must expose the page's search form.",
+      "assertions": [
+        {"stage": "extract", "path": "blocks", "expect_order": ["Step 1", "Do this first", "one()", "Step 2", "Do this next", "two()"]},
+        {"stage": "extract", "path": "forms[0].action", "expect": "/search"},
+        {"stage": "extract", "path": "forms[0].fields", "expect": "q"},
+        {"stage": "template", "expect_order": ["Step 1", "Do this first", "one()", "Step 2", "Do this next", "two()"]},
+        {"stage": "template", "expect": ">Search</button>"},
+        {"stage": "cells", "columns": 80, "expect_order": ["Step 1", "Do this first", "one()", "Step 2", "Do this next", "two()"]},
+        {"stage": "cells", "columns": 80, "expect": "[ Search ]"},
+        {"stage": "markdown", "expect_order": ["Step 1", "Do this first", "one()", "Step 2", "Do this next", "two()"]}
+      ]
     }
   ],
   "live": [

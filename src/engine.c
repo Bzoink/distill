@@ -3935,8 +3935,10 @@ static char *reader_template(Engine *engine, const char *json, const char *theme
             append_json_blocks(engine, embedded_blocks, &output, false);
             dbuf_puts(&output, "</section>");
         }
+        append_json_forms(engine, forms, &output);
     } else if (d_eq(shape_kind, "docs")) {
         append_json_blocks(engine, blocks, &output, main_found);
+        append_json_forms(engine, forms, &output);
     } else if (d_eq(shape_kind, "table")) {
         append_json_table(engine, tables, &output);
     } else if (d_eq(shape_kind, "search-results")) {

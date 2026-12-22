@@ -980,13 +980,37 @@ def check_process_budgets(page, stats):
 
 
 def check_substrings(a, text, label):
-    """Shared expect / expect_absent checking over one blob of text."""
+    """Shared expect / expect_order / expect_absent checking over one blob."""
     results, failed = [], 0
     if "expect" in a:
         want = a["expect"]
         ok = want in text
         results.append(("pass" if ok else "fail", f'{label} \u2283 "{want}"',
                         "" if ok else f"got {len(text)} chars"))
+        failed += 0 if ok else 1
+    if "expect_order" in a:
+        wants = a["expect_order"]
+        pos = 0
+        missing = None
+        for want in wants:
+            at = text.find(want, pos)
+            if at < 0:
+                missing = want
+                break
+            pos = at + len(want)
+        ok = missing is None
+        shown = " \u2192 ".join(f'"{want}"' for want in wants)
+        results.append(("pass" if ok else "fail", f"{label} in order: {shown}",
+                        "" if ok else f"missing or out of order: {missing!r}"))
+        failed += 0 if ok else 1
+    for item in a.get("expect_count", []):
+        want = item["text"]
+        actual = text.count(want)
+        expected = item["count"]
+        ok = actual == expected
+        results.append(("pass" if ok else "fail",
+                        f'{label} has {expected} \u00d7 "{want}"',
+                        "" if ok else f"got {actual}"))
         failed += 0 if ok else 1
     for bad in a.get("expect_absent", []):
         ok = bad not in text
@@ -1037,19 +1061,9 @@ def check_page(page, html=None, baseline=False, extraction=None, template=None,
                 results.append(("fail", f'extract path {a.get("path")!r} not found', ""))
                 failed += 1
                 continue
-            if "expect" in a:
-                want = a["expect"]
-                ok = want in text
-                results.append(("pass" if ok else "fail",
-                                f'extract {a.get("path", "$")} ⊃ "{want}"',
-                                "" if ok else f"got: {text[:240]}"))
-                failed += 0 if ok else 1
-            for bad in a.get("expect_absent", []):
-                ok = bad not in text
-                results.append(("pass" if ok else "fail",
-                                f'extract {a.get("path", "$")} ⊅ "{bad}"',
-                                "" if ok else f"got: {text[:240]}"))
-                failed += 0 if ok else 1
+            more, bad = check_substrings(a, text, f'extract {a.get("path", "$")}')
+            results.extend(more)
+            failed += bad
             continue
         if stage != "dom":
             results.append(("pending", "unknown assertion stage", ""))
