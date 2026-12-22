@@ -4,12 +4,29 @@
 <main>
   <h1>Persistent page</h1>
   <p id="items">Product A</p>
+  <label>Name <input id="name" name="name" aria-label="Name" value="before"></label>
   <button id="load">More items</button>
+  <button id="disabled" disabled>Disabled action</button>
+  <form id="handled" action="/handled">
+    <button id="submit" type="submit">Submit</button>
+  </form>
+  <form id="plain" action="/plain">
+    <button id="plain-submit" type="submit">Plain submit</button>
+  </form>
+  <p id="submit-state">idle</p>
 </main>
 <script>
+  document.getElementById("name").addEventListener("input", () => {
+    document.getElementById("items").textContent =
+      "Product " + document.getElementById("name").value;
+  });
   document.getElementById("load").onclick = () => {
     if (document.getElementById("product-b")) return;
     document.getElementById("items").insertAdjacentHTML("afterend",
       '<p id="product-b">Product B</p>');
   };
+  document.getElementById("submit").addEventListener("click", event => {
+    event.preventDefault();
+    document.getElementById("submit-state").textContent = "handled";
+  });
 </script>

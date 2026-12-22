@@ -509,11 +509,14 @@ def check_persistent(engine, port, cap_ms, timeout_s):
     template = os.path.join(scratch, "reader.html")
     browse = os.path.join(scratch, "browse.html")
     url = f"http://127.0.0.1:{port}/63-persistent.html"
-    commands = ("CLICK 0 1\n"
-                "CLICK 1 1\n"
-                "SNAPSHOT\n"
-                "CLICK 0 1\n"
-                "CLICK 2 999\n"
+    commands = ("CLICK 0 2\n"
+                "CLICK 1 2\n"
+                "INPUT 2 1 changed\n"
+                "CLICK 3 3\n"
+                "CLICK 3 4\n"
+                "CLICK 4 5\n"
+                "CLICK 0 2\n"
+                "CLICK 5 999\n"
                 "CLOSE\n")
     cmd = [engine, "--url", url, "--template", template, "--browse-template", browse,
            "--persistent", "--script-cap-ms", str(cap_ms)]
@@ -529,8 +532,8 @@ def check_persistent(engine, port, cap_ms, timeout_s):
                 replies.append(json.loads(line))
             except json.JSONDecodeError:
                 failures.append(f"persistent engine wrote a non-JSON line: {line[:120]}")
-        if len(replies) != 7:
-            failures.append(f"expected 7 session replies, got {len(replies)}")
+        if len(replies) != 10:
+            failures.append(f"expected 10 session replies, got {len(replies)}")
         else:
             if not replies[0].get("ok") or replies[0].get("generation") != 0:
                 failures.append(f"ready reply was not generation 0: {replies[0]}")
@@ -538,22 +541,38 @@ def check_persistent(engine, port, cap_ms, timeout_s):
                 failures.append(f"first click did not advance to generation 1: {replies[1]}")
             if not replies[2].get("ok") or replies[2].get("generation") != 2:
                 failures.append(f"second click did not advance to generation 2: {replies[2]}")
-            if not replies[3].get("ok") or replies[3].get("generation") != 2:
-                failures.append(f"snapshot changed generation: {replies[3]}")
-            if replies[4].get("ok") or replies[4].get("error") != "stale generation":
-                failures.append(f"stale generation was accepted: {replies[4]}")
-            if replies[5].get("ok") or replies[5].get("error") != "stale target":
-                failures.append(f"stale target was accepted: {replies[5]}")
-            if not replies[6].get("ok") or replies[6].get("event") != "closed":
-                failures.append(f"close reply was not acknowledged: {replies[6]}")
+            if not replies[3].get("ok") or replies[3].get("generation") != 3:
+                failures.append(f"input did not advance to generation 3: {replies[3]}")
+            if replies[3].get("focus") != 1:
+                failures.append(f"input focus was not preserved: {replies[3]}")
+            if replies[4].get("ok") or replies[4].get("error") != "disabled target":
+                failures.append(f"disabled control was activated: {replies[4]}")
+            if not replies[5].get("ok") or replies[5].get("generation") != 4:
+                failures.append(f"prevented submit did not advance to generation 4: {replies[5]}")
+            if replies[5].get("default_action") == "submit":
+                failures.append(f"prevented submit still reported a default action: {replies[5]}")
+            if not replies[6].get("ok") or replies[6].get("generation") != 5:
+                failures.append(f"plain submit did not advance to generation 5: {replies[6]}")
+            if replies[6].get("default_action") != "submit":
+                failures.append(f"plain submit did not report its default action: {replies[6]}")
+            if replies[7].get("ok") or replies[7].get("error") != "stale generation":
+                failures.append(f"stale generation was accepted: {replies[7]}")
+            if replies[8].get("ok") or replies[8].get("error") != "stale target":
+                failures.append(f"stale target was accepted: {replies[8]}")
+            if not replies[9].get("ok") or replies[9].get("event") != "closed":
+                failures.append(f"close reply was not acknowledged: {replies[9]}")
         for path, label in ((template, "reader"), (browse, "browse")):
             try:
                 html = open(path, encoding="utf-8").read()
             except OSError:
                 failures.append(f"{label} template was not written")
                 continue
-            if "Product B" not in html:
-                failures.append(f"{label} template did not receive the live DOM update")
+            if html.count("Product B") != 1:
+                failures.append(f"{label} template did not receive Product B exactly once")
+            if "Product changed" not in html:
+                failures.append(f"{label} template did not receive the input update")
+            if "handled" not in html:
+                failures.append(f"{label} template did not receive the submit handler state")
     except subprocess.TimeoutExpired:
         failures.append(f"persistent engine timed out after {timeout_s}s")
     finally:

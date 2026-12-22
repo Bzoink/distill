@@ -4847,11 +4847,15 @@ static char *persistent_quote(const char *text)
     return dbuf_take(&out);
 }
 
-static void persistent_reply_ok(int generation, const char *actions)
+static void persistent_reply_ok(int generation, const char *actions, long focus,
+                                const char *default_action)
 {
-    printf("{\"ok\":true,\"generation\":%d,\"actions\":%s}\n",
-           generation, actions ? actions : "[]");
+    char *quoted_action = default_action ? persistent_quote(default_action) : NULL;
+    printf("{\"ok\":true,\"generation\":%d,\"focus\":%ld,\"actions\":%s,\"default_action\":%s}\n",
+           generation, focus, actions ? actions : "[]",
+           quoted_action ? quoted_action : "null");
     fflush(stdout);
+    free(quoted_action);
 }
 
 static void persistent_reply_error(const char *message)
@@ -4860,6 +4864,24 @@ static void persistent_reply_error(const char *message)
     printf("{\"ok\":false,\"error\":%s}\n", quoted);
     fflush(stdout);
     free(quoted);
+}
+
+static long persistent_focus_id(Engine *engine)
+{
+    const char *source =
+        "(function(){var id=globalThis.__distillFocusId;"
+        "if(!id)return -1;"
+        "return document.querySelector('[data-distill-node=\"'+id+'\"]')?Number(id):-1;})()";
+    JSValue value = JS_Eval(engine->context, source, strlen(source),
+                            "distill-session-focus.js", JS_EVAL_TYPE_GLOBAL);
+    if (JS_IsException(value)) {
+        JS_FreeValue(engine->context, JS_GetException(engine->context));
+        return -1;
+    }
+    int32_t focus = -1;
+    JS_ToInt32(engine->context, &focus, value);
+    JS_FreeValue(engine->context, value);
+    return focus;
 }
 
 static char *persistent_assign_actions(Engine *engine)
@@ -4892,28 +4914,54 @@ static char *persistent_assign_actions(Engine *engine)
 }
 
 static bool persistent_dispatch(Engine *engine, const char *kind, long id,
-                                const char *value, char **error)
+                                const char *value, char **error, char **default_action)
 {
     *error = NULL;
+    *default_action = NULL;
     DBuffer source;
     dbuf_init(&source);
-    if (d_eq(kind, "CLICK")) {
+    if (d_eq(kind, "CLICK") || d_eq(kind, "EXPAND")) {
         dbuf_printf(&source,
             "(function(){var n=document.querySelector('[data-distill-node=\"%ld\"]');"
             "if(!n)return 'missing';"
-            "if(typeof n.click==='function'){n.click();}"
-            "else{n.dispatchEvent(new Event('click',{bubbles:true,cancelable:true}));}"
-            "return 'ok';})()", id);
+            "if(n.disabled||n.getAttribute('aria-disabled')==='true')return 'disabled';"
+            "globalThis.__distillFocusId=%ld;"
+            "var ev=new Event('click',{bubbles:true,cancelable:true});"
+            "var allowed=n.dispatchEvent(ev);"
+            "if(!allowed)return 'prevented';"
+            "var tag=(n.tagName||'').toLowerCase();"
+            "var type=(n.getAttribute('type')||'').toLowerCase();"
+            "var form=n.form||(n.closest?n.closest('form'):null);"
+            "if(form&&((tag==='button'&&(type==='submit'||type===''))||"
+            "(tag==='input'&&type==='submit')))return 'submit';"
+            "return 'ok';})()", id, id);
     } else if (d_eq(kind, "INPUT") || d_eq(kind, "CHANGE")) {
         char *quoted = persistent_quote(value ? value : "");
         dbuf_printf(&source,
             "(function(){var n=document.querySelector('[data-distill-node=\"%ld\"]');"
-            "if(!n)return 'missing';n.value=%s;n.setAttribute('value',%s);"
+            "if(!n)return 'missing';"
+            "if(n.disabled||n.getAttribute('aria-disabled')==='true')return 'disabled';"
+            "globalThis.__distillFocusId=%ld;"
+            "n.value=%s;n.setAttribute('value',%s);"
             "if(typeof n.dispatchEvent==='function'){"
             "n.dispatchEvent(new Event('input',{bubbles:true}));"
             "n.dispatchEvent(new Event('change',{bubbles:true}));}"
-            "return 'ok';})()", id, quoted, quoted);
+            "return 'ok';})()", id, id, quoted, quoted);
         free(quoted);
+    } else if (d_eq(kind, "SUBMIT")) {
+        dbuf_printf(&source,
+            "(function(){var n=document.querySelector('[data-distill-node=\"%ld\"]');"
+            "if(!n)return 'missing';"
+            "if(n.disabled||n.getAttribute('aria-disabled')==='true')return 'disabled';"
+            "globalThis.__distillFocusId=%ld;"
+            "var tag=(n.tagName||'').toLowerCase();"
+            "var form=tag==='form'?n:(n.form||(n.closest?n.closest('form'):null));"
+            "if(!form)return 'missing';"
+            "var ev=new Event('submit',{bubbles:true,cancelable:true});"
+            "return form.dispatchEvent(ev)?'submit':'prevented';})()", id, id);
+    } else if (d_eq(kind, "SCROLL")) {
+        dbuf_puts(&source,
+            "(function(){window.dispatchEvent(new Event('scroll',{bubbles:false}));return 'ok';})()");
     } else {
         *error = d_strdup("unsupported action");
         return false;
@@ -4929,8 +4977,13 @@ static bool persistent_dispatch(Engine *engine, const char *kind, long id,
     }
     char *out = js_string(engine->context, result);
     JS_FreeValue(engine->context, result);
-    bool ok = d_eq(out, "ok");
-    if (!ok) *error = d_strdup(d_eq(out, "missing") ? "stale target" : "action failed");
+    bool ok = d_eq(out, "ok") || d_eq(out, "prevented") || d_eq(out, "submit");
+    if (ok && d_eq(out, "submit")) *default_action = d_strdup("submit");
+    if (!ok) {
+        if (d_eq(out, "missing")) *error = d_strdup("stale target");
+        else if (d_eq(out, "disabled")) *error = d_strdup("disabled target");
+        else *error = d_strdup("action failed");
+    }
     free(out);
     return ok;
 }
@@ -4983,7 +5036,7 @@ static bool persistent_write_templates(Engine *engine, const char *json,
 static bool persistent_refresh(Engine *engine, const char *initial_html,
                                const char *template_path, const char *browse_template_path,
                                const char *theme, bool native_forms, int zoom, bool browse,
-                               int generation)
+                               int generation, const char *default_action)
 {
     char *json = persistent_extract(engine, initial_html);
     bool ok = json && *json && persistent_write_templates(engine, json, template_path,
@@ -4995,7 +5048,7 @@ static bool persistent_refresh(Engine *engine, const char *initial_html,
         return false;
     }
     char *actions = persistent_assign_actions(engine);
-    persistent_reply_ok(generation, actions);
+    persistent_reply_ok(generation, actions, persistent_focus_id(engine), default_action);
     free(actions);
     return true;
 }
@@ -5006,7 +5059,7 @@ static void persistent_session(Engine *engine, const char *initial_html,
 {
     int generation = 0;
     char *actions = persistent_assign_actions(engine);
-    persistent_reply_ok(generation, actions);
+    persistent_reply_ok(generation, actions, -1, NULL);
     free(actions);
     char line[4096];
     while (fgets(line, sizeof(line), stdin)) {
@@ -5021,10 +5074,25 @@ static void persistent_session(Engine *engine, const char *initial_html,
         }
         if (d_eq(command, "SNAPSHOT")) {
             persistent_refresh(engine, initial_html, template_path, browse_template_path,
-                               theme, native_forms, zoom, browse, generation);
+                               theme, native_forms, zoom, browse, generation, NULL);
             continue;
         }
-        if (!d_eq(command, "CLICK") && !d_eq(command, "INPUT") && !d_eq(command, "CHANGE")) {
+        if (d_eq(command, "SCROLL")) {
+            char *error = NULL, *default_action = NULL;
+            if (!persistent_dispatch(engine, command, 0, "", &error, &default_action)) {
+                persistent_reply_error(error ? error : "action failed");
+                free(error);
+                continue;
+            }
+            persistent_settle(engine);
+            ++generation;
+            persistent_refresh(engine, initial_html, template_path, browse_template_path,
+                               theme, native_forms, zoom, browse, generation, default_action);
+            free(default_action);
+            continue;
+        }
+        if (!d_eq(command, "CLICK") && !d_eq(command, "INPUT") &&
+            !d_eq(command, "CHANGE") && !d_eq(command, "EXPAND") && !d_eq(command, "SUBMIT")) {
             persistent_reply_error("unsupported command");
             continue;
         }
@@ -5042,8 +5110,8 @@ static void persistent_session(Engine *engine, const char *initial_html,
         }
         const char *value = save ? save : "";
         while (*value == ' ' || *value == '\t') ++value;
-        char *error = NULL;
-        if (!persistent_dispatch(engine, command, target, value, &error)) {
+        char *error = NULL, *default_action = NULL;
+        if (!persistent_dispatch(engine, command, target, value, &error, &default_action)) {
             persistent_reply_error(error ? error : "action failed");
             free(error);
             continue;
@@ -5051,7 +5119,8 @@ static void persistent_session(Engine *engine, const char *initial_html,
         persistent_settle(engine);
         ++generation;
         persistent_refresh(engine, initial_html, template_path, browse_template_path,
-                           theme, native_forms, zoom, browse, generation);
+                           theme, native_forms, zoom, browse, generation, default_action);
+        free(default_action);
     }
 }
 #endif
