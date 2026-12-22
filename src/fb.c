@@ -2734,7 +2734,7 @@ static char *state_line(void)
     }
     dbuf_printf(&out, ",\"editing\":%s,\"prompt\":", fb.editing ? "true" : "false");
     if (fb.prompt) {
-        static const char *const kinds[] = {"", "address", "save-as", "export-html", "export-markdown"};
+        static const char *const kinds[] = {"", "address", "find", "save-as", "export-html", "export-markdown"};
         dbuf_printf(&out, "{\"kind\":\"%s\",\"text\":", kinds[fb.prompt]);
         json_string(&out, d_line_edit_text(&fb.prompt_edit));
         dbuf_puts(&out, "}");

@@ -5692,7 +5692,8 @@ static void save_session(Engine *engine)
             dbuf_puts(&out, item->data);
             dbuf_puts(&out, "\n");
         }
-        if (!d_fs_replace(engine->session_path, out.data, out.length))
+        if (d_fs_exists(engine->session_path) &&
+            !d_fs_replace(engine->session_path, out.data, out.length))
             note("unable to save session file %s", engine->session_path);
         memset(out.data, 0, out.length);
         dbuf_free(&out);

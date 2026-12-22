@@ -307,7 +307,7 @@ def run(binary, base, defect=None):
             check(s[0].get("hover", "").startswith("distill-media:"), "a pointer over a link shows where it goes",
                   s[0].get("hover"))
             viewer = s[1].get("viewer") or {}
-            check(viewer.get("loaded") and viewer.get("count") == 4 and viewer.get("width", 0) > 0,
+            check(viewer.get("loaded") and viewer.get("count") == 3 and viewer.get("width", 0) > 0,
                   "a click on an image link opens it in the viewer", viewer)
             shot = r.shot("viewer")
             if shot:
@@ -363,7 +363,7 @@ def run(binary, base, defect=None):
     r = fb(f"{base}/09-article.html", ["wait", "STATE", "SHOT closed", "send \\e[21~", "STATE", "SHOT open",
                                        "send \\e[B", "send \\e[B", "send \\e[C", "STATE", "send \\e", "STATE",
                                        "send \\e", "STATE",
-                                       "send \\e[21~", "send \\e[F", "send \\r", "send \\e[B", "send \\e[B",
+                                       "send \\e[21~", "send \\e[F", "send \\e[A", "send \\r", "send \\e[B", "send \\e[B",
                                        "send \\r", "STATE",
                                        "send \\e[21~", "send \\e[B", "send \\e[B", "send \\e[B", "send \\e[C",
                                        "send \\e[B", "send \\e[B", "send \\r", "wait", "STATE",
@@ -373,7 +373,7 @@ def run(binary, base, defect=None):
         menu = s[1].get("menu") or {}
         check(s[0].get("menu") is None and menu.get("open") == "settings" and
               [i["label"] for i in menu.get("items", [])] ==
-              ["Open externally", "Export page", "Theme", "Zoom", "Start page"] and
+              ["Open externally", "Export page", "Theme", "Zoom", "Start page", "Search engine"] and
               menu["items"][0]["selected"],
               "F10 opens the settings menu with the desktop's items, the first selected", menu)
         closed, opened = r.shot("closed"), r.shot("open")
@@ -402,7 +402,7 @@ def run(binary, base, defect=None):
     geometry = r.state(0)
     menu = geometry.get("menu") or {}
     buttons = geometry.get("buttons") or {}
-    if check(len(menu.get("items", [])) == 5 and buttons.get("settings"), "the menu geometry was read", geometry):
+    if check(len(menu.get("items", [])) == 6 and buttons.get("settings"), "the menu geometry was read", geometry):
         sx, sy, sw, sh = buttons["settings"]
         cx, cy, cw, ch = buttons["sections"]
         theme = menu["items"][2]

@@ -53,7 +53,7 @@ LIBRARIES = (
     "linebreak.h",      # libunibreak
     "graphemebreak.h",  # libunibreak
     "png.h", "jpeglib.h", "webp/",      # image decoders
-    "ft2build.h", "harfbuzz/",          # FreeType, HarfBuzz
+    "ft2build.h", "harfbuzz/", "hb.h", "hb-ft.h",   # FreeType, HarfBuzz
 )
 
 # Single-header libraries vendored under external/src, included by name.
