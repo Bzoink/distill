@@ -36,6 +36,7 @@ typedef struct {
     char *target;   /* the URL to load: the action, with the query for GET */
     char *method;   /* "GET" or "POST" */
     char *body;     /* POST data, or NULL */
+    char *content_type; /* POST Content-Type, or NULL */
     char *missing;  /* for D_FORM_MISSING_REQUIRED */
     char *unsupported; /* for D_FORM_UNSUPPORTED_ENCODING */
 } DFormRequest;
@@ -43,7 +44,8 @@ typedef struct {
 /* Build the request `fields[submitter]` sends. Action, method and enctype are
    the submitter's effective values (form attributes with formaction/formmethod/
    formenctype overrides already applied). Method is case-insensitive and
-   anything but post is get; only URL-encoded submissions are supported. */
+   anything but post is get. POST supports urlencoded, text/plain and
+   text-only multipart/form-data; file inputs are still refused. */
 DFormStatus d_form_build(const DFormField *fields, size_t count, size_t submitter,
                          const char *action, const char *method, const char *enctype,
                          DFormRequest *out);

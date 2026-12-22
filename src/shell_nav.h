@@ -24,6 +24,7 @@ typedef struct {
     int zoom;
     const char *session_file;  /* NULL for none */
     const char *storage_file;  /* persistent localStorage, NULL for memory only */
+    const char *request_content_type; /* POST Content-Type, NULL for default */
     int width;                 /* 0 to leave the engine's default */
     bool native_forms;         /* the shell draws form controls itself */
     bool persistent;           /* keep the engine alive for live actions */
@@ -33,6 +34,7 @@ typedef struct {
     bool active;
     bool persistent;
     bool loaded;
+    bool session_ended;
     bool ready;
     bool challenge;
     bool action_pending;
@@ -52,6 +54,9 @@ typedef struct {
     char *body_path;
     char *request_path;
     char *location;            /* where the engine says the page came from */
+    char *navigation_url;      /* page-requested navigation, if any */
+    DNavKind navigation_kind;
+    bool navigation_pending;
     int percent;
     char phase[16];
     DNavKind kind;
@@ -66,6 +71,7 @@ typedef enum {
     D_NAV_ACTION_REJECTED,     /* a live action was refused; the page is unchanged */
     D_NAV_SESSION_ENDED,       /* the live engine exited; the page is a snapshot */
     D_NAV_TIMED_OUT,           /* an action exceeded the shell's wait; the page is a snapshot */
+    D_NAV_NAVIGATE,            /* the page asked the shell to navigate */
 } DNavOutcome;
 
 /* Start the engine on `url`. A request body (which may hold a password) goes
@@ -84,6 +90,8 @@ DNavOutcome d_nav_service(DShellNav *nav);
 /* The page's own address once loaded: the engine's final location when it
    is one a page may have, else the address asked for. */
 const char *d_nav_final_url(const DShellNav *nav);
+const char *d_nav_navigation_url(const DShellNav *nav);
+DNavKind d_nav_navigation_kind(const DShellNav *nav);
 
 /* The written reader page's path, now the caller's to remove. */
 char *d_nav_take_template(DShellNav *nav);

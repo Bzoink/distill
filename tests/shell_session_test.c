@@ -189,5 +189,16 @@ int main(int argc, char **argv)
     assert(remove(browse) == 0);
     free(reader);
     free(browse);
+
+    /* A page that calls location.reload() asks the shell to navigate; the
+       engine reports the request and the kind rather than reloading itself. */
+    snprintf(url, sizeof url, "file://%s", DISTILL_SESSION_RELOAD_FIXTURE);
+    DShellNav reloading = {0};
+    assert(d_nav_start(&reloading, &options, url, NULL, NULL, false, D_NAV_NEW, &error));
+    assert(error == NULL);
+    assert(wait_outcome(&reloading) == D_NAV_NAVIGATE);
+    assert(d_nav_navigation_kind(&reloading) == D_NAV_RELOAD);
+    assert(strstr(d_nav_navigation_url(&reloading), "69-nav-reload.html") != NULL);
+    d_nav_cleanup(&reloading);
     return 0;
 }

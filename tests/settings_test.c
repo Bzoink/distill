@@ -137,10 +137,31 @@ static void test_against_gkeyfile(void)
 }
 #endif
 
+static void test_profile_paths(void)
+{
+    char *previous = getenv("XDG_CONFIG_HOME") ? strdup(getenv("XDG_CONFIG_HOME")) : NULL;
+    setenv("XDG_CONFIG_HOME", directory, 1);
+    char *storage = d_settings_storage_path();
+    char *cookies = d_settings_cookies_path();
+    char expected_storage[512], expected_cookies[512];
+    snprintf(expected_storage, sizeof expected_storage, "%s/distill/storage.json", directory);
+    snprintf(expected_cookies, sizeof expected_cookies, "%s/distill/cookies.txt", directory);
+    assert(!strcmp(storage, expected_storage));
+    assert(!strcmp(cookies, expected_cookies));
+    struct stat info;
+    assert(stat(storage, &info) != 0 && stat(cookies, &info) != 0);
+    assert(stat(expected_storage, &info) != 0);
+    free(storage);
+    free(cookies);
+    if (previous) { setenv("XDG_CONFIG_HOME", previous, 1); free(previous); }
+    else unsetenv("XDG_CONFIG_HOME");
+}
+
 int main(void)
 {
     assert(mkdtemp(directory));
     test_round_trip_and_preservation();
+    test_profile_paths();
 #ifdef DISTILL_TEST_GLIB
     test_against_gkeyfile();
 #endif

@@ -251,6 +251,18 @@ def run(binary, base, defect=None):
         check(s[1].get("url", "").endswith("/account") and s[1].get("title") == "Account",
               "a POST login carries its session cookie", s[1].get("url"))
 
+    # The profile cookie jar keeps the login across a shell restart.
+    r = fb(f"{base}/account", ["wait", "STATE", "quit"])
+    s = r.state(0)
+    check(s.get("url", "").endswith("/account") and s.get("title") == "Account",
+          "a login survives a framebuffer shell restart", s)
+
+    # Script-triggered navigation reaches the shell.
+    r = fb(f"{base}/69-nav-assign.html", ["wait", "STATE", "quit"])
+    s = r.state(0)
+    check(s.get("url", "").endswith("/09-article.html") and s.get("title") == "A careful reader",
+          "location.assign performs a real navigation", s)
+
     # Choices and lists: a select opened, stepped and chosen; a checkbox
     # toggled by the keyboard and a radio by a click on the screen.
     r = fb(f"{base}/forms-lab.html", ["wait"] + ["send \\t", "STATE"] * 24 + ["quit"], height=900)
@@ -469,7 +481,9 @@ def run(binary, base, defect=None):
     leftovers = os.listdir(tmp)
     check(not leftovers, "clean exits leave no temporary files behind", ", ".join(leftovers))
 
-    # A crash takes the session's cookies with it.
+    # A crash leaves no temporary session file; the profile cookie jar stays
+    # private so a login is not lost by a crash.
+    cookies_path = os.path.join(home, "config", "distill", "cookies.txt")
     for sig, name in ((signal.SIGTERM, "SIGTERM"), (signal.SIGSEGV, "SIGSEGV")):
         before = set(os.listdir(tmp))
         script = os.path.join(scratch, f"crash-{name}")
@@ -481,8 +495,7 @@ def run(binary, base, defect=None):
         own = []
         for _ in range(100):
             own = [os.path.join(tmp, d) for d in set(os.listdir(tmp)) - before]
-            sessions = [f for d in own if os.path.isdir(d) for f in os.listdir(d) if f.startswith("distill-session")]
-            if sessions:
+            if own:
                 break
             time.sleep(0.05)
         time.sleep(0.8)
@@ -490,7 +503,10 @@ def run(binary, base, defect=None):
         status = process.wait(timeout=20)
         check(status == -sig, f"{name} still ends the process by that signal", status)
         remaining = [f for d in own if os.path.isdir(d) for f in os.listdir(d) if f.startswith("distill-session")]
-        check(own and not remaining, f"{name} removes the session's cookie file", remaining)
+        check(own and not remaining, f"{name} leaves no temporary cookie file", remaining)
+        if os.path.exists(cookies_path):
+            check((os.stat(cookies_path).st_mode & 0o777) == 0o600,
+                  f"{name} keeps the profile cookie jar private")
         for d in own:
             for f in os.listdir(d) if os.path.isdir(d) else []:
                 os.remove(os.path.join(d, f))

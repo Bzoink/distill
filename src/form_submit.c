@@ -110,13 +110,60 @@ static bool field_is_successful(const DFormField *field, const DFormField *submi
     return true;
 }
 
-static bool urlencoded_enctype(const char *enctype)
+typedef enum {
+    FORM_ENCODING_URLENCODED,
+    FORM_ENCODING_MULTIPART,
+    FORM_ENCODING_TEXT
+} FormEncoding;
+
+static bool parse_enctype(const char *enctype, FormEncoding *encoding)
 {
+    *encoding = FORM_ENCODING_URLENCODED;
     if (!enctype) return true;
     char *trimmed = d_trim(enctype);
-    bool ok = !*trimmed || d_casecmp(trimmed, "application/x-www-form-urlencoded") == 0;
+    bool ok = true;
+    if (!*trimmed || d_casecmp(trimmed, "application/x-www-form-urlencoded") == 0)
+        *encoding = FORM_ENCODING_URLENCODED;
+    else if (d_casecmp(trimmed, "multipart/form-data") == 0)
+        *encoding = FORM_ENCODING_MULTIPART;
+    else if (d_casecmp(trimmed, "text/plain") == 0)
+        *encoding = FORM_ENCODING_TEXT;
+    else
+        ok = false;
     free(trimmed);
     return ok;
+}
+
+static uint64_t multipart_seed(const DFormField *fields, size_t count, unsigned form)
+{
+    uint64_t hash = 1469598103934665603ULL;
+    for (size_t i = 0; i < count; ++i) {
+        const DFormField *field = &fields[i];
+        if (field->form_index != form) continue;
+        for (const char *p = field->name ? field->name : ""; *p; ++p) {
+            hash ^= (unsigned char)*p;
+            hash *= 1099511628211ULL;
+        }
+        hash ^= 0xff;
+        hash *= 1099511628211ULL;
+        for (const char *p = field->value ? field->value : ""; *p; ++p) {
+            hash ^= (unsigned char)*p;
+            hash *= 1099511628211ULL;
+        }
+        hash ^= 0xfe;
+        hash *= 1099511628211ULL;
+    }
+    return hash;
+}
+
+static void append_disposition_name(DBuffer *out, const char *name)
+{
+    for (const char *p = name ? name : ""; *p; ++p) {
+        if (*p == '"') dbuf_puts(out, "%22");
+        else if (*p == '\r') dbuf_puts(out, "%0D");
+        else if (*p == '\n') dbuf_puts(out, "%0A");
+        else dbuf_append(out, p, 1);
+    }
 }
 
 DFormStatus d_form_build(const DFormField *fields, size_t count, size_t submitter_index,
@@ -131,7 +178,8 @@ DFormStatus d_form_build(const DFormField *fields, size_t count, size_t submitte
     for (size_t i = 0; i < count; ++i) in_form += fields[i].form_index == form;
     if (!in_form) return D_FORM_EMPTY;
 
-    if (!urlencoded_enctype(enctype)) {
+    FormEncoding encoding;
+    if (!parse_enctype(enctype, &encoding)) {
         out->unsupported = d_cat2("unsupported form encoding: ", enctype ? enctype : "");
         return D_FORM_UNSUPPORTED_ENCODING;
     }
@@ -152,22 +200,48 @@ DFormStatus d_form_build(const DFormField *fields, size_t count, size_t submitte
         }
     }
 
+    if (!d_page_uri_allowed(action)) return D_FORM_BLOCKED;
+    bool post = method && d_casecmp(method, "post") == 0;
+
     DBuffer data;
     dbuf_init(&data);
-    for (size_t i = 0; i < count; ++i) {
-        const DFormField *field = &fields[i];
-        if (field->form_index != form || !field_is_successful(field, submitter)) continue;
-        append_pair(&data, field->name, field->value);
+    if (!post || encoding == FORM_ENCODING_URLENCODED) {
+        for (size_t i = 0; i < count; ++i) {
+            const DFormField *field = &fields[i];
+            if (field->form_index != form || !field_is_successful(field, submitter)) continue;
+            append_pair(&data, field->name, field->value);
+        }
+    } else if (encoding == FORM_ENCODING_TEXT) {
+        for (size_t i = 0; i < count; ++i) {
+            const DFormField *field = &fields[i];
+            if (field->form_index != form || !field_is_successful(field, submitter)) continue;
+            dbuf_printf(&data, "%s=%s\r\n", field->name, field->value ? field->value : "");
+        }
+    } else {
+        char boundary[64];
+        snprintf(boundary, sizeof(boundary), "----DistillFormBoundary%016llx",
+                 (unsigned long long)multipart_seed(fields, count, form));
+        for (size_t i = 0; i < count; ++i) {
+            const DFormField *field = &fields[i];
+            if (field->form_index != form || !field_is_successful(field, submitter)) continue;
+            dbuf_printf(&data, "--%s\r\nContent-Disposition: form-data; name=\"", boundary);
+            append_disposition_name(&data, field->name);
+            dbuf_puts(&data, "\"\r\n\r\n");
+            dbuf_puts(&data, field->value ? field->value : "");
+            dbuf_puts(&data, "\r\n");
+        }
+        dbuf_printf(&data, "--%s--\r\n", boundary);
+        char *header = d_cat2("multipart/form-data; boundary=", boundary);
+        out->content_type = header;
     }
-    if (!d_page_uri_allowed(action)) {
-        dbuf_free(&data);
-        return D_FORM_BLOCKED;
-    }
-    bool post = method && d_casecmp(method, "post") == 0;
     const char *body = data.data ? data.data : "";
     out->method = d_strdup(post ? "POST" : "GET");
     out->target = post ? d_strdup(action) : d_form_append_query(action, body);
     out->body = post ? d_strdup(body) : NULL;
+    if (post && encoding == FORM_ENCODING_URLENCODED)
+        out->content_type = d_strdup("application/x-www-form-urlencoded");
+    else if (post && encoding == FORM_ENCODING_TEXT)
+        out->content_type = d_strdup("text/plain");
     dbuf_free(&data);
     return D_FORM_OK;
 }
@@ -177,6 +251,7 @@ void d_form_request_free(DFormRequest *request)
     if (!request) return;
     free(request->target);
     free(request->method);
+    free(request->content_type);
     /* The body may be a password. */
     if (request->body) memset(request->body, 0, strlen(request->body));
     free(request->body);

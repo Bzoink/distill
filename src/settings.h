@@ -41,4 +41,8 @@ char *d_settings_default_path(void);
    created when possible. Caller frees. */
 char *d_settings_storage_path(void);
 
+/* The sibling cookies.txt holding the private Netscape cookie jar used by the
+   interactive shells; the directory is created when possible. Caller frees. */
+char *d_settings_cookies_path(void);
+
 #endif

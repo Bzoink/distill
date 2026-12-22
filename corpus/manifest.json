@@ -657,6 +657,26 @@
       ]
     },
     {
+      "id": "18c-fetch-contract",
+      "path": "18c-fetch-contract.html",
+      "gate": true,
+      "plan_section": "Fetch and form bodies",
+      "exercises": [
+        "TextEncoder",
+        "TextDecoder",
+        "Blob",
+        "File",
+        "FormData",
+        "URLSearchParams",
+        "fetch-options",
+        "crypto.subtle"
+      ],
+      "why": "Modern login and SPA flows construct binary and form bodies in JavaScript and rely on fetch options for credentials, redirects and cancellation. Each body type must carry its normal content type, and the binary bytes must survive the trip.",
+      "assertions": [
+        {"stage": "dom", "selector": "#content", "expect": "FETCH-CONTRACT-OK"}
+      ]
+    },
+    {
       "id": "19-module-graph",
       "path": "19-module-graph.html",
       "gate": true,
@@ -762,6 +782,25 @@
         {"stage": "extract", "path": "readability.lang", "expect": "th"},
         {"stage": "extract", "path": "readability.textContent", "expect": "เว็บเบราว์เซอร์"},
         {"stage": "extract", "path": "readability.textContent", "expect": "वेब ब्राउज़र"}
+      ]
+    },
+    {
+      "id": "18b-cookie-contract",
+      "path": "cookie-contract",
+      "gate": true,
+      "plan_section": "Cookies",
+      "exercises": [
+        "document.cookie",
+        "HttpOnly",
+        "cookie-attributes"
+      ],
+      "why": "An HttpOnly cookie must still travel on HTTP requests while staying hidden from document.cookie, and script-set attributes must apply instead of being ignored.",
+      "assertions": [
+        {
+          "stage": "dom",
+          "selector": "#content",
+          "expect": "COOKIE-CONTRACT-OK"
+        }
       ]
     },
     {
@@ -1917,6 +1956,21 @@
         {"stage": "dom", "selector": "#external-style", "expect": "EXTERNAL-STYLE-OK"},
         {"stage": "dom", "selector": "#external-child-probe", "expect": "EXTERNAL-MEDIA-OK"},
         {"stage": "extract", "expect_absent": ["EXTERNAL-CSS-LEAK", "QUIET-EXTERNAL-LEAK"]}
+      ]
+    },
+    {
+      "id": "70-iframe-merge",
+      "path": "70-iframe-merge.html",
+      "gate": true,
+      "plan_section": "Navigation and documents",
+      "exercises": ["same-origin-iframe", "nested-iframe", "cross-origin-iframe", "script-created-iframe"],
+      "why": "A same-origin iframe document is fetched and merged into extraction, recursively with depth and size limits. A cross-origin frame is never fetched, and a script-created frame is still found after settle.",
+      "assertions": [
+        {"stage": "dom", "selector": "#content", "expect": "IFRAME-MAIN-TEXT"},
+        {"stage": "extract", "path": "readability.textContent", "expect": "IFRAME-CHILD-TEXT"},
+        {"stage": "extract", "path": "readability.textContent", "expect": "IFRAME-GRANDCHILD-TEXT"},
+        {"stage": "extract", "path": "readability.textContent", "expect": "IFRAME-SCRIPT-TEXT"},
+        {"stage": "extract", "path": "readability.textContent", "expect_absent": ["CROSS-ORIGIN-SECRET"]}
       ]
     }
   ],

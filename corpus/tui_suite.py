@@ -263,9 +263,10 @@ def run(binary, base):
         for _ in range(40):
             t.send("j", 0.05)
         t.pump(0.3)
-        check("Pictures" in t.text() and "quit" in t.text(), "j scrolls the key list to its end", t.text())
+        check("change the theme" in t.text() and "quit" in t.text(),
+              "j scrolls the key list to its end", t.text())
         t.send("x")
-        check(t.wait_gone("Pictures"), "another key closes the scrolled list")
+        check(t.wait_gone("change the theme"), "another key closes the scrolled list")
         t.quit()
     finally:
         t.close()
@@ -311,6 +312,28 @@ def run(binary, base):
     finally:
         t.close()
 
+    # The profile cookie jar keeps the login across a shell restart.
+    t = term(f"{base}/account")
+    try:
+        check(t.wait_for("SIGNED-IN-AS-corpus"),
+              "a login survives a terminal shell restart", t.text()[:300])
+        t.quit()
+    finally:
+        t.close()
+
+    # Script-triggered navigation reaches the shell: assign, replace and open
+    # each ask for a real navigation instead of only changing the location
+    # object in the page.
+    for fixture, label in (("69-nav-assign.html", "location.assign"),
+                           ("69-nav-replace.html", "location.replace"),
+                           ("69-nav-open.html", "window.open")):
+        t = term(f"{base}/{fixture}")
+        try:
+            check(t.wait_for("A careful reader"), f"{label} performs a real navigation", t.text()[:300])
+            t.quit()
+        finally:
+            t.close()
+
     # Resize: the page reflows to the new width.
     t = term(f"{base}/09-article.html", columns=100, rows=30)
     try:
@@ -350,7 +373,7 @@ def run(binary, base):
     t = term(f"{base}/40-audio-links.html", columns=100)
     try:
         t.wait_for("Audio files on this page")
-        where = t.find("Download")
+        where = t.find("[ Download ]")
         if check(where is not None, "a Download action is on screen"):
             t.click(where[0] + 1, where[1])
             check(t.wait_for("Save as:"), "clicking Download asks where to save it", t.text()[-200:])
@@ -377,7 +400,9 @@ def run(binary, base):
     leftovers = [name for name in os.listdir(home) if name.startswith("distill-")]
     check(not leftovers, "clean exits leave no temporary files behind", ", ".join(leftovers))
 
-    # A crash puts the terminal back, and takes the session's cookies with it.
+    # A crash puts the terminal back and leaves no temporary session file; the
+    # profile cookie jar stays private so a login is not lost by a crash.
+    cookies_path = os.path.join(home, "config", "distill", "cookies.txt")
     for sig, name in ((signal.SIGTERM, "SIGTERM"), (signal.SIGSEGV, "SIGSEGV")):
         existing = set(os.listdir(home))
         t = term(f"{base}/09-article.html")
@@ -397,7 +422,10 @@ def run(binary, base):
                        for f in os.listdir(d) if f.startswith("distill-session")]
             check(len(own) == 1, f"{name}: the run made exactly one private directory",
                   ", ".join(own))
-            check(not cookies, f"{name} removes the session's cookie file", ", ".join(cookies))
+            check(not cookies, f"{name} leaves no temporary cookie file", ", ".join(cookies))
+            if os.path.exists(cookies_path):
+                check((os.stat(cookies_path).st_mode & 0o777) == 0o600,
+                      f"{name} keeps the profile cookie jar private")
         finally:
             t.close()
 

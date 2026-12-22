@@ -52,6 +52,42 @@ class CorpusHandler(SimpleHTTPRequestHandler):
             self._request_contract("")
             return
 
+        if route.path == "/cookie-echo":
+            self._json({"cookie": self.headers.get("Cookie", "")})
+            return
+
+        if route.path == "/cookie-contract":
+            page = (
+                "<!doctype html><meta charset=\"utf-8\"><title>Cookie contract</title>"
+                "<p id=\"content\">COOKIE-PENDING</p><script>"
+                "(async () => {"
+                "const before = document.cookie;"
+                "const hidden = !before.includes('contract_httponly') && "
+                "!before.includes('secret');"
+                "const visible = before.includes('contract_visible=yes');"
+                "document.cookie = 'script_attr=ok; Path=/; Max-Age=60';"
+                "const attrOk = document.cookie.includes('script_attr=ok');"
+                "document.cookie = 'script_bad=no; Path=/; HttpOnly';"
+                "const refused = !document.cookie.includes('script_bad');"
+                "const response = await fetch('/cookie-echo');"
+                "const body = await response.json();"
+                "const sent = body.cookie.includes('contract_httponly=secret') && "
+                "body.cookie.includes('script_attr=ok');"
+                "document.querySelector('#content').textContent = "
+                "hidden && visible && attrOk && refused && sent"
+                "? 'COOKIE-CONTRACT-OK' : 'COOKIE-CONTRACT-FAIL';"
+                "})();"
+                "</script>"
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Set-Cookie", "contract_httponly=secret; Path=/; HttpOnly")
+            self.send_header("Set-Cookie", "contract_visible=yes; Path=/")
+            self.send_header("Content-Length", str(len(page)))
+            self.end_headers()
+            self.wfile.write(page)
+            return
+
         if route.path == "/login":
             # The form carries a one-time token and sets the cookie that the
             # POST must send back with it.
@@ -81,8 +117,9 @@ class CorpusHandler(SimpleHTTPRequestHandler):
             cookies = self.headers.get("Cookie", "")
             signed_in = f"{SESSION_COOKIE}={SESSION_VALUE}" in cookies
             body = (
-                "<!doctype html><meta charset=\"utf-8\"><title>Account</title><main>"
-                "<h1>Account</h1>"
+                "<!doctype html><meta charset=\"utf-8\"><title>"
+                + ("Account" if signed_in else "Signed out")
+                + "</title><main><h1>Account</h1>"
                 + (f"<p id=\"content\">SIGNED-IN-AS-{LOGIN_USER}</p>"
                    "<p>The session cookie sent with this request was issued to a "
                    "different process. Reaching this page at all is the assertion: "
@@ -192,6 +229,19 @@ class CorpusHandler(SimpleHTTPRequestHandler):
                 length = 0
             body = self.rfile.read(length).decode("utf-8", errors="replace")
             self._request_contract(body)
+            return
+        if route.path == "/body-echo":
+            try:
+                length = max(0, int(self.headers.get("Content-Length", "0")))
+            except ValueError:
+                length = 0
+            raw = self.rfile.read(length)
+            self._json({
+                "method": self.command,
+                "content_type": self.headers.get("Content-Type", ""),
+                "body": raw.decode("utf-8", errors="replace"),
+                "body_hex": raw.hex(),
+            })
             return
         if route.path == "/forms-echo":
             try:

@@ -46,6 +46,7 @@ typedef struct {
     /* The request itself. `request_data` may hold a password. */
     const char *request_method;
     const char *request_data;
+    const char *request_content_type;
     const char *session_file;
     const char *storage_file;       /* persistent localStorage, JSON; NULL in memory only */
     const char *action_kind;        /* one-shot action replay: click, input, ... */

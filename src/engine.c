@@ -1,3 +1,5 @@
+#include "browser_api_js.h"
+#include "cookie.h"
 #include "cutil.h"
 #include "datadir.h"
 #include "dclock.h"
@@ -40,6 +42,12 @@ typedef enum {
     REQUEST_FETCH,
     REQUEST_ASYNC_SCRIPT
 } RequestKind;
+
+typedef enum {
+    REDIRECT_FOLLOW,
+    REDIRECT_MANUAL,
+    REDIRECT_ERROR
+} RedirectMode;
 
 typedef struct {
     uint64_t id;
@@ -100,7 +108,12 @@ typedef struct Request {
     char *url;
     char *method;
     char *request_data;
+    size_t request_data_length;
     struct curl_slist *headers;
+    bool credentials_omit;
+    bool credentials_same_origin;
+    RedirectMode redirect_mode;
+    JSValue signal;
     DBuffer body;
     long status;
     JSValue resolve;
@@ -170,6 +183,8 @@ struct Engine {
     char *session_path;
     const char *storage_file;
     char *script_cookies;
+    char *navigation_url;
+    char *navigation_kind;
     uint64_t started;
     uint64_t cap_ms;
     uint64_t memory_limit;
@@ -304,6 +319,8 @@ static void note_fetch_started(uint64_t in_flight)
 
 static uint64_t requests_attached(const Engine *engine);
 static void process_network(Engine *engine);
+static bool same_origin_url(const char *a, const char *b);
+static void merge_same_origin_iframes(Engine *engine);
 
 /* One line per step on stdout: "progress PERCENT PHASE". The caller wanted to
    know the run is alive and roughly how far along it is, and a one-shot child
@@ -353,6 +370,19 @@ static char *js_string(JSContext *ctx, JSValueConst value)
     if (!text) return d_strdup("");
     char *out = d_strndup(text, length);
     JS_FreeCString(ctx, text);
+    return out;
+}
+
+static char *js_bytes(JSContext *ctx, JSValueConst value, size_t *length)
+{
+    size_t size = 0;
+    const char *text = JS_ToCStringLen(ctx, &size, value);
+    if (!text) return NULL;
+    char *out = d_xmalloc(size + 1);
+    if (size) memcpy(out, text, size);
+    out[size] = '\0';
+    JS_FreeCString(ctx, text);
+    *length = size;
     return out;
 }
 
@@ -696,65 +726,15 @@ static void configure_curl_common(Engine *engine, CURL *easy, const char *refere
     (void)referer;
 }
 
-static bool cookie_domain_matches(const char *cookie_domain, const char *host)
-{
-    while (*cookie_domain == '.') ++cookie_domain;
-    size_t domain_length = strlen(cookie_domain);
-    size_t host_length = strlen(host);
-    if (domain_length > host_length) return false;
-    const char *suffix = host + host_length - domain_length;
-    return d_ieq(suffix, cookie_domain) &&
-           (suffix == host || suffix[-1] == '.');
-}
-
-static bool cookie_path_matches(const char *cookie_path, const char *path)
-{
-    if (!cookie_path || !*cookie_path) cookie_path = "/";
-    if (!path || !*path) path = "/";
-    size_t length = strlen(cookie_path);
-    if (strncmp(cookie_path, path, length) != 0) return false;
-    return length == 1 || path[length] == '\0' || cookie_path[length - 1] == '/' ||
-           path[length] == '/';
-}
-
 static char *cookie_string_from_list(const struct curl_slist *list, const char *url)
 {
     char *host = url_host_for_cookie(url);
     char *path = url_path(url);
     bool secure_url = d_starts(url, "https://");
-    DBuffer out;
-    dbuf_init(&out);
-    time_t now = time(NULL);
-    for (const struct curl_slist *item = list; item; item = item->next) {
-        char *line = d_strdup(item->data);
-        char *fields[7] = {0};
-        size_t field_count = 0;
-        char *cursor = line;
-        while (field_count < 7) {
-            fields[field_count++] = cursor;
-            char *tab = strchr(cursor, '\t');
-            if (!tab) break;
-            *tab = '\0';
-            cursor = tab + 1;
-        }
-        if (field_count == 7) {
-            const char *domain = fields[0];
-            if (d_starts(domain, "#HttpOnly_")) domain += strlen("#HttpOnly_");
-            long long expires = strtoll(fields[4], NULL, 10);
-            bool valid_expiry = expires <= 0 || (time_t)expires > now;
-            bool domain_ok = cookie_domain_matches(domain, host);
-            bool path_ok = cookie_path_matches(fields[2], path);
-            bool secure_ok = !d_ieq(fields[3], "TRUE") || secure_url;
-            if (valid_expiry && domain_ok && path_ok && secure_ok && *fields[5]) {
-                if (out.length) dbuf_puts(&out, "; ");
-                dbuf_printf(&out, "%s=%s", fields[5], fields[6]);
-            }
-        }
-        free(line);
-    }
+    char *cookies = d_cookie_visible_string(list, host, path, secure_url, time(NULL));
     free(host);
     free(path);
-    return dbuf_take(&out);
+    return cookies;
 }
 
 static char *cookie_string_for_url(Engine *engine, const char *url)
@@ -768,10 +748,6 @@ static char *cookie_string_for_url(Engine *engine, const char *url)
     char *cookies = result == CURLE_OK ? cookie_string_from_list(list, url) : d_strdup("");
     curl_slist_free_all(list);
     curl_easy_cleanup(probe);
-    if (!*cookies && engine->script_cookies && *engine->script_cookies) {
-        free(cookies);
-        cookies = d_strdup(engine->script_cookies);
-    }
     return cookies;
 }
 
@@ -821,22 +797,45 @@ static void remember_script_cookie(Engine *engine, const char *pair)
     engine->script_cookies = dbuf_take(&out);
 }
 
-static void import_script_cookie(Engine *engine, const char *pair)
+static void import_script_cookie(Engine *engine, const char *assignment)
 {
     if (!engine->share || !is_http_url(engine->source_url)) return;
-    char *domain = url_cookie_domain(engine->source_url);
-    DBuffer line;
-    dbuf_init(&line);
-    dbuf_printf(&line, "Set-Cookie: %s; Domain=%s; Path=/", pair, domain);
-    if (d_starts(engine->source_url, "https://")) dbuf_puts(&line, "; Secure");
-    CURL *easy = curl_easy_init();
-    if (easy) {
-        configure_curl_common(engine, easy, NULL);
-        curl_easy_setopt(easy, CURLOPT_COOKIELIST, line.data);
-        curl_easy_cleanup(easy);
+    char *host = url_cookie_domain(engine->source_url);
+    char *path = url_path(engine->source_url);
+    bool secure_context = d_starts(engine->source_url, "https://");
+    char *line = d_cookie_script_line(assignment, host, path, secure_context, time(NULL));
+    if (line) {
+        CURL *easy = curl_easy_init();
+        if (easy) {
+            configure_curl_common(engine, easy, NULL);
+            curl_easy_setopt(easy, CURLOPT_COOKIELIST, line);
+            curl_easy_cleanup(easy);
+        }
+        free(line);
     }
-    dbuf_free(&line);
-    free(domain);
+    free(host);
+    free(path);
+}
+
+static JSValue navigate_callback(JSContext *ctx, JSValueConst this_val,
+                                 int argc, JSValueConst *argv)
+{
+    (void)this_val;
+    Engine *engine = JS_GetContextOpaque(ctx);
+    if (!argc) return JS_UNDEFINED;
+    char *kind = js_string(ctx, argv[0]);
+    char *url = argc > 1 ? js_string(ctx, argv[1]) : d_strdup(engine->source_url);
+    if ((!d_eq(kind, "assign") && !d_eq(kind, "replace") &&
+         !d_eq(kind, "reload") && !d_eq(kind, "open")) || !*url) {
+        free(kind);
+        free(url);
+        return JS_UNDEFINED;
+    }
+    free(engine->navigation_url);
+    free(engine->navigation_kind);
+    engine->navigation_url = url;
+    engine->navigation_kind = kind;
+    return JS_UNDEFINED;
 }
 
 static JSValue cookie_get_callback(JSContext *ctx, JSValueConst this_val,
@@ -857,12 +856,15 @@ static JSValue cookie_set_callback(JSContext *ctx, JSValueConst this_val,
     if (!argc) return JS_UNDEFINED;
     Engine *engine = JS_GetContextOpaque(ctx);
     char *value = js_string(ctx, argv[0]);
-    char *pair = cookie_pair(value);
-    if (*pair) {
-        remember_script_cookie(engine, pair);
-        import_script_cookie(engine, pair);
+    if (is_http_url(engine->source_url) && engine->share) {
+        import_script_cookie(engine, value);
+    } else {
+        /* Non-network documents keep the in-memory pair list; there is no
+           origin-scoped HTTP jar to put them in. */
+        char *pair = cookie_pair(value);
+        if (*pair) remember_script_cookie(engine, pair);
+        free(pair);
     }
-    free(pair);
     free(value);
     return JS_UNDEFINED;
 }
@@ -970,6 +972,7 @@ static bool transport_tls_refused(CURLcode result)
 static bool fetch_sync_request(Engine *engine, const char *url, DBuffer *body,
                                long *status, char **effective_url,
                                const char *request_method, const char *request_data,
+                               const char *request_content_type,
                                CURLcode *transport, const char *extra_header,
                                const char *extra_value)
 {
@@ -1053,8 +1056,17 @@ static bool fetch_sync_request(Engine *engine, const char *url, DBuffer *body,
         provider_headers = curl_slist_append(provider_headers, header_line);
         free(header_line);
     }
+    struct curl_slist *content_headers = NULL;
+    if (request_content_type && *request_content_type &&
+        !strpbrk(request_content_type, "\r\n"))
+        curl_header_append(&content_headers, "Content-Type", request_content_type);
     struct curl_slist *headers = default_request_headers(
         document_request ? NULL : engine->source_url, provider_headers, document_request);
+    for (const struct curl_slist *item = content_headers; item; item = item->next) {
+        struct curl_slist *updated = curl_slist_append(headers, item->data);
+        if (updated) headers = updated;
+    }
+    curl_slist_free_all(content_headers);
     curl_slist_free_all(provider_headers);
     curl_easy_setopt(easy, CURLOPT_HTTPHEADER, headers);
     curl_easy_setopt(easy, CURLOPT_CONNECTTIMEOUT_MS, connection_timeout_ms(engine));
@@ -1082,7 +1094,7 @@ static bool fetch_sync_request(Engine *engine, const char *url, DBuffer *body,
 static bool fetch_sync(Engine *engine, const char *url, DBuffer *body,
                        long *status, char **effective_url)
 {
-    return fetch_sync_request(engine, url, body, status, effective_url, NULL, NULL, NULL, NULL, NULL);
+    return fetch_sync_request(engine, url, body, status, effective_url, NULL, NULL, NULL, NULL, NULL, NULL);
 }
 
 static void search_html_escape(DBuffer *out, const char *text, bool attribute)
@@ -1290,11 +1302,16 @@ static void free_request(Engine *engine, Request *request)
     header_vec_free(&request->response_headers);
     free(request->url);
     free(request->method);
-    free(request->request_data);
+    if (request->request_data) {
+        if (request->request_data_length)
+            memset(request->request_data, 0, request->request_data_length);
+        free(request->request_data);
+    }
     free(request->effective_url);
     dbuf_free(&request->body);
     if (!JS_IsUndefined(request->resolve)) JS_FreeValue(engine->context, request->resolve);
     if (!JS_IsUndefined(request->reject)) JS_FreeValue(engine->context, request->reject);
+    if (!JS_IsUndefined(request->signal)) JS_FreeValue(engine->context, request->signal);
     free(request);
 }
 
@@ -1315,11 +1332,18 @@ static bool attach_request_handle(Engine *engine, Request *request)
     free(request->effective_url);
     request->effective_url = NULL;
     curl_easy_setopt(request->easy, CURLOPT_URL, request->url);
-    curl_easy_setopt(request->easy, CURLOPT_FOLLOWLOCATION, 1L);
+    curl_easy_setopt(request->easy, CURLOPT_FOLLOWLOCATION,
+                     request->redirect_mode == REDIRECT_FOLLOW ? 1L : 0L);
     curl_easy_setopt(request->easy, CURLOPT_WRITEFUNCTION, curl_write);
     curl_easy_setopt(request->easy, CURLOPT_WRITEDATA, &request->body);
     curl_easy_setopt(request->easy, CURLOPT_PRIVATE, request);
     configure_curl_common(engine, request->easy, engine->source_url);
+    if (request->credentials_omit ||
+        (request->credentials_same_origin &&
+         !same_origin_url(request->url, engine->source_url))) {
+        curl_easy_setopt(request->easy, CURLOPT_SHARE, NULL);
+        curl_easy_setopt(request->easy, CURLOPT_COOKIEFILE, NULL);
+    }
     curl_easy_setopt(request->easy, CURLOPT_HEADERFUNCTION, response_header_callback);
     curl_easy_setopt(request->easy, CURLOPT_HEADERDATA, request);
     curl_slist_free_all(request->wire_headers);
@@ -1329,10 +1353,18 @@ static bool attach_request_handle(Engine *engine, Request *request)
     if (request->method && !d_ieq(request->method, "GET")) {
         if (d_ieq(request->method, "POST")) {
             curl_easy_setopt(request->easy, CURLOPT_POST, 1L);
-            curl_easy_setopt(request->easy, CURLOPT_POSTFIELDS, request->request_data ? request->request_data : "");
+            curl_easy_setopt(request->easy, CURLOPT_POSTFIELDS,
+                             request->request_data ? request->request_data : "");
+            if (request->request_data)
+                curl_easy_setopt(request->easy, CURLOPT_POSTFIELDSIZE_LARGE,
+                                 (curl_off_t)request->request_data_length);
         } else {
             curl_easy_setopt(request->easy, CURLOPT_CUSTOMREQUEST, request->method);
-            if (request->request_data) curl_easy_setopt(request->easy, CURLOPT_POSTFIELDS, request->request_data);
+            if (request->request_data) {
+                curl_easy_setopt(request->easy, CURLOPT_POSTFIELDS, request->request_data);
+                curl_easy_setopt(request->easy, CURLOPT_POSTFIELDSIZE_LARGE,
+                                 (curl_off_t)request->request_data_length);
+            }
         }
     }
     if (curl_multi_add_handle(engine->multi, request->easy) != CURLM_OK) {
@@ -1356,17 +1388,28 @@ static uint64_t requests_attached(const Engine *engine)
 
 static Request *start_request(Engine *engine, RequestKind kind, const char *url,
                               const char *method, const char *request_data,
-                              struct curl_slist *headers)
+                              size_t request_data_length, struct curl_slist *headers,
+                              bool credentials_omit, bool credentials_same_origin,
+                              RedirectMode redirect_mode, JSValue signal)
 {
     Request *request = d_xcalloc(1, sizeof(*request));
     request->kind = kind;
     request->engine = engine;
     request->url = d_strdup(url);
     request->method = d_strdup(method && *method ? method : "GET");
-    request->request_data = request_data ? d_strdup(request_data) : NULL;
+    if (request_data) {
+        request->request_data = d_xmalloc(request_data_length + 1);
+        if (request_data_length) memcpy(request->request_data, request_data, request_data_length);
+        request->request_data[request_data_length] = '\0';
+        request->request_data_length = request_data_length;
+    }
     request->headers = headers;
     request->resolve = JS_UNDEFINED;
     request->reject = JS_UNDEFINED;
+    request->signal = signal;
+    request->credentials_omit = credentials_omit;
+    request->credentials_same_origin = credentials_same_origin;
+    request->redirect_mode = redirect_mode;
     dbuf_init(&request->body);
     if (!attach_request_handle(engine, request)) { free_request(engine, request); return NULL; }
     request_vec_push(&engine->requests, request);
@@ -1662,6 +1705,41 @@ static JSValue make_response(Engine *engine, Request *request)
     return response;
 }
 
+static char *fetch_body_bytes(JSContext *ctx, JSValueConst value, size_t *length)
+{
+    int64_t count = 0;
+    if (JS_GetLength(ctx, value, &count) < 0 || count < 0 ||
+        count > 64 * 1024 * 1024)
+        return NULL;
+    char *data = d_xmalloc((size_t)count + 1);
+    for (int64_t i = 0; i < count; ++i) {
+        JSValue item = JS_GetPropertyUint32(ctx, value, (uint32_t)i);
+        int32_t byte = 0;
+        JS_ToInt32(ctx, &byte, item);
+        JS_FreeValue(ctx, item);
+        data[i] = (char)(byte & 0xff);
+    }
+    data[count] = '\0';
+    *length = (size_t)count;
+    return data;
+}
+
+static void reject_fetch(Engine *engine, Request *request, const char *message)
+{
+    if (JS_IsUndefined(request->reject)) return;
+    JSValue error = JS_NewError(engine->context);
+    JS_SetPropertyStr(engine->context, error, "message",
+                      js_str(engine->context, message ? message : "Failed to fetch"));
+    JSValue result = JS_Call(engine->context, request->reject, JS_UNDEFINED, 1, &error);
+    if (JS_IsException(result)) note_exception(engine, "fetch reject");
+    JS_FreeValue(engine->context, result);
+    JS_FreeValue(engine->context, error);
+    JS_FreeValue(engine->context, request->reject);
+    JS_FreeValue(engine->context, request->resolve);
+    request->reject = JS_UNDEFINED;
+    request->resolve = JS_UNDEFINED;
+}
+
 static JSValue fetch_callback(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
 {
     (void)this_val;
@@ -1673,35 +1751,122 @@ static JSValue fetch_callback(JSContext *ctx, JSValueConst this_val, int argc, J
     JSValue promise = JS_NewPromiseCapability(ctx, functions);
     char *method = d_strdup("GET");
     char *request_data = NULL;
+    size_t request_data_length = 0;
     struct curl_slist *headers = NULL;
+    char *credentials = d_strdup("same-origin");
+    char *redirect = d_strdup("follow");
+    JSValue signal = JS_UNDEFINED;
     if (argc > 1 && JS_IsObject(argv[1])) {
-        JSValue method_value = JS_GetPropertyStr(ctx, argv[1], "method");
-        JSValue body_value = JS_GetPropertyStr(ctx, argv[1], "body");
-        JSValue headers_value = JS_GetPropertyStr(ctx, argv[1], "headers");
-        free(method);
-        method = (JS_IsUndefined(method_value) || JS_IsNull(method_value))
-                     ? d_strdup("GET") : js_string(ctx, method_value);
-        if (!*method) { free(method); method = d_strdup("GET"); }
-        if (!JS_IsUndefined(body_value) && !JS_IsNull(body_value)) request_data = js_string(ctx, body_value);
-        if (!JS_IsUndefined(headers_value) && !JS_IsNull(headers_value)) {
-            headers = page_headers_from_js(ctx, headers_value);
+        JSValue options = argv[1];
+        JSValue method_value = JS_GetPropertyStr(ctx, options, "method");
+        if (!JS_IsUndefined(method_value) && !JS_IsNull(method_value)) {
+            free(method);
+            method = js_string(ctx, method_value);
         }
+        if (!*method) { free(method); method = d_strdup("GET"); }
         JS_FreeValue(ctx, method_value);
-        JS_FreeValue(ctx, body_value);
+
+        JSValue headers_value = JS_GetPropertyStr(ctx, options, "headers");
+        if (!JS_IsUndefined(headers_value) && !JS_IsNull(headers_value))
+            headers = page_headers_from_js(ctx, headers_value);
         JS_FreeValue(ctx, headers_value);
+
+        JSValue credentials_value = JS_GetPropertyStr(ctx, options, "credentials");
+        if (!JS_IsUndefined(credentials_value) && !JS_IsNull(credentials_value)) {
+            char *value = js_string(ctx, credentials_value);
+            if (*value) { free(credentials); credentials = value; }
+            else free(value);
+        }
+        JS_FreeValue(ctx, credentials_value);
+
+        JSValue redirect_value = JS_GetPropertyStr(ctx, options, "redirect");
+        if (!JS_IsUndefined(redirect_value) && !JS_IsNull(redirect_value)) {
+            char *value = js_string(ctx, redirect_value);
+            if (*value) { free(redirect); redirect = value; }
+            else free(value);
+        }
+        JS_FreeValue(ctx, redirect_value);
+
+        JSValue signal_value = JS_GetPropertyStr(ctx, options, "signal");
+        if (!JS_IsUndefined(signal_value) && !JS_IsNull(signal_value))
+            signal = JS_DupValue(ctx, signal_value);
+        JS_FreeValue(ctx, signal_value);
+
+        JSValue has_body_value = JS_GetPropertyStr(ctx, options, "__hasBody");
+        bool has_body = JS_ToBool(ctx, has_body_value) > 0;
+        JS_FreeValue(ctx, has_body_value);
+        if (has_body) {
+            JSValue text_value = JS_GetPropertyStr(ctx, options, "__bodyText");
+            if (!JS_IsUndefined(text_value) && !JS_IsNull(text_value)) {
+                request_data = js_bytes(ctx, text_value, &request_data_length);
+            }
+            JS_FreeValue(ctx, text_value);
+            if (!request_data) {
+                JSValue bytes_value = JS_GetPropertyStr(ctx, options, "__bodyBytes");
+                if (!JS_IsUndefined(bytes_value) && !JS_IsNull(bytes_value))
+                    request_data = fetch_body_bytes(ctx, bytes_value, &request_data_length);
+                JS_FreeValue(ctx, bytes_value);
+            }
+            if (!request_data) {
+                request_data = d_xmalloc(1);
+                request_data[0] = '\0';
+                request_data_length = 0;
+            }
+        }
     }
-    Request *request = start_request(engine, REQUEST_FETCH, url, method, request_data, headers);
-    free(method);
-    free(request_data);
-    if (!request) {
+
+    bool omit = d_eq(credentials, "omit");
+    bool same_origin = !omit && !d_eq(credentials, "include");
+    RedirectMode redirect_mode = REDIRECT_FOLLOW;
+    if (d_eq(redirect, "manual")) redirect_mode = REDIRECT_MANUAL;
+    else if (d_eq(redirect, "error")) redirect_mode = REDIRECT_ERROR;
+
+    bool pre_aborted = false;
+    if (!JS_IsUndefined(signal)) {
+        JSValue aborted = JS_GetPropertyStr(ctx, signal, "aborted");
+        pre_aborted = JS_ToBool(ctx, aborted) > 0;
+        JS_FreeValue(ctx, aborted);
+    }
+    if (pre_aborted) {
+        JSValue reason = JS_GetPropertyStr(ctx, signal, "reason");
+        if (JS_IsUndefined(reason) || JS_IsNull(reason)) {
+            JS_FreeValue(ctx, reason);
+            reason = JS_NewError(ctx);
+            JS_SetPropertyStr(ctx, reason, "message",
+                              js_str(ctx, "The operation was aborted"));
+        }
+        JSValue result = JS_Call(ctx, functions[1], JS_UNDEFINED, 1, &reason);
+        if (JS_IsException(result)) note_exception(engine, "fetch reject");
+        JS_FreeValue(ctx, result);
+        JS_FreeValue(ctx, reason);
         JS_FreeValue(ctx, functions[0]);
         JS_FreeValue(ctx, functions[1]);
-        free(url);
+        JS_FreeValue(ctx, signal);
+        curl_slist_free_all(headers);
+        free(method); free(request_data); free(credentials); free(redirect); free(url);
+        return promise;
+    }
+
+    Request *request = start_request(engine, REQUEST_FETCH, url, method, request_data,
+                                     request_data_length, headers, omit, same_origin,
+                                     redirect_mode, signal);
+    free(method);
+    free(request_data);
+    free(credentials);
+    free(redirect);
+    free(url);
+    if (!request) {
+        JSValue error = JS_NewError(ctx);
+        JS_SetPropertyStr(ctx, error, "message", js_str(ctx, "Failed to start fetch"));
+        JSValue result = JS_Call(ctx, functions[1], JS_UNDEFINED, 1, &error);
+        JS_FreeValue(ctx, result);
+        JS_FreeValue(ctx, error);
+        JS_FreeValue(ctx, functions[0]);
+        JS_FreeValue(ctx, functions[1]);
         return promise;
     }
     request->resolve = functions[0];
     request->reject = functions[1];
-    free(url);
     return promise;
 }
 
@@ -2010,7 +2175,10 @@ static void finish_request(Engine *engine, Request *request)
         if (engine->async_pending > 0) --engine->async_pending;
     } else {
         observe_json_response(engine, request);
-        if (!JS_IsUndefined(request->resolve)) {
+        if (request->redirect_mode == REDIRECT_ERROR &&
+            request->status >= 300 && request->status < 400) {
+            reject_fetch(engine, request, "Failed to fetch: redirect not allowed");
+        } else if (!JS_IsUndefined(request->resolve)) {
             JSValue response = make_response(engine, request);
             JSValue result = JS_Call(engine->context, request->resolve, JS_UNDEFINED, 1, &response);
             if (JS_IsException(result)) note_exception(engine, "fetch resolve");
@@ -2031,6 +2199,22 @@ static void finish_request(Engine *engine, Request *request)
 static void process_network(Engine *engine)
 {
     if (!engine->multi) return;
+    for (size_t i = 0; i < engine->requests.length; ++i) {
+        Request *request = engine->requests.items[i];
+        if (request->completed || JS_IsUndefined(request->signal)) continue;
+        JSValue aborted = JS_GetPropertyStr(engine->context, request->signal, "aborted");
+        bool is_aborted = JS_ToBool(engine->context, aborted) > 0;
+        JS_FreeValue(engine->context, aborted);
+        if (!is_aborted) continue;
+        if (request->easy) {
+            curl_multi_remove_handle(engine->multi, request->easy);
+            curl_easy_cleanup(request->easy);
+            request->easy = NULL;
+        }
+        request->queued = false;
+        request->completed = true;
+        reject_fetch(engine, request, "The operation was aborted");
+    }
     int running = 0;
     curl_multi_perform(engine->multi, &running);
     int messages = 0;
@@ -2325,7 +2509,7 @@ static const char *const HOST_JS[] = {
 "__setWindow('resizeBy', (dx, dy) => __distillSetViewport(__distillViewport.width + (Number(dx) || 0), __distillViewport.height + (Number(dy) || 0)));",
 "__setWindow('setTimeout', setTimeout); __setWindow('clearTimeout', clearTimeout); __setWindow('setInterval', setInterval); __setWindow('clearInterval', clearInterval);",
 "globalThis.requestIdleCallback = callback => setTimeout(() => callback({didTimeout:false, timeRemaining:() => 50}), 1); globalThis.cancelIdleCallback = id => clearTimeout(id); __setWindow('requestIdleCallback', requestIdleCallback); __setWindow('cancelIdleCallback', cancelIdleCallback);",
-"__setWindow('requestAnimationFrame', requestAnimationFrame); __setWindow('fetch', fetch); __setWindow('console', console);",
+"__setWindow('requestAnimationFrame', requestAnimationFrame); __setWindow('console', console);",
 "if (typeof requestAnimationFrame !== 'function') globalThis.requestAnimationFrame = callback => setTimeout(callback, 16); __setWindow('requestAnimationFrame', requestAnimationFrame);",
 "globalThis.__distillScroll = {x:0, y:0};",
 "globalThis.__distillScrollUpdate = function(x, y) {",
@@ -2627,12 +2811,13 @@ static const char *const HOST_JS[] = {
 "__setWindow('history', history);",
 "__distillHistoryEntries.push({state: null, title: document.title || '', url: location.href, scroll: {x: __distillScroll.x, y: __distillScroll.y}});",
 "try {",
-"  location.assign = function(url) { __distillSetLocation(url); };",
-"  location.replace = function(url) { __distillSetLocation(url); };",
-"  location.reload = function() {};",
+"  location.assign = function(url) { const target = __resolveURL(String(url), location.href); __distillSetLocation(target); __distillNavigate('assign', target); };",
+"  location.replace = function(url) { const target = __resolveURL(String(url), location.href); __distillSetLocation(target); __distillNavigate('replace', target); };",
+"  location.reload = function() { __distillNavigate('reload', location.href); };",
 "} catch (error) {}",
+"globalThis.open = function(url, target, features) { if (url == null || String(url) === '') return null; const resolved = __resolveURL(String(url), location.href); __distillNavigate('open', resolved); return null; }; __setWindow('open', globalThis.open);",
 "globalThis.__resolveURL = function(value, baseValue) { const raw = String(value || ''); const fallback = (document.querySelector('base') && document.querySelector('base').getAttribute('href')) || location.href; const base = String(baseValue || fallback); const schemeAt = base.indexOf('://'); const baseOrigin = schemeAt < 0 ? '' : base.slice(0, schemeAt + 3) + base.slice(schemeAt + 3).split(/[/?#]/)[0]; if (/^[a-z]+:/i.test(raw)) return raw; if (raw.startsWith('//')) return (location.protocol || 'https:') + raw; if (raw.startsWith('/')) return baseOrigin + raw; const basePathEnd = base.search(/[?#]/); const basePath = basePathEnd < 0 ? base : base.slice(0, basePathEnd); const prefix = basePath.endsWith('/') ? basePath : basePath.slice(0, basePath.lastIndexOf('/') + 1); const pieces = (prefix + raw).split('/'); const clean = []; for (const piece of pieces) { if (!piece || piece === '.') continue; if (piece === '..') clean.pop(); else clean.push(piece); } return baseOrigin + '/' + clean.join('/'); };",
-"globalThis.URLSearchParams = class { constructor(value='') { this.__pairs=[]; const source=String(value).replace(/^\\?/, ''); for (const part of source ? source.split('&') : []) { const at=part.indexOf('='); const key=decodeURIComponent((at < 0 ? part : part.slice(0, at)).replace(/\\+/g, ' ')); const val=decodeURIComponent((at < 0 ? '' : part.slice(at + 1)).replace(/\\+/g, ' ')); this.__pairs.push([key, val]); } } append(key, value) { this.__pairs.push([String(key), String(value)]); } set(key, value) { this.delete(key); this.append(key, value); } get(key) { const item=this.__pairs.find(pair => pair[0] === String(key)); return item ? item[1] : null; } getAll(key) { return this.__pairs.filter(pair => pair[0] === String(key)).map(pair => pair[1]); } has(key) { return this.__pairs.some(pair => pair[0] === String(key)); } delete(key) { this.__pairs=this.__pairs.filter(pair => pair[0] !== String(key)); } forEach(callback, thisArg) { this.__pairs.forEach(pair => callback.call(thisArg, pair[1], pair[0], this)); } entries() { return this.__pairs[Symbol.iterator](); } keys() { return this.__pairs.map(pair => pair[0])[Symbol.iterator](); } values() { return this.__pairs.map(pair => pair[1])[Symbol.iterator](); } toString() { return this.__pairs.map(pair => encodeURIComponent(pair[0]) + '=' + encodeURIComponent(pair[1])).join('&'); } [Symbol.iterator]() { return this.entries(); } };",
+"globalThis.URLSearchParams = class { constructor(value='') { this.__pairs=[]; const source=String(value).replace(/^\\?/, ''); for (const part of source ? source.split('&') : []) { const at=part.indexOf('='); const key=decodeURIComponent((at < 0 ? part : part.slice(0, at)).replace(/\\+/g, ' ')); const val=decodeURIComponent((at < 0 ? '' : part.slice(at + 1)).replace(/\\+/g, ' ')); this.__pairs.push([key, val]); } } append(key, value) { this.__pairs.push([String(key), String(value)]); } set(key, value) { this.delete(key); this.append(key, value); } get(key) { const item=this.__pairs.find(pair => pair[0] === String(key)); return item ? item[1] : null; } getAll(key) { return this.__pairs.filter(pair => pair[0] === String(key)).map(pair => pair[1]); } has(key) { return this.__pairs.some(pair => pair[0] === String(key)); } delete(key) { this.__pairs=this.__pairs.filter(pair => pair[0] !== String(key)); } forEach(callback, thisArg) { this.__pairs.forEach(pair => callback.call(thisArg, pair[1], pair[0], this)); } entries() { return this.__pairs[Symbol.iterator](); } keys() { return this.__pairs.map(pair => pair[0])[Symbol.iterator](); } values() { return this.__pairs.map(pair => pair[1])[Symbol.iterator](); } toString() { return this.__pairs.map(pair => encodeURIComponent(pair[0]).replace(/%20/g, '+') + '=' + encodeURIComponent(pair[1]).replace(/%20/g, '+')).join('&'); } [Symbol.iterator]() { return this.entries(); } };",
 "globalThis.Headers = class { constructor(init) { this.__items=Object.create(null); if (init) { if (typeof init.forEach === 'function') init.forEach((v,k) => this.append(k,v)); else if (Array.isArray(init)) init.forEach(pair => this.append(pair[0], pair[1])); else Object.keys(init).forEach(k => this.append(k, init[k])); } } append(name,value) { const key=String(name).toLowerCase(); this.__items[key]=this.__items[key] ? this.__items[key]+', '+String(value) : String(value); } set(name,value) { this.__items[String(name).toLowerCase()]=String(value); } get(name) { const value=this.__items[String(name).toLowerCase()]; return value === undefined ? null : value; } has(name) { return Object.prototype.hasOwnProperty.call(this.__items, String(name).toLowerCase()); } delete(name) { delete this.__items[String(name).toLowerCase()]; } forEach(callback,thisArg) { Object.keys(this.__items).forEach(k => callback.call(thisArg,this.__items[k],k,this)); } entries() { return Object.keys(this.__items).map(k => [k,this.__items[k]]); } keys() { return Object.keys(this.__items); } values() { return Object.keys(this.__items).map(k => this.__items[k]); } [Symbol.iterator]() { return this.entries()[Symbol.iterator](); } }; __setWindow('Headers', Headers);",
 "globalThis.URL = class { constructor(value, base) { const href=__resolveURL(value, base); const scheme=href.indexOf('://'); const authorityStart=scheme < 0 ? 0 : scheme + 3; const tail=href.slice(authorityStart); const authorityEnd=tail.search(/[/?#]/); const authority=authorityEnd < 0 ? tail : tail.slice(0, authorityEnd); const rest=authorityEnd < 0 ? '' : tail.slice(authorityEnd); const pathEnd=rest.search(/[?#]/); this.protocol=scheme < 0 ? '' : href.slice(0, scheme + 1); this.origin=scheme < 0 ? '' : href.slice(0, authorityStart) + authority; this.host=authority; this.hostname=authority.replace(/^.*@/, '').replace(/:\\d+$/, ''); this.port=(this.hostname === authority ? '' : authority.slice(authority.lastIndexOf(':') + 1)); this.pathname=pathEnd < 0 ? (rest || '/') : (rest.slice(0, pathEnd) || '/'); const query=rest.indexOf('?'); const hash=rest.indexOf('#'); this.search=query < 0 ? '' : rest.slice(query, hash < 0 ? rest.length : hash); this.hash=hash < 0 ? '' : rest.slice(hash); this.username=''; this.password=''; this.href=this.origin + this.pathname + this.search + this.hash; this.searchParams=new URLSearchParams(this.search); } toString() { return this.href; } toJSON() { return this.href; } static canParse(value, base) { try { new URL(value, base); return true; } catch (e) { return false; } } }; globalThis.URL.createObjectURL = () => 'blob:distill'; globalThis.URL.revokeObjectURL = () => {}; __setWindow('URL', URL); __setWindow('URLSearchParams', URLSearchParams);",
 "globalThis.__anchorPart = function(node, part) { const href = __resolveURL(node.getAttribute('href') || ''); const scheme = href.indexOf('://'); if (scheme < 0) return part === 'href' ? href : ''; const authority = scheme + 3; const tail = href.slice(authority); const end = tail.search(/[/?#]/); const host = end < 0 ? tail : tail.slice(0, end); const rest = end < 0 ? '' : tail.slice(end); const pathEnd = rest.search(/[?#]/); const pathname = pathEnd < 0 ? (rest || '/') : (rest.slice(0, pathEnd) || '/'); const query = rest.indexOf('?'); const hash = rest.indexOf('#'); const search = query < 0 ? '' : rest.slice(query, hash < 0 ? rest.length : hash); const fragment = hash < 0 ? '' : rest.slice(hash); const portAt = host.lastIndexOf(':'); const hasPort = portAt > -1 && host.indexOf(']') < portAt; const hostname = hasPort ? host.slice(0, portAt) : host; const port = hasPort ? host.slice(portAt + 1) : ''; if (part === 'href') return href; if (part === 'protocol') return href.slice(0, scheme + 1); if (part === 'host') return host; if (part === 'hostname') return hostname; if (part === 'port') return port; if (part === 'pathname') return pathname; if (part === 'search') return search; if (part === 'hash') return fragment; return ''; };",
@@ -3672,7 +3857,10 @@ static bool install_host(Engine *engine)
     JS_SetPropertyStr(ctx, engine->global, "location", make_location(engine));
     JS_SetPropertyStr(ctx, engine->window, "location", JS_GetPropertyStr(ctx, engine->global, "location"));
     JS_SetPropertyStr(ctx, engine->document, "location", JS_GetPropertyStr(ctx, engine->global, "location"));
-    JS_SetPropertyStr(ctx, engine->global, "fetch", JS_NewCFunction(ctx, fetch_callback, "fetch", 1));
+    JS_SetPropertyStr(ctx, engine->global, "__distillFetch",
+                      JS_NewCFunction(ctx, fetch_callback, "__distillFetch", 2));
+    JS_SetPropertyStr(ctx, engine->global, "__distillNavigate",
+                      JS_NewCFunction(ctx, navigate_callback, "__distillNavigate", 2));
     JS_SetPropertyStr(ctx, engine->global, "__distillCookieGet",
                       JS_NewCFunction(ctx, cookie_get_callback, "__distillCookieGet", 0));
     JS_SetPropertyStr(ctx, engine->global, "__distillCookieSet",
@@ -3695,6 +3883,13 @@ static bool install_host(Engine *engine)
     for (size_t i = 0; i < sizeof(HOST_JS) / sizeof(HOST_JS[0]); ++i) dbuf_puts(&script, HOST_JS[i]);
     bool ok = evaluate(engine, script.data, script.length, "distill-host.js", JS_EVAL_TYPE_GLOBAL,
                        JS_UNDEFINED);
+    dbuf_free(&script);
+    if (!ok) return false;
+    dbuf_init(&script);
+    for (size_t i = 0; i < sizeof(BROWSER_API_JS) / sizeof(BROWSER_API_JS[0]); ++i)
+        dbuf_puts(&script, BROWSER_API_JS[i]);
+    ok = evaluate(engine, script.data, script.length, "distill-browser-api.js",
+                  JS_EVAL_TYPE_GLOBAL, JS_UNDEFINED);
     dbuf_free(&script);
     return ok;
 }
@@ -3740,7 +3935,9 @@ static bool discover_scripts(Engine *engine)
         char *url = src[0] ? resolve_url(engine->base_url, src) : NULL;
         if (is_async && url) {
             ++engine->async_pending;
-            Request *request = start_request(engine, REQUEST_ASYNC_SCRIPT, url, "GET", NULL, NULL);
+            Request *request = start_request(engine, REQUEST_ASYNC_SCRIPT, url, "GET", NULL, 0,
+                                             NULL, false, false, REDIRECT_FOLLOW,
+                                             JS_UNDEFINED);
             if (!request) {
                 --engine->async_pending;
             } else {
@@ -5868,6 +6065,8 @@ static void engine_cleanup(Engine *engine)
     if (engine->share) curl_share_cleanup(engine->share);
     free(engine->session_path);
     free(engine->script_cookies);
+    free(engine->navigation_url);
+    free(engine->navigation_kind);
     free(engine->external_search);
     free(engine->source_url); free(engine->base_url);
     *engine = (Engine){0};
@@ -6254,6 +6453,19 @@ static void persistent_reply_ready(int generation, const char *actions, bool cha
     fflush(stdout);
 }
 
+static void persistent_emit_navigation(Engine *engine)
+{
+    if (!engine || !engine->navigation_url) return;
+    printf("navigate %s %s\n",
+           engine->navigation_kind && *engine->navigation_kind ? engine->navigation_kind : "assign",
+           engine->navigation_url);
+    fflush(stdout);
+    free(engine->navigation_url);
+    free(engine->navigation_kind);
+    engine->navigation_url = NULL;
+    engine->navigation_kind = NULL;
+}
+
 static void persistent_reply_error(const char *message)
 {
     char *quoted = persistent_quote(message ? message : "action failed");
@@ -6384,6 +6596,169 @@ static bool persistent_dispatch(Engine *engine, const char *kind, long id,
     return ok;
 }
 
+#define DISTILL_IFRAME_MAX 8
+#define DISTILL_IFRAME_DEPTH 2
+#define DISTILL_IFRAME_BYTES (512u * 1024u)
+#define DISTILL_IFRAME_TOTAL_BYTES (1024u * 1024u)
+
+static char *iframe_body_fragment(const char *html, size_t length, size_t *out_length)
+{
+    char *text = d_strndup(html ? html : "", length);
+    char *lower = d_lower(text);
+    size_t begin = 0, finish = length;
+    const char *body = strstr(lower, "<body");
+    if (body) {
+        const char *gt = strchr(body, '>');
+        if (gt) begin = (size_t)(gt - lower) + 1;
+    }
+    const char *end = strstr(lower + begin, "</body");
+    if (end) finish = (size_t)(end - lower);
+    if (finish < begin) finish = begin;
+    char *fragment = d_strndup(text + begin, finish - begin);
+    *out_length = finish - begin;
+    free(lower);
+    free(text);
+    return fragment;
+}
+
+static void iframe_helpers(Engine *engine)
+{
+    static const char source[] =
+        "globalThis.__distillIframeDiscover = function() {"
+        "  const out = []; let next = 1;"
+        "  const nodes = Array.from(document.querySelectorAll('iframe'));"
+        "  for (const node of nodes) {"
+        "    if (node.getAttribute && (node.getAttribute('data-distill-iframe-done') ||"
+        "        node.getAttribute('data-distill-iframe-id'))) continue;"
+        "    const src = node.getAttribute ? (node.getAttribute('src') || '') : '';"
+        "    if (!src) { try { node.setAttribute('data-distill-iframe-done', '1'); } catch (e) {} continue; }"
+        "    let url;"
+        "    try { url = __resolveURL(src, location.href); } catch (e) { continue; }"
+        "    const id = 'd' + (next++);"
+        "    try { node.setAttribute('data-distill-iframe-id', id); } catch (e) {}"
+        "    out.push({id: id, url: String(url)});"
+        "  }"
+        "  return out;"
+        "};"
+        "globalThis.__distillIframeInject = function(id, html) {"
+        "  const node = document.querySelector('iframe[data-distill-iframe-id=\"' + id + '\"]');"
+        "  if (!node) return false;"
+        "  try {"
+        "    const box = document.createElement('div');"
+        "    box.className = 'distill-iframe-content';"
+        "    box.setAttribute('data-distill-iframe-src', '');"
+        "    box.innerHTML = html;"
+        "    if (node.parentNode) node.parentNode.insertBefore(box, node.nextSibling);"
+        "    else if (document.body) document.body.appendChild(box);"
+        "    node.setAttribute('data-distill-iframe-done', '1');"
+        "    return true;"
+        "  } catch (e) { return false; }"
+        "};"
+        "globalThis.__distillIframeDone = function(id) {"
+        "  const node = document.querySelector('iframe[data-distill-iframe-id=\"' + id + '\"]');"
+        "  if (node) { try { node.setAttribute('data-distill-iframe-done', '1'); } catch (e) {} }"
+        "};";
+    JSValue result = JS_Eval(engine->context, source, sizeof(source) - 1,
+                             "distill-iframes.js", JS_EVAL_TYPE_GLOBAL);
+    if (JS_IsException(result)) note_exception(engine, "distill-iframes.js");
+    JS_FreeValue(engine->context, result);
+}
+
+static void iframe_call(Engine *engine, const char *name, const char *id, const char *html)
+{
+    JSValue fn = JS_GetPropertyStr(engine->context, engine->global, name);
+    if (!JS_IsFunction(engine->context, fn)) { JS_FreeValue(engine->context, fn); return; }
+    JSValue args[2] = {js_str(engine->context, id),
+                       html ? js_strn(engine->context, html, strlen(html)) : JS_UNDEFINED};
+    int argc = html ? 2 : 1;
+    JSValue result = JS_Call(engine->context, fn, JS_UNDEFINED, argc, args);
+    if (JS_IsException(result)) note_exception(engine, name);
+    JS_FreeValue(engine->context, result);
+    for (int i = 0; i < argc; ++i) JS_FreeValue(engine->context, args[i]);
+    JS_FreeValue(engine->context, fn);
+}
+
+static void merge_same_origin_iframes(Engine *engine)
+{
+    if (!engine || !engine->context || !engine->source_url) return;
+    iframe_helpers(engine);
+    size_t total = 0;
+    int fetched = 0;
+    for (int depth = 0; depth < DISTILL_IFRAME_DEPTH && fetched < DISTILL_IFRAME_MAX; ++depth) {
+        JSValue found = JS_Eval(engine->context,
+                                "globalThis.__distillIframeDiscover ? __distillIframeDiscover() : []",
+                                strlen("globalThis.__distillIframeDiscover ? __distillIframeDiscover() : []"),
+                                "distill-iframes-discover.js", JS_EVAL_TYPE_GLOBAL);
+        if (JS_IsException(found)) {
+            note_exception(engine, "iframe discovery");
+            JS_FreeValue(engine->context, found);
+            break;
+        }
+        int64_t count = 0;
+        JS_GetLength(engine->context, found, &count);
+        bool any = false;
+        for (int64_t i = 0; i < count && fetched < DISTILL_IFRAME_MAX; ++i) {
+            JSValue item = JS_GetPropertyUint32(engine->context, found, (uint32_t)i);
+            JSValue id_value = JS_GetPropertyStr(engine->context, item, "id");
+            JSValue url_value = JS_GetPropertyStr(engine->context, item, "url");
+            char *id = js_string(engine->context, id_value);
+            char *url = js_string(engine->context, url_value);
+            JS_FreeValue(engine->context, id_value);
+            JS_FreeValue(engine->context, url_value);
+            JS_FreeValue(engine->context, item);
+            if (!*id || !*url || !same_origin_url(url, engine->source_url)) {
+                if (*id) iframe_call(engine, "__distillIframeDone", id, NULL);
+                free(id); free(url);
+                continue;
+            }
+            DBuffer body;
+            dbuf_init(&body);
+            long status = 0;
+            char *effective = NULL;
+            bool ok = fetch_sync_request(engine, url, &body, &status, &effective,
+                                         NULL, NULL, NULL, NULL, NULL, NULL);
+            bool same = !effective || !*effective || same_origin_url(effective, engine->source_url);
+            free(effective);
+            if (ok && same && status >= 200 && status < 400 &&
+                body.length <= DISTILL_IFRAME_BYTES &&
+                total + body.length <= DISTILL_IFRAME_TOTAL_BYTES) {
+                size_t fragment_length = 0;
+                char *fragment = iframe_body_fragment(body.data ? body.data : "", body.length,
+                                                      &fragment_length);
+                JSValue fn = JS_GetPropertyStr(engine->context, engine->global,
+                                               "__distillIframeInject");
+                bool injected = false;
+                if (JS_IsFunction(engine->context, fn)) {
+                    JSValue args[2] = {js_str(engine->context, id),
+                                       js_strn(engine->context, fragment, fragment_length)};
+                    JSValue result = JS_Call(engine->context, fn, JS_UNDEFINED, 2, args);
+                    if (JS_IsException(result)) note_exception(engine, "iframe inject");
+                    else injected = JS_ToBool(engine->context, result) > 0;
+                    JS_FreeValue(engine->context, result);
+                    JS_FreeValue(engine->context, args[0]);
+                    JS_FreeValue(engine->context, args[1]);
+                }
+                JS_FreeValue(engine->context, fn);
+                if (injected) {
+                    total += body.length;
+                    ++fetched;
+                    any = true;
+                } else {
+                    iframe_call(engine, "__distillIframeDone", id, NULL);
+                }
+                free(fragment);
+            } else {
+                iframe_call(engine, "__distillIframeDone", id, NULL);
+            }
+            dbuf_free(&body);
+            free(id);
+            free(url);
+        }
+        JS_FreeValue(engine->context, found);
+        if (!any) break;
+    }
+}
+
 static void persistent_settle(Engine *engine)
 {
     engine->started = clock_ms();
@@ -6392,6 +6767,7 @@ static void persistent_settle(Engine *engine)
     engine->in_script_phase = true;
     settle(engine);
     JS_SetInterruptHandler(engine->runtime, NULL, NULL);
+    merge_same_origin_iframes(engine);
     engine->in_script_phase = false;
     execute_jobs(engine);
 }
@@ -6446,6 +6822,7 @@ static bool persistent_refresh(Engine *engine, const char *initial_html,
     char *actions = persistent_assign_actions(engine);
     persistent_reply_ok(generation, actions, persistent_focus_id(engine), default_action);
     free(actions);
+    persistent_emit_navigation(engine);
     return true;
 }
 
@@ -6474,6 +6851,7 @@ static void persistent_session(Engine *engine, const char *initial_html,
     char *actions = persistent_assign_actions(engine);
     persistent_reply_ready(generation, actions, challenge);
     free(actions);
+    persistent_emit_navigation(engine);
     char line[4096];
     while (fgets(line, sizeof(line), stdin)) {
         line[strcspn(line, "\r\n")] = '\0';
@@ -6589,6 +6967,7 @@ static int run_page(const DEngineRequest *request)
     int zoom = request->zoom;
     const char *request_method = request->request_method;
     const char *request_data = request->request_data, *session_file = request->session_file;
+    const char *request_content_type = request->request_content_type;
     bool progress = request->progress, https_optional = request->https_optional;
     Engine engine = {0};
 #ifdef DISTILL_RENDER
@@ -6625,7 +7004,8 @@ static int run_page(const DEngineRequest *request)
     report_progress(&engine, PROGRESS_FETCH_START, "fetch");
     bool loaded = fetch_sync_request(&engine, engine.source_url, &html, &status,
                                      &effective_url, request_method, request_data,
-                                     &transport, request->search_auth_header,
+                                     request_content_type, &transport,
+                                     request->search_auth_header,
                                      request->search_credential);
     /* The shell guesses https:// for a bare hostname typed in the address bar,
        the way a browser does, and says so by passing --https-optional. A host
@@ -6663,7 +7043,8 @@ static int run_page(const DEngineRequest *request)
         free(engine.base_url);
         engine.base_url = d_strdup(engine.source_url);
         loaded = fetch_sync_request(&engine, engine.source_url, &html, &status,
-                                    &effective_url, request_method, request_data, NULL,
+                                    &effective_url, request_method, request_data,
+                                    request_content_type, NULL,
                                     request->search_auth_header, request->search_credential);
     }
     if (!loaded) {
@@ -6877,6 +7258,9 @@ static int run_page(const DEngineRequest *request)
     /* The settle cap stops page activity; it must not interrupt our own
        final DOM snapshot or extraction pass. */
     JS_SetInterruptHandler(engine.runtime, NULL, NULL);
+#ifdef DISTILL_READER
+    if (!engine.challenge) merge_same_origin_iframes(&engine);
+#endif
     engine.in_script_phase = false;
     run_stats.scripts_ms = clock_ms() - phase_started;
     if (d_measure_enabled()) run_stats.rss_scripts_kib = d_measure_peak_rss_kib();

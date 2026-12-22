@@ -157,6 +157,7 @@ int d_engine_args_parse(DEngineArgs *args, int argc, const char *const *argv, ch
         else if (d_eq(t[i], "--request-method") && more) r->request_method = t[++i];
         else if (d_eq(t[i], "--request-data") && more) request_data = t[++i];
         else if (d_eq(t[i], "--request-data-file") && more) request_data_file = t[++i];
+        else if (d_eq(t[i], "--request-content-type") && more) r->request_content_type = t[++i];
         else if (d_eq(t[i], "--action") && more) r->action_kind = t[++i];
         else if (d_eq(t[i], "--node-id") && more) r->action_node = strtol(t[++i], NULL, 10);
         else if (d_eq(t[i], "--search-auth-header") && more) r->search_auth_header = t[++i];
@@ -203,6 +204,7 @@ int d_engine_args_parse(DEngineArgs *args, int argc, const char *const *argv, ch
         r->zoom < D_ENGINE_ZOOM_MIN || r->zoom > D_ENGINE_ZOOM_MAX ||
         (r->progress && (r->dump_dom || r->extract)) ||
         ((request_data || request_data_file) && (!r->request_method || !d_ieq(r->request_method, "post"))) ||
+        (r->request_content_type && (!r->request_method || !d_ieq(r->request_method, "post"))) ||
         (r->request_method && !d_ieq(r->request_method, "get") && !d_ieq(r->request_method, "post")))
         return 2;
     if (request_data_file) {
@@ -233,7 +235,7 @@ void d_engine_args_free(DEngineArgs *args)
 
 void d_engine_args_usage(FILE *out, const char *program)
 {
-    fprintf(out, "usage: %s --url URL [--dump-dom|--extract|--render FILE|--template FILE|--browse-template FILE|--markdown FILE|--dump-cells FILE|--viewer FILE|--fetch-media FILE] [--browse] [--media-index N] [--save-media FILE] [--width N] [--height N|0] [--font-dir DIR] [--theme warm|night|paper] [--zoom PERCENT] [--native-forms] [--progress] [--https-optional] [--request-method GET|POST] [--request-data DATA|--request-data-file FILE|-] [--session-file FILE] [--storage-file FILE] [--script-cap-ms N] [--memory-limit-mb N] [--max-scripts N] [--max-fetches N] [--js-stack-kib N] [--request FILE|-] [--version]\n", program);
+    fprintf(out, "usage: %s --url URL [--dump-dom|--extract|--render FILE|--template FILE|--browse-template FILE|--markdown FILE|--dump-cells FILE|--viewer FILE|--fetch-media FILE] [--browse] [--media-index N] [--save-media FILE] [--width N] [--height N|0] [--font-dir DIR] [--theme warm|night|paper] [--zoom PERCENT] [--native-forms] [--progress] [--https-optional] [--request-method GET|POST] [--request-data DATA|--request-data-file FILE|-] [--request-content-type TYPE] [--session-file FILE] [--storage-file FILE] [--script-cap-ms N] [--memory-limit-mb N] [--max-scripts N] [--max-fetches N] [--js-stack-kib N] [--request FILE|-] [--version]\n", program);
     fprintf(out, "  --request FILE        read the options from FILE, or stdin when FILE is \"-\": one per\n"
         "                        line, the name without its dashes and then its value, so a\n"
         "                        request never has to go on the command line.\n");
@@ -264,6 +266,9 @@ void d_engine_args_usage(FILE *out, const char *program)
     fprintf(out, "  --request-data-file F read the POST body from a file, or from stdin when F is \"-\".\n");
     fprintf(out, "                        Prefer this for credentials: --request-data puts them in argv,\n");
     fprintf(out, "                        which is visible in the process table and in shell history.\n");
+    fprintf(out, "  --request-content-type TYPE  Content-Type for the POST body, such as\n");
+    fprintf(out, "                        application/x-www-form-urlencoded, text/plain or a\n");
+    fprintf(out, "                        multipart/form-data value with its boundary.\n");
     fprintf(out, "Exit status: 0 content, 2 failure, 3 render failure, 4 a bot challenge,\n"
         "5 TLS refused because the system clock is not trusted.\n");
 }

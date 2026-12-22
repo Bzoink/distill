@@ -298,6 +298,13 @@ target_link_libraries(distill-form-submit-test PRIVATE distill-shell)
 distill_enable_assertions(distill-form-submit-test)
 add_test(NAME distill-form-submit COMMAND distill-form-submit-test)
 
+# Cookie-jar interpretation for document.cookie, independent of a live network.
+add_executable(distill-cookie-test tests/cookie_test.c src/cookie.c)
+target_include_directories(distill-cookie-test PRIVATE src ${CURL_INCLUDE_DIRS})
+target_link_libraries(distill-cookie-test PRIVATE CURL::libcurl)
+distill_enable_assertions(distill-cookie-test)
+add_test(NAME distill-cookie COMMAND distill-cookie-test)
+
 add_executable(distill-shell-input-test tests/shell_input_test.c)
 target_link_libraries(distill-shell-input-test PRIVATE distill-shell)
 distill_enable_assertions(distill-shell-input-test)
@@ -308,7 +315,8 @@ if(NOT WIN32)
     target_link_libraries(distill-shell-session-test PRIVATE distill-shell)
     target_compile_definitions(distill-shell-session-test PRIVATE
         DISTILL_SESSION_FIXTURE="${CMAKE_SOURCE_DIR}/corpus/local/63-persistent.html"
-        DISTILL_SESSION_RESIZE_FIXTURE="${CMAKE_SOURCE_DIR}/corpus/local/68-responsive-resize.html")
+        DISTILL_SESSION_RESIZE_FIXTURE="${CMAKE_SOURCE_DIR}/corpus/local/68-responsive-resize.html"
+        DISTILL_SESSION_RELOAD_FIXTURE="${CMAKE_SOURCE_DIR}/corpus/local/69-nav-reload.html")
     add_dependencies(distill-shell-session-test distill)
     distill_enable_assertions(distill-shell-session-test)
     add_test(NAME distill-shell-session

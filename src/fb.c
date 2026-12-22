@@ -241,14 +241,12 @@ static void set_status(const char *format, ...)
 }
 
 /* Everything this run writes goes in one private directory, removed on a
-   clean exit; a crash can still remove the live cookies, by a path fixed in
-   advance, and put the console back. */
+   clean exit; a crash can still put the console back. The cookie jar lives
+   in the private profile so a login survives a restart. */
 static char run_directory[D_FS_PATH_MAX];
-static char session_path[D_FS_PATH_MAX];
 
 static void emergency_restore(void)
 {
-    if (session_path[0]) d_fs_remove(session_path);
     d_display_emergency_restore();
 }
 
@@ -700,10 +698,11 @@ static FocusKind restore_action_kind;
 static size_t restore_action_index;
 
 static void start_navigation(const char *url, const char *method, const char *body,
-                             bool https_guessed, DNavKind kind)
+                             const char *content_type, bool https_guessed, DNavKind kind)
 {
     DNavOptions options = {.engine = fb.engine, .theme = fb.theme, .zoom = fb.zoom,
                            .session_file = fb.session_file, .storage_file = fb.storage_file,
+                           .request_content_type = content_type,
                            .width = fb.mode.width, .native_forms = true, .persistent = true};
     char *error = NULL;
     if (!d_nav_start(&fb.nav, &options, url, method, body, https_guessed, kind, &error)) {
@@ -714,13 +713,19 @@ static void start_navigation(const char *url, const char *method, const char *bo
     set_status("Loading %s", url);
 }
 
-static void navigate(const char *url, const char *method, const char *body, bool https_guessed)
+static void navigate_with_type(const char *url, const char *method, const char *body,
+                               const char *content_type, bool https_guessed)
 {
     if (!d_address_is_search(url) && !d_page_uri_allowed(url)) {
         set_status("Blocked: not an address a page can be loaded from");
         return;
     }
-    start_navigation(url, method, body, https_guessed, D_NAV_NEW);
+    start_navigation(url, method, body, content_type, https_guessed, D_NAV_NEW);
+}
+
+static void navigate(const char *url, const char *method, const char *body, bool https_guessed)
+{
+    navigate_with_type(url, method, body, NULL, https_guessed);
 }
 
 static void restore_after_action(void)
@@ -759,6 +764,18 @@ static void nav_service(void)
         set_status("%s", d_nav_action_error(&fb.nav));
         return;
     }
+    if (outcome == D_NAV_NAVIGATE) {
+        char *next = d_strdup(d_nav_navigation_url(&fb.nav));
+        DNavKind kind = d_nav_navigation_kind(&fb.nav);
+        d_nav_cancel(&fb.nav);
+        restore_action_view = false;
+        if (next && d_page_uri_allowed(next))
+            start_navigation(next, NULL, NULL, NULL, false, kind);
+        else
+            set_status("Blocked navigation: not an address a page can be loaded from");
+        free(next);
+        return;
+    }
     if (outcome == D_NAV_SESSION_ENDED || outcome == D_NAV_TIMED_OUT) {
         restore_action_view = false;
         set_status(outcome == D_NAV_TIMED_OUT
@@ -772,8 +789,9 @@ static void nav_service(void)
         char *template_path = d_nav_take_template(&fb.nav);
         char *browse_template_path = d_nav_take_browse_template(&fb.nav);
         const DAppPage *previous = d_app_history_current(&fb.history);
-        bool browse = fb.nav.kind == D_NAV_RELOAD && previous && previous->browse;
-        bool ok = fb.nav.kind == D_NAV_RELOAD
+        bool replace = fb.nav.kind == D_NAV_RELOAD && previous;
+        bool browse = replace && previous->browse;
+        bool ok = replace
             ? d_app_history_replace_current(&fb.history, url, template_path, browse_template_path,
                                             fb.theme, fb.zoom, browse, dispose_history_page)
             : d_app_history_push(&fb.history, url, template_path, browse_template_path,
@@ -822,7 +840,7 @@ static void go_forward(void)
 static void reload(void)
 {
     const DAppPage *page = d_app_history_current(&fb.history);
-    if (page) start_navigation(page->url, NULL, NULL, false, D_NAV_RELOAD);
+    if (page) start_navigation(page->url, NULL, NULL, NULL, false, D_NAV_RELOAD);
 }
 
 /* ---- settings ------------------------------------------------------------- */
@@ -1494,7 +1512,8 @@ static void submit_form(size_t submitter)
         set_status("Form not sent: %s", request.unsupported ? request.unsupported : "unsupported encoding");
     else if (status == D_FORM_OK) {
         bool post = !strcmp(request.method, "POST");
-        navigate(request.target, post ? "POST" : NULL, post ? request.body : NULL, false);
+        navigate_with_type(request.target, post ? "POST" : NULL, post ? request.body : NULL,
+                           post ? request.content_type : NULL, false);
     }
     d_form_request_free(&request);
 }
@@ -3643,8 +3662,7 @@ int main(int argc, char **argv)
     snprintf(run_directory, sizeof(run_directory), "%s", directory);
     free(directory);
     d_proc_set_environment("TMPDIR", run_directory);
-    fb.session_file = d_fs_private_file(NULL, "distill-session");
-    if (fb.session_file) snprintf(session_path, sizeof(session_path), "%s", fb.session_file);
+    fb.session_file = d_settings_cookies_path();
     fb.storage_file = d_settings_storage_path();
     /* Where the platform cannot catch a crash, the shell still runs; it just
        cannot put the console back after one. */
@@ -3729,9 +3747,8 @@ int main(int argc, char **argv)
     font_free(&fb.control); font_free(&fb.control_bold);
     if (fb.screen) d_render_destroy(fb.screen);
     d_app_history_clear(&fb.history, dispose_history_page);
-    if (fb.session_file) { d_fs_remove(fb.session_file); free(fb.session_file); }
+    free(fb.session_file);
     free(fb.storage_file);
-    session_path[0] = '\0';
     if (!d_fs_remove_directory(run_directory))
         fprintf(stderr, "distill-fb: %s was not empty on exit\n", run_directory);
     free(fb.engine);

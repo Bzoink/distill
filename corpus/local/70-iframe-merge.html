@@ -1,0 +1,18 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Same-origin iframe merge</title>
+<main>
+  <h1>Frames the article needs</h1>
+  <p id="content">IFRAME-MAIN-TEXT</p>
+  <p>This article embeds a same-origin document, a nested same-origin document,
+  a script-created same-origin frame, and a cross-origin frame that must not be
+  fetched. The readable text of the same-origin frames belongs to the page.</p>
+  <iframe src="/iframe-child.html" title="Child frame"></iframe>
+  <iframe src="https://cross-origin.invalid/secret.html" title="Cross-origin frame"></iframe>
+</main>
+<script>
+  const dynamicFrame = document.createElement('iframe');
+  dynamicFrame.setAttribute('src', '/iframe-script.html');
+  dynamicFrame.setAttribute('title', 'Script-created frame');
+  document.querySelector('main').appendChild(dynamicFrame);
+</script>

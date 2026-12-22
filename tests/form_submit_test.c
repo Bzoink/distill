@@ -52,8 +52,9 @@ static void test_post_and_choices(void)
     assert(!strcmp(request.method, "POST"));
     assert(!strcmp(request.target, "https://example.com/login"));
     assert(!strcmp(request.body, "pw=s3cret&keep=on&size=m&pick=b"));
+    assert(!strcmp(request.content_type, "application/x-www-form-urlencoded"));
     d_form_request_free(&request);
-    assert(!request.body && !request.target);
+    assert(!request.body && !request.target && !request.content_type);
 }
 
 static void test_refusals(void)
@@ -95,12 +96,12 @@ static void test_encodings(void)
     DFormRequest request;
     assert(d_form_build(fields, 3, 2, "https://example.com/u", "post",
                         "multipart/form-data", &request) == D_FORM_UNSUPPORTED_ENCODING);
-    assert(request.unsupported && strstr(request.unsupported, "multipart/form-data"));
+    assert(request.unsupported && strstr(request.unsupported, "file upload"));
     d_form_request_free(&request);
 
     assert(d_form_build(fields, 3, 2, "https://example.com/u", "post",
                         "text/plain", &request) == D_FORM_UNSUPPORTED_ENCODING);
-    assert(request.unsupported && strstr(request.unsupported, "text/plain"));
+    assert(request.unsupported && strstr(request.unsupported, "file upload"));
     d_form_request_free(&request);
 
     assert(d_form_build(fields, 3, 2, "https://example.com/u", "post",
@@ -113,8 +114,39 @@ static void test_encodings(void)
         {.form_index = 0, .tag = "button", .type = "submit", .name = "go", .value = "1"},
     };
     assert(d_form_build(text_only, 2, 1, "https://example.com/u", "post",
+                        "application/x-unknown", &request) == D_FORM_UNSUPPORTED_ENCODING);
+    assert(request.unsupported && strstr(request.unsupported, "application/x-unknown"));
+    d_form_request_free(&request);
+
+    assert(d_form_build(text_only, 2, 1, "https://example.com/u", "post",
                         "APPLICATION/X-WWW-FORM-URLENCODED", &request) == D_FORM_OK);
     assert(!strcmp(request.body, "q=x&go=1"));
+    assert(!strcmp(request.content_type, "application/x-www-form-urlencoded"));
+    d_form_request_free(&request);
+
+    assert(d_form_build(text_only, 2, 1, "https://example.com/u", "post",
+                        "text/plain", &request) == D_FORM_OK);
+    assert(!strcmp(request.body, "q=x\r\ngo=1\r\n"));
+    assert(!strcmp(request.content_type, "text/plain"));
+    d_form_request_free(&request);
+
+    assert(d_form_build(text_only, 2, 1, "https://example.com/u", "post",
+                        "multipart/form-data", &request) == D_FORM_OK);
+    assert(!strncmp(request.content_type, "multipart/form-data; boundary=", 30));
+    const char *boundary = request.content_type + 30;
+    char expected[512];
+    snprintf(expected, sizeof expected,
+             "--%s\r\nContent-Disposition: form-data; name=\"q\"\r\n\r\nx\r\n"
+             "--%s\r\nContent-Disposition: form-data; name=\"go\"\r\n\r\n1\r\n"
+             "--%s--\r\n", boundary, boundary, boundary);
+    assert(!strcmp(request.body, expected));
+    d_form_request_free(&request);
+
+    /* GET ignores the enctype and always sends a urlencoded query. */
+    assert(d_form_build(text_only, 2, 1, "https://example.com/u", "get",
+                        "multipart/form-data", &request) == D_FORM_OK);
+    assert(!strcmp(request.target, "https://example.com/u?q=x&go=1"));
+    assert(!request.body && !request.content_type);
     d_form_request_free(&request);
 }
 

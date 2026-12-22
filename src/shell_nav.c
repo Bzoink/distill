@@ -114,6 +114,8 @@ bool d_nav_start(DShellNav *nav, const DNavOptions *options, const char *url,
     if (https_guessed) d_request_file_add(&request, "https-optional", NULL);
     if (method && *method) d_request_file_add(&request, "request-method", method);
     if (body_path) d_request_file_add(&request, "request-data-file", body_path);
+    if (options->request_content_type)
+        d_request_file_add(&request, "request-content-type", options->request_content_type);
     if (options->session_file) d_request_file_add(&request, "session-file", options->session_file);
     if (options->storage_file) d_request_file_add(&request, "storage-file", options->storage_file);
     d_request_file_add(&request, "script-cap-ms", "5000");
@@ -247,6 +249,17 @@ static void consume_lines(DShellNav *nav)
         } else if (!strncmp(start, "location ", 9) && start[9]) {
             free(nav->location);
             nav->location = d_strdup(start + 9);
+        } else if (!strncmp(start, "navigate ", 9) && start[9]) {
+            char *kind = start + 9;
+            char *space = strchr(kind, ' ');
+            if (space) {
+                *space = '\0';
+                nav->navigation_kind = (d_eq(kind, "replace") || d_eq(kind, "reload"))
+                                           ? D_NAV_RELOAD : D_NAV_NEW;
+                free(nav->navigation_url);
+                nav->navigation_url = d_strdup(space + 1);
+                nav->navigation_pending = true;
+            }
         } else if (nav->persistent && start[0] == '{') {
             consume_reply(nav, start);
         }
@@ -284,6 +297,10 @@ DNavOutcome d_nav_service(DShellNav *nav)
         consume_lines(nav);
     }
     if (d_proc_errors(nav->engine) >= 0) drain(nav, true, &nav->diagnostics);
+    if (nav->navigation_pending) {
+        nav->navigation_pending = false;
+        return D_NAV_NAVIGATE;
+    }
     bool pipes_open = d_proc_output(nav->engine) >= 0 || d_proc_errors(nav->engine) >= 0;
     if (!nav->persistent) {
         if (pipes_open) return D_NAV_RUNNING;
@@ -297,6 +314,7 @@ DNavOutcome d_nav_service(DShellNav *nav)
     }
     if (!nav->loaded) {
         if (pipes_open && !d_proc_poll_exit(nav->engine, NULL)) return D_NAV_RUNNING;
+        nav->session_ended = true;
         if (nav->template_path) d_fs_remove(nav->template_path);
         if (nav->browse_template_path) d_fs_remove(nav->browse_template_path);
         return D_NAV_FAILED;
@@ -325,6 +343,7 @@ DNavOutcome d_nav_service(DShellNav *nav)
         nav->action_pending = false;
         snprintf(nav->action_error, sizeof(nav->action_error), "page session ended");
     }
+    nav->session_ended = true;
     return D_NAV_SESSION_ENDED;
 }
 
@@ -332,6 +351,16 @@ const char *d_nav_final_url(const DShellNav *nav)
 {
     if (d_address_is_search(nav->url)) return nav->url;
     return nav->location && d_page_uri_allowed(nav->location) ? nav->location : nav->url;
+}
+
+const char *d_nav_navigation_url(const DShellNav *nav)
+{
+    return nav ? nav->navigation_url : NULL;
+}
+
+DNavKind d_nav_navigation_kind(const DShellNav *nav)
+{
+    return nav ? nav->navigation_kind : D_NAV_NEW;
 }
 
 char *d_nav_take_template(DShellNav *nav)
@@ -474,9 +503,25 @@ bool d_nav_resize(DShellNav *nav, int width, int height, char **error)
     return true;
 }
 
+/* Ask a live engine to close so it runs its normal cleanup and saves the
+   cookie jar, then fall back to terminating it if it does not finish. */
+static void close_engine(DProc *engine, bool persistent)
+{
+    if (!engine) return;
+    if (persistent && !d_proc_poll_exit(engine, NULL) &&
+        d_proc_write(engine, "CLOSE\n", 6)) {
+        d_proc_close_input(engine);
+        for (int i = 0; i < 50; ++i) {
+            if (d_proc_poll_exit(engine, NULL)) break;
+            d_poll(NULL, 0, 20);
+        }
+    }
+    if (!d_proc_poll_exit(engine, NULL)) d_proc_terminate(engine);
+}
+
 void d_nav_cleanup(DShellNav *nav)
 {
-    if (nav->engine) d_proc_terminate(nav->engine);
+    close_engine(nav->engine, nav->persistent && !nav->session_ended);
     d_proc_free(nav->engine);
     free(nav->default_action);
     if (nav->body_path) { d_fs_remove(nav->body_path); free(nav->body_path); }
@@ -487,13 +532,13 @@ void d_nav_cleanup(DShellNav *nav)
     free(nav->template_path);
     free(nav->browse_template_path);
     free(nav->location);
+    free(nav->navigation_url);
     *nav = (DShellNav){0};
 }
 
 void d_nav_cancel(DShellNav *nav)
 {
     if (!nav->active) return;
-    d_proc_terminate(nav->engine);
     if (nav->template_path) d_fs_remove(nav->template_path);
     if (nav->browse_template_path) d_fs_remove(nav->browse_template_path);
     d_nav_cleanup(nav);

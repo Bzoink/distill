@@ -1,0 +1,92 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Fetch and form body contract</title>
+<main><p id="content">FETCH-PENDING</p></main>
+<script>
+(async () => {
+  const checks = {};
+  const enc = new TextEncoder();
+  const dec = new TextDecoder();
+  const bytes = enc.encode('h\u00e9llo \ud83d\ude00');
+  checks.text = dec.decode(bytes) === 'h\u00e9llo \ud83d\ude00' &&
+                bytes[1] === 0xC3 && bytes[2] === 0xA9;
+
+  const blob = new Blob(['ab', new Uint8Array([0, 255])], {type: 'APPLICATION/X-Test'});
+  checks.blob = blob.size === 4 && blob.type === 'application/x-test';
+  const slice = blob.slice(1, 3);
+  checks.slice = slice.size === 2 && (await slice.text()).startsWith('b');
+  const buffer = await new Blob([new Uint8Array([1, 2, 3])]).arrayBuffer();
+  checks.buffer = buffer.byteLength === 3 && new Uint8Array(buffer)[2] === 3;
+  const file = new File(['hello'], 'note.txt', {type: 'text/plain'});
+  checks.file = file.name === 'note.txt' && file.size === 5 &&
+                (await file.text()) === 'hello' && (file instanceof Blob);
+
+  const form = new FormData();
+  form.append('name', 'Ada Lovelace');
+  form.append('file', new Blob(['hello'], {type: 'text/plain'}), 'note.txt');
+  form.append('name', 'Grace');
+  form.set('name', 'Ada');
+  checks.formdata = form.get('name') === 'Ada' && form.getAll('name').length === 1 &&
+                    form.has('file') && form.get('file').name === 'note.txt';
+  const formResponse = await fetch('/body-echo', {method: 'POST', body: form});
+  const formData = await formResponse.json();
+  checks.multipart = formData.content_type.startsWith('multipart/form-data; boundary=') &&
+    formData.body.includes('Content-Disposition: form-data; name="name"') &&
+    formData.body.includes('Ada') &&
+    formData.body.includes('filename="note.txt"') &&
+    formData.body.includes('hello');
+
+  const params = new URLSearchParams();
+  params.append('alpha', 'beta gamma');
+  const paramsResponse = await fetch('/body-echo', {method: 'POST', body: params});
+  const paramsData = await paramsResponse.json();
+  checks.params = paramsData.content_type.startsWith('application/x-www-form-urlencoded') &&
+                  paramsData.body === 'alpha=beta+gamma';
+
+  const binaryResponse = await fetch('/body-echo', {
+    method: 'POST', body: new Uint8Array([0, 1, 2, 255])
+  });
+  const binaryData = await binaryResponse.json();
+  checks.binary = binaryData.body_hex === '000102ff';
+
+  const textResponse = await fetch('/network-contract');
+  const responseBlob = await textResponse.blob();
+  checks.responseBlob = responseBlob.type.includes('application/json') && responseBlob.size > 0;
+
+  document.cookie = 'fetch_contract=yes; Path=/';
+  const withCookie = await (await fetch('/cookie-echo')).json();
+  const withoutCookie = await (await fetch('/cookie-echo', {credentials: 'omit'})).json();
+  checks.credentials = withCookie.cookie.includes('fetch_contract=yes') &&
+                       !withoutCookie.cookie.includes('fetch_contract=yes');
+
+  const manual = await fetch('/network-redirect', {redirect: 'manual'});
+  checks.redirectManual = manual.status === 302 && manual.redirected === false;
+  let redirectError = false;
+  try { await fetch('/network-redirect', {redirect: 'error'}); }
+  catch (error) { redirectError = true; }
+  const followed = await fetch('/network-redirect');
+  checks.redirect = redirectError && followed.redirected && followed.status === 200;
+
+  const pre = new AbortController();
+  pre.abort();
+  let preAborted = false;
+  try { await fetch('/network-contract', {signal: pre.signal}); }
+  catch (error) { preAborted = true; }
+  const live = new AbortController();
+  const slow = fetch('/slow?ms=2000', {signal: live.signal});
+  setTimeout(() => live.abort(), 30);
+  let liveAborted = false;
+  try { await slow; } catch (error) { liveAborted = true; }
+  checks.signal = preAborted && liveAborted;
+
+  const digest = await crypto.subtle.digest('SHA-256', enc.encode('abc'));
+  const hex = Array.from(new Uint8Array(digest))
+    .map(byte => byte.toString(16).padStart(2, '0')).join('');
+  checks.digest = hex === 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad';
+
+  document.querySelector('#content').textContent =
+    Object.values(checks).every(Boolean)
+      ? 'FETCH-CONTRACT-OK'
+      : 'FETCH-CONTRACT-FAIL:' + JSON.stringify(checks);
+})();
+</script>

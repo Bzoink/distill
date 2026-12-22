@@ -196,6 +196,7 @@ typedef struct {
     char *url;
     char *method;
     char *data;
+    char *content_type;
     char *theme;
     int zoom;
     int width;
@@ -214,6 +215,8 @@ typedef struct {
     char *theme;
     int zoom;
     char *error;
+    char *navigate_url;
+    bool navigate_replace;
     bool ok;
     bool challenge;
     guint serial;
@@ -871,6 +874,7 @@ static void free_load_request(LoadRequest *request)
     g_free(request->url);
     g_free(request->method);
     g_free(request->data);
+    g_free(request->content_type);
     g_free(request->theme);
     load_progress_unref(request->progress);
     g_free(request);
@@ -886,6 +890,7 @@ static void free_load_result(LoadResult *result)
     g_free(result->browse_template_path);
     g_free(result->theme);
     g_free(result->error);
+    g_free(result->navigate_url);
     if (result->session) {
         d_nav_cancel(result->session);
         g_free(result->session);
@@ -912,33 +917,12 @@ static const char *storage_file_path(void)
 static const char *session_file_path(void)
 {
     if (session_file) return session_file;
-    GError *error = NULL;
-    char *path = NULL;
-    int descriptor = g_file_open_tmp("distill-session-XXXXXX", &path, &error);
-    if (descriptor < 0) {
-        if (error) {
-            g_warning("session file: %s", error->message);
-            g_error_free(error);
-        }
-        return NULL;
-    }
-    /* g_file_open_tmp already creates the file 0600; make that explicit
-       because the file holds live session cookies. */
-    if (fchmod(descriptor, S_IRUSR | S_IWUSR) != 0) {
-        close(descriptor);
-        unlink(path);
-        g_free(path);
-        return NULL;
-    }
-    close(descriptor);
-    session_file = path;
+    session_file = d_settings_cookies_path();
     return session_file;
 }
 
-static void session_file_discard(void)
+static void session_file_release(void)
 {
-    if (!session_file) return;
-    unlink(session_file);
     g_free(session_file);
     session_file = NULL;
 }
@@ -1034,6 +1018,8 @@ static void load_worker(GTask *task, gpointer source_object, gpointer task_data,
         .zoom = request->zoom,
         .session_file = session_file_path(),
         .storage_file = storage_file_path(),
+        .request_content_type = request->content_type && *request->content_type
+                                    ? request->content_type : NULL,
         .width = request->width,
         .native_forms = true,
         .persistent = true,
@@ -1066,6 +1052,12 @@ static void load_worker(GTask *task, gpointer source_object, gpointer task_data,
         if (g_cancellable_is_cancelled(cancellable)) {
             d_nav_cancel(nav);
             result->error = g_strdup("cancelled");
+            g_free(nav);
+        } else if (outcome == D_NAV_NAVIGATE) {
+            result->ok = true;
+            result->navigate_url = g_strdup(d_nav_navigation_url(nav));
+            result->navigate_replace = d_nav_navigation_kind(nav) == D_NAV_RELOAD;
+            d_nav_cancel(nav);
             g_free(nav);
         } else if (outcome == D_NAV_LOADED || outcome == D_NAV_CHALLENGE) {
             result->ok = true;
@@ -1549,8 +1541,8 @@ static bool point_in_box(double x, double y, int box_x, int box_y, int width, in
 static void build_document(App *app, const char *template);
 static void collect_page_media(App *app);
 static void app_navigate(App *app, const char *uri, const char *method,
-                         const char *data, bool replace_current,
-                         bool https_guessed);
+                         const char *data, const char *content_type,
+                         bool replace_current, bool https_guessed);
 /* One download mechanism serves both media actions. Audio fetches to a private
    temporary file and hands it to the decoder; a download fetches to the
    destination the reader chose. They differ in where the bytes land and what
@@ -2452,7 +2444,7 @@ static void open_link(App *app, const char *uri)
     if (has_scheme(uri, "mailto") || has_scheme(uri, "tel")) {
         open_external(app, uri);
     } else if (page_uri_allowed(uri)) {
-        app_navigate(app, uri, NULL, NULL, false, false);
+        app_navigate(app, uri, NULL, NULL, NULL, false, false);
     } else {
         open_external(app, uri);
     }
@@ -2877,7 +2869,7 @@ static void form_submit(App *app, const FormControl *submit_control)
     } else if (status == D_FORM_OK) {
         bool post = strcmp(request.method, "POST") == 0;
         app_navigate(app, request.target, post ? "POST" : NULL, post ? request.body : NULL,
-                     false, false);
+                     post ? request.content_type : NULL, false, false);
     }
     d_form_request_free(&request);
 }
@@ -3032,6 +3024,18 @@ static gboolean session_tick(gpointer opaque)
         set_status(app, d_nav_action_error(app->session));
         return G_SOURCE_CONTINUE;
     }
+    if (outcome == D_NAV_NAVIGATE) {
+        char *next = g_strdup(d_nav_navigation_url(app->session));
+        bool replace = d_nav_navigation_kind(app->session) == D_NAV_RELOAD;
+        app->session_source = 0;
+        app_end_session(app);
+        if (next && page_uri_allowed(next))
+            app_navigate(app, next, NULL, NULL, NULL, replace, false);
+        else
+            set_status(app, "Blocked navigation: not an address a page can be loaded from");
+        g_free(next);
+        return G_SOURCE_REMOVE;
+    }
     if (outcome == D_NAV_SESSION_ENDED || outcome == D_NAV_TIMED_OUT) {
         app->restore_action_view = false;
         set_status(app, outcome == D_NAV_TIMED_OUT
@@ -3078,6 +3082,18 @@ static void load_done(GObject *source_object, GAsyncResult *result, gpointer opa
         set_status(app, message);
         g_free(message);
         free_load_result(loaded);
+        app_unref(app);
+        return;
+    }
+    if (loaded->navigate_url) {
+        char *next = g_strdup(loaded->navigate_url);
+        bool replace = loaded->navigate_replace;
+        free_load_result(loaded);
+        if (page_uri_allowed(next))
+            app_navigate(app, next, NULL, NULL, NULL, replace, false);
+        else
+            set_status(app, "Blocked navigation: not an address a page can be loaded from");
+        g_free(next);
         app_unref(app);
         return;
     }
@@ -3131,12 +3147,12 @@ static void load_done(GObject *source_object, GAsyncResult *result, gpointer opa
 }
 
 static void app_begin_load(App *app, const char *uri, const char *method,
-                           const char *data, bool replace_current,
-                           bool https_guessed)
+                           const char *data, const char *content_type,
+                           bool replace_current, bool https_guessed)
 {
     char *unwrapped = unwrap_redirect(uri);
     if (unwrapped) {
-        app_begin_load(app, unwrapped, method, data, replace_current, false);
+        app_begin_load(app, unwrapped, method, data, content_type, replace_current, false);
         g_free(unwrapped);
         return;
     }
@@ -3150,6 +3166,7 @@ static void app_begin_load(App *app, const char *uri, const char *method,
     request->url = g_strdup(uri);
     request->method = g_strdup(method ? method : "");
     request->data = g_strdup(data ? data : "");
+    request->content_type = g_strdup(content_type ? content_type : "");
     request->theme = g_strdup(active_theme_id(app));
     request->zoom = active_zoom(app);
     request->width = reader_page_width(app);
@@ -3170,14 +3187,14 @@ static void app_begin_load(App *app, const char *uri, const char *method,
 }
 
 static void app_navigate(App *app, const char *uri, const char *method,
-                         const char *data, bool replace_current,
-                         bool https_guessed)
+                         const char *data, const char *content_type,
+                         bool replace_current, bool https_guessed)
 {
     if (app->loading) {
         set_status(app, "A page is still loading");
         return;
     }
-    app_begin_load(app, uri, method, data, replace_current, https_guessed);
+    app_begin_load(app, uri, method, data, content_type, replace_current, https_guessed);
 }
 
 /* Does this token name a place, or describe one? The address bar accepts
@@ -3209,7 +3226,7 @@ static void url_activate(GtkWidget *widget, gpointer opaque)
         set_status(app, "Type a URL or a search term");
         return;
     }
-    app_navigate(app, uri, NULL, NULL, false, https_guessed);
+    app_navigate(app, uri, NULL, NULL, NULL, false, https_guessed);
     g_free(uri);
 }
 
@@ -3376,7 +3393,7 @@ static void theme_changed(GtkCheckMenuItem *item, gpointer opaque)
     update_form_style(app, theme, active_zoom(app));
     const DAppPage *page = d_app_history_current(&app->history);
     if (!page || strcmp(theme, page->theme) == 0) return;
-    app_begin_load(app, page->url, NULL, NULL, true, false);
+    app_begin_load(app, page->url, NULL, NULL, NULL, true, false);
 }
 
 /* Zoom is laid out by the engine, not scaled after the fact, so changing it
@@ -3393,7 +3410,7 @@ static void apply_zoom(App *app, int zoom)
     g_free(message);
     const DAppPage *page = d_app_history_current(&app->history);
     if (!page || page->zoom == zoom) return;
-    app_begin_load(app, page->url, NULL, NULL, true, false);
+    app_begin_load(app, page->url, NULL, NULL, NULL, true, false);
 }
 
 static void zoom_changed(GtkCheckMenuItem *item, gpointer opaque)
@@ -3841,10 +3858,10 @@ static void app_activate(GtkApplication *application, gpointer opaque)
        is what they asked for in general, and only stands in when there is no
        other instruction. */
     if (initial_url && *initial_url) {
-        app_begin_load(app, initial_url, NULL, NULL, false, false);
+        app_begin_load(app, initial_url, NULL, NULL, NULL, false, false);
     } else {
         char *start = start_page_url();
-        if (start) app_begin_load(app, start, NULL, NULL, false, false);
+        if (start) app_begin_load(app, start, NULL, NULL, NULL, false, false);
         g_free(start);
     }
 }
@@ -4544,7 +4561,7 @@ int main(int argc, char **argv)
     g_signal_connect(application, "activate", G_CALLBACK(app_activate), (gpointer)initial_url);
     int result = g_application_run(G_APPLICATION(application), 0, NULL);
     g_object_unref(application);
-    session_file_discard();
+    session_file_release();
     g_free(storage_file);
     storage_file = NULL;
     return result;
