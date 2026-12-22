@@ -177,6 +177,159 @@ static void test_font_metrics(void)
     d_page_destroy(page);
 }
 
+static void test_flex_wrap(void)
+{
+    const char *html =
+        "<!doctype html><style>html,body{margin:0}body{font-size:18px;line-height:20px}"
+        ".row{display:flex;flex-wrap:wrap;width:200px;column-gap:10px;row-gap:15px}"
+        ".item{width:80px;height:20px}</style>"
+        "<div class='row'><div class='item'>A</div><div class='item'>B</div>"
+        "<div class='item'>C</div><div class='item'>D</div></div>";
+    DPage *page = d_page_create(html, 400, 300, DISTILL_TEST_FONT_DIR);
+    assert(page);
+    Runs runs = runs_of(page);
+    const DTextBox *a = run_with(&runs, "A");
+    const DTextBox *b = run_with(&runs, "B");
+    const DTextBox *c = run_with(&runs, "C");
+    const DTextBox *d = run_with(&runs, "D");
+    assert(a && b && c && d);
+    assert(b->x - a->x == 90);
+    assert(c->x == a->x && c->y - a->y == 35);
+    assert(d->x - c->x == 90 && d->y == c->y);
+    runs_free(&runs);
+    d_page_destroy(page);
+}
+
+static void test_flex_percentage_gap_and_shrink(void)
+{
+    const char *html =
+        "<!doctype html><style>html,body{margin:0}body{font-size:18px;line-height:20px}"
+        ".gap{display:flex;width:200px;column-gap:10%}"
+        ".gap div{width:50px;height:20px}"
+        ".shrink{display:flex;width:100px}"
+        ".a{width:80px;flex-shrink:2;height:20px}"
+        ".b{width:80px;flex-shrink:1;height:20px}</style>"
+        "<div class='gap'><div>A</div><div>B</div></div>"
+        "<div class='shrink'><div class='a'>C</div><div class='b'>D</div></div>";
+    DPage *page = d_page_create(html, 400, 300, DISTILL_TEST_FONT_DIR);
+    assert(page);
+    Runs runs = runs_of(page);
+    const DTextBox *a = run_with(&runs, "A");
+    const DTextBox *b = run_with(&runs, "B");
+    const DTextBox *c = run_with(&runs, "C");
+    const DTextBox *d = run_with(&runs, "D");
+    assert(a && b && c && d);
+    assert(b->x - a->x == 70);
+    assert(d->x - c->x == 40);
+    runs_free(&runs);
+    d_page_destroy(page);
+}
+
+static void test_grid_areas_and_spans(void)
+{
+    const char *html =
+        "<!doctype html><style>html,body{margin:0}body{font-size:18px;line-height:20px}"
+        ".areas{display:grid;width:300px;grid-template-columns:100px 200px;"
+        "grid-template-rows:30px 40px;grid-template-areas:\"head head\" \"side main\"}"
+        ".head{grid-area:head}.side{grid-area:side}.main{grid-area:main}"
+        ".spans{display:grid;width:340px;grid-template-columns:100px 100px 100px;"
+        "column-gap:10px;row-gap:5px}"
+        ".wide{grid-column:span 2;height:20px}.side2{height:20px}"
+        ".tall{grid-row:span 2;height:45px}.tail{grid-column:2 / span 2;height:20px}"
+        ".auto{display:grid;width:400px;grid-template-columns:auto 1fr;column-gap:10px}"
+        ".label{width:80px;height:20px}.value{height:20px}</style>"
+        "<div class='areas'><div class='head'>Head</div><div class='side'>Side</div>"
+        "<div class='main'>Main</div></div>"
+        "<div class='spans'><div class='wide'>Wide</div><div class='side2'>Side2</div>"
+        "<div class='tall'>Tall</div><div class='tail'>Tail</div></div>"
+        "<div class='auto'><div class='label'>Label</div><div class='value'>Value</div></div>";
+    DPage *page = d_page_create(html, 500, 500, DISTILL_TEST_FONT_DIR);
+    assert(page);
+    Runs runs = runs_of(page);
+    const DTextBox *head = run_with(&runs, "Head");
+    const DTextBox *side = run_with(&runs, "Side");
+    const DTextBox *main = run_with(&runs, "Main");
+    const DTextBox *wide = run_with(&runs, "Wide");
+    const DTextBox *side2 = run_with(&runs, "Side2");
+    const DTextBox *tall = run_with(&runs, "Tall");
+    const DTextBox *tail = run_with(&runs, "Tail");
+    const DTextBox *label = run_with(&runs, "Label");
+    const DTextBox *value = run_with(&runs, "Value");
+    assert(head && side && main && wide && side2 && tall && tail && label && value);
+    assert(side->x == head->x && side->y - head->y == 30);
+    assert(main->x - head->x == 100 && main->y == side->y);
+    assert(side2->x - wide->x == 220);
+    assert(tall->x == wide->x && tall->y - wide->y == 25);
+    assert(tail->x - wide->x == 110 && tail->y == tall->y);
+    assert(value->x - label->x == 90);
+    runs_free(&runs);
+    d_page_destroy(page);
+}
+
+static void test_table_spans(void)
+{
+    const char *html =
+        "<!doctype html><style>html,body{margin:0}body{font-size:18px;line-height:20px}"
+        "table{border-collapse:collapse;width:300px}"
+        "td{width:100px;height:20px;padding:0;border:0}</style>"
+        "<table><tr><td colspan='2'>Wide</td><td>Corner</td></tr>"
+        "<tr><td>Left</td><td rowspan='2'>Tall</td><td>Right</td></tr>"
+        "<tr><td>Bottom</td><td>Last</td></tr></table>";
+    DPage *page = d_page_create(html, 500, 400, DISTILL_TEST_FONT_DIR);
+    assert(page);
+    Runs runs = runs_of(page);
+    const DTextBox *wide = run_with(&runs, "Wide");
+    const DTextBox *corner = run_with(&runs, "Corner");
+    const DTextBox *left = run_with(&runs, "Left");
+    const DTextBox *tall = run_with(&runs, "Tall");
+    const DTextBox *right = run_with(&runs, "Right");
+    const DTextBox *bottom = run_with(&runs, "Bottom");
+    const DTextBox *last = run_with(&runs, "Last");
+    assert(wide && corner && left && tall && right && bottom && last);
+    assert(corner->x - wide->x == 200 && corner->y == wide->y);
+    assert(left->x == wide->x && left->y - wide->y == 20);
+    assert(tall->x - wide->x == 100 && tall->y == left->y);
+    assert(right->x - wide->x == 200 && right->y == left->y);
+    assert(bottom->x == wide->x && bottom->y - wide->y == 40);
+    assert(last->x - wide->x == 200 && last->y == bottom->y);
+    runs_free(&runs);
+    d_page_destroy(page);
+}
+
+static void test_sticky_static_offset(void)
+{
+    const char *html =
+        "<!doctype html><style>html,body{margin:0}body{font-size:18px;line-height:20px}"
+        ".wrap{height:100px}.sticky{position:sticky;top:5px;left:7px;height:20px}</style>"
+        "<div class='wrap'><div class='sticky'>Sticky</div></div>";
+    DPage *page = d_page_create(html, 300, 200, DISTILL_TEST_FONT_DIR);
+    assert(page);
+    Runs runs = runs_of(page);
+    const DTextBox *sticky = run_with(&runs, "Sticky");
+    assert(sticky);
+    assert(sticky->x == 7 && sticky->y == 5);
+    runs_free(&runs);
+    d_page_destroy(page);
+}
+
+static void test_stacking_order_paint(void)
+{
+    const char *html =
+        "<!doctype html><style>html,body{margin:0}"
+        ".wrap{position:relative;width:100px;height:100px}"
+        ".low{position:absolute;left:0;top:0;width:60px;height:60px;background:#ff0000;z-index:5}"
+        ".high{position:absolute;left:0;top:0;width:60px;height:60px;background:#00ff00;z-index:2}</style>"
+        "<div class='wrap'><div class='low'>L</div><div class='high'>H</div></div>";
+    DPage *page = d_page_create(html, 200, 200, DISTILL_TEST_FONT_DIR);
+    assert(page && d_page_paint(page, 0));
+    DRenderPixels pixels;
+    assert(d_page_pixels(page, &pixels) && pixels.data && pixels.stride >= pixels.width * 4);
+    const unsigned char *row = (const unsigned char *)pixels.data + (size_t)10 * (size_t)pixels.stride;
+    uint32_t color = ((const uint32_t *)row)[10];
+    assert(((color >> 16) & 0xff) > 200 && ((color >> 8) & 0xff) < 60);
+    d_page_destroy(page);
+}
+
 int main(void)
 {
     test_flex_row();
@@ -185,6 +338,12 @@ int main(void)
     test_positioning();
     test_box_model_and_table();
     test_font_metrics();
+    test_flex_wrap();
+    test_flex_percentage_gap_and_shrink();
+    test_grid_areas_and_spans();
+    test_table_spans();
+    test_sticky_static_offset();
+    test_stacking_order_paint();
     puts("layout phase6: ok");
     return 0;
 }

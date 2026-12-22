@@ -28,18 +28,24 @@ arbitrary site CSS.
 ## Supported in Phase 6
 
 - **Flex**: `display:flex` / `inline-flex`, row/column and reverse directions,
-  `gap` / `row-gap` / `column-gap`, `flex-grow`, `flex-basis`, the basic `flex`
-  shorthand, `justify-content` (start, center, end, space-between,
-  space-around), and `align-items` (start, center, end, stretch).
+  `flex-wrap` (`wrap`, `wrap-reverse`), `gap` / `row-gap` / `column-gap`
+  including percentages, `flex-grow`, `flex-shrink`, `flex-basis`, the `flex`
+  shorthand, intrinsic min/max sizing, `justify-content` (start, center, end,
+  space-between, space-around), and `align-items` (start, center, end,
+  stretch).
 - **Grid**: `display:grid` / `inline-grid`, `grid-template-columns` and
   `grid-template-rows` with px, em, %, auto, `fr`, and `repeat(n, track)`,
-  row-major auto-placement, and `gap` / `row-gap` / `column-gap`.
-- **Positioning**: `position: static | relative | absolute | fixed`, with
-  `top`, `right`, `bottom`, and `left`; relative offsets do not change flow,
-  and absolute/fixed children are taken out of normal flow.
-- **Existing box model**: margins, padding, borders, `box-sizing`, tables with
-  automatic columns and collapsed borders, and font-size/line-height metrics
-  remain covered and pinned by regression assertions.
+  intrinsic `auto` track sizing, row-major auto-placement, `grid-column` /
+  `grid-row` spans and line numbers, `grid-template-areas` / `grid-area`,
+  and percentage gaps.
+- **Positioning**: `position: static | relative | absolute | fixed | sticky`,
+  with `top`, `right`, `bottom`, and `left`; relative and static sticky offsets
+  do not change flow, and absolute/fixed children are taken out of normal flow.
+  Direct-child `z-index` ordering controls paint order.
+- **Tables**: automatic columns, collapsed borders, `colspan`, and `rowspan`.
+- **Existing box model**: margins, padding, borders, `box-sizing`, and
+  font-size/line-height metrics remain covered and pinned by regression
+  assertions.
 
 ## Fixtures and targets
 
@@ -51,12 +57,18 @@ arbitrary site CSS.
 | Positioning | relative and absolute offsets | relative box at (20,10), absolute at (30,40) |
 | Box model and table | border-box, margins, padding, table cells | content starts at (29,17); second cell is to the right on the same row |
 | Font metrics | `line-height:30px` | consecutive paragraph runs differ by 30 px vertically |
+| Flex wrap | `flex-wrap:wrap`, row and column gaps | wrapped line starts at x 0 and y 35; next item is 90 px right |
+| Flex gap and shrink | percentage column gap, `flex-shrink` weighting | gap produces 70 px delta; 2:1 shrink produces 40 px delta |
+| Grid areas and spans | `grid-template-areas`, `grid-column: span`, `grid-row: span`, intrinsic auto column | named boxes land in their areas; spanning cells use the spanned tracks; `auto` column is 80 px |
+| Table spans | `colspan` and `rowspan` | cells after spans land in the next free column; rowspan keeps following row aligned |
+| Sticky static offset | `position:sticky` with `top`/`left` | static offset is 7 px right and 5 px down |
+| Stacking order | overlapping `z-index` boxes | higher `z-index` paints above later document-order boxes |
 
 Regression suite: `tests/layout_phase6_test.c`, registered as
 `distill-layout-phase6` in CTest.
 
 ## Deliberately out of scope
 
-Full browser flexbox/grid line breaking and alignment beyond the subset above,
-percentage gaps, grid spans and named areas, sticky positioning, stacking
-contexts/z-index, and pixel-identical layout for arbitrary third-party CSS.
+Scroll-dependent sticky pinning, full stacking-context trees beyond
+direct-child `z-index` ordering, richer font metrics (kerning/features), and
+pixel-identical layout for arbitrary third-party CSS.

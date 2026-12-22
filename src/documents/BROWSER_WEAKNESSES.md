@@ -307,12 +307,16 @@ These are not required to close the original plan, but are useful next steps.
 
 ### Layout and extraction
 
-5. **Extend Phase 6 layout coverage**
-   - Expand flex/grid support: `flex-wrap`, intrinsic sizing, percentage gaps,
-     grid spans and named areas.
-   - Add `sticky` positioning, stacking contexts, table `rowspan`/`colspan`
-     and richer font metrics.
-   - Add geometry and paint fixtures before widening each area.
+5. **Partially implemented: Extend Phase 6 layout coverage**
+   - Flex supports `flex-wrap`/`wrap-reverse`, `flex-shrink`, intrinsic
+     min/max sizing and percentage gaps.
+   - Grid supports intrinsic `auto` tracks, column/row spans and
+     `grid-template-areas`/`grid-area`.
+   - Tables support `colspan` and `rowspan`; direct-child `z-index` ordering
+     controls paint order; `position:sticky` is parsed with static offsets.
+   - Remaining: scroll-dependent sticky pinning, full stacking-context trees,
+     and richer font metrics. Geometry and paint assertions were added to
+     `distill-layout-phase6`.
 
 6. **CSS fidelity**
    - Resolve `@import` inside inline `<style>` blocks as well as linked
@@ -350,6 +354,7 @@ These are not required to close the original plan, but are useful next steps.
 
 ### Recommended next order
 
-1. Expanded Phase 6 layout coverage.
-2. CSS fidelity and `@import` in inline styles.
+1. CSS fidelity and `@import` in inline styles.
+2. Remaining Phase 6 layout coverage: scroll sticky, stacking contexts and
+   font metrics.
 3. Cross-origin iframe policy and `window.open` policy.

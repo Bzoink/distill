@@ -40,6 +40,7 @@
 #include <lexbor/html/interfaces/document.h>
 #include <lexbor/html/interfaces/element.h>
 
+#include <limits.h>
 #include <math.h>
 
 #define LAYOUT_DEPTH_MAX 48
@@ -75,8 +76,9 @@ typedef enum {
     DISPLAY_FLEX, DISPLAY_GRID,
 } Display;
 
-typedef enum { POS_STATIC, POS_RELATIVE, POS_ABSOLUTE, POS_FIXED } Position;
+typedef enum { POS_STATIC, POS_RELATIVE, POS_ABSOLUTE, POS_FIXED, POS_STICKY } Position;
 typedef enum { FLEX_ROW, FLEX_ROW_REVERSE, FLEX_COLUMN, FLEX_COLUMN_REVERSE } FlexDirection;
+typedef enum { FLEX_NOWRAP, FLEX_WRAP, FLEX_WRAP_REVERSE } FlexWrap;
 typedef enum { JUSTIFY_START, JUSTIFY_CENTER, JUSTIFY_END, JUSTIFY_BETWEEN, JUSTIFY_AROUND } Justify;
 typedef enum { CROSS_START, CROSS_CENTER, CROSS_END, CROSS_STRETCH } AlignItems;
 #define GRID_TRACKS_MAX 8
@@ -97,9 +99,11 @@ struct Style {
     uint8_t display, white_space, text_align, vertical_align, list_style;
     uint8_t font_style_italic, decoration, overflow_hidden, border_box, collapse;
     uint8_t visible, text_transform, background_repeat;
-    uint8_t position, flex_direction, justify_content, align_items;
+    uint8_t position, flex_direction, justify_content, align_items, flex_wrap;
     int font_weight;
     int font_size;
+    int z_index;
+    bool z_index_set;
     float scale;
     Len line_height_css;           /* as specified, inherited as specified */
     int line_height;               /* computed, px */
@@ -107,9 +111,12 @@ struct Style {
     Len width, height, min_width, max_width, min_height, max_height;
     Len top, right, bottom, left;
     Len gap_row, gap_column;
-    Len flex_grow, flex_basis;
+    Len flex_grow, flex_shrink, flex_basis;
     Len grid_columns[GRID_TRACKS_MAX], grid_rows[GRID_TRACKS_MAX];
     uint8_t grid_column_count, grid_row_count;
+    const char *grid_areas;
+    const char *grid_area_name;
+    int grid_column_start, grid_column_span, grid_row_start, grid_row_span;
     Len border_width_css[4];
     int border_width[4];           /* px; 0 when the style is none */
     bool border_solid[4];
@@ -659,6 +666,83 @@ static bool parse_number_value(const char *value, Len *out)
     return true;
 }
 
+static bool parse_grid_part(const char *text, size_t length, int *line, int *span)
+{
+    char token[64];
+    while (length && d_isspace(*text)) { ++text; --length; }
+    while (length && d_isspace(text[length - 1])) --length;
+    if (!length || length >= sizeof(token)) return false;
+    memcpy(token, text, length);
+    token[length] = '\0';
+    if (word_is(token, "auto")) { *line = 0; *span = 1; return true; }
+    const char *p = token;
+    if (!d_ncasecmp(p, "span", 4) && (d_isspace(p[4]) || !p[4])) {
+        p += 4;
+        while (d_isspace(*p)) ++p;
+        char *end = NULL;
+        long n = strtol(p, &end, 10);
+        if (end == p || n < 1 || n > GRID_TRACKS_MAX) return false;
+        *line = 0;
+        *span = (int)n;
+        return true;
+    }
+    char *end = NULL;
+    long n = strtol(p, &end, 10);
+    while (end && d_isspace(*end)) ++end;
+    if (end == p || (end && *end) || n < -GRID_TRACKS_MAX || n > GRID_TRACKS_MAX || n == 0) return false;
+    *line = (int)n;
+    *span = 1;
+    return true;
+}
+
+static bool parse_grid_span(const char *value, int *start, int *span)
+{
+    *start = 0;
+    *span = 1;
+    const char *slash = strchr(value, '/');
+    if (!slash) return parse_grid_part(value, strlen(value), start, span);
+    int start_line = 0, start_span = 1, end_line = 0, end_span = 1;
+    if (!parse_grid_part(value, (size_t)(slash - value), &start_line, &start_span)) return false;
+    if (!parse_grid_part(slash + 1, strlen(slash + 1), &end_line, &end_span)) return false;
+    if (start_line > 0 && end_line > start_line) {
+        *start = start_line;
+        *span = end_line - start_line;
+    } else if (start_span > 1) {
+        *start = start_line > 0 ? start_line : 0;
+        *span = start_span;
+    } else if (end_span > 1) {
+        *start = start_line > 0 ? start_line : 0;
+        *span = end_span;
+    } else {
+        *start = start_line > 0 ? start_line : 0;
+        *span = 1;
+    }
+    return true;
+}
+
+static bool parse_grid_line_span(const char *start_text, size_t start_len,
+                                 const char *end_text, size_t end_len,
+                                 int *start, int *span)
+{
+    int start_line = 0, start_span = 1, end_line = 0, end_span = 1;
+    parse_grid_part(start_text, start_len, &start_line, &start_span);
+    parse_grid_part(end_text, end_len, &end_line, &end_span);
+    if (start_line > 0 && end_line > start_line) {
+        *start = start_line;
+        *span = end_line - start_line;
+    } else if (start_span > 1) {
+        *start = start_line > 0 ? start_line : 0;
+        *span = start_span;
+    } else if (end_span > 1) {
+        *start = start_line > 0 ? start_line : 0;
+        *span = end_span;
+    } else {
+        *start = start_line > 0 ? start_line : 0;
+        *span = 1;
+    }
+    return true;
+}
+
 static int hex_digit(char c)
 {
     if (c >= '0' && c <= '9') return c - '0';
@@ -1015,7 +1099,8 @@ static void apply_declaration(Style *style, const Style *parent, const char *nam
     } else if (!strcmp(name, "position")) {
         style->position = word_is(value, "relative") ? POS_RELATIVE :
                           word_is(value, "absolute") ? POS_ABSOLUTE :
-                          word_is(value, "fixed") ? POS_FIXED : POS_STATIC;
+                          word_is(value, "fixed") ? POS_FIXED :
+                          word_is(value, "sticky") ? POS_STICKY : POS_STATIC;
     } else if (!strcmp(name, "top") || !strcmp(name, "right") ||
                !strcmp(name, "bottom") || !strcmp(name, "left")) {
         Len len;
@@ -1051,28 +1136,73 @@ static void apply_declaration(Style *style, const Style *parent, const char *nam
         if (!strcmp(name, "row-gap")) style->gap_row = a;
         else if (!strcmp(name, "column-gap")) style->gap_column = a;
         else { style->gap_row = a; style->gap_column = have_second ? b : a; }
+    } else if (!strcmp(name, "flex-wrap")) {
+        style->flex_wrap = word_is(value, "wrap") ? FLEX_WRAP :
+                           word_is(value, "wrap-reverse") ? FLEX_WRAP_REVERSE : FLEX_NOWRAP;
+    } else if (!strcmp(name, "flex-flow")) {
+        char token[64];
+        const char *cursor = value;
+        while (next_token(&cursor, token, sizeof(token))) {
+            if (word_is(token, "row")) style->flex_direction = FLEX_ROW;
+            else if (word_is(token, "row-reverse")) style->flex_direction = FLEX_ROW_REVERSE;
+            else if (word_is(token, "column")) style->flex_direction = FLEX_COLUMN;
+            else if (word_is(token, "column-reverse")) style->flex_direction = FLEX_COLUMN_REVERSE;
+            else if (word_is(token, "nowrap")) style->flex_wrap = FLEX_NOWRAP;
+            else if (word_is(token, "wrap")) style->flex_wrap = FLEX_WRAP;
+            else if (word_is(token, "wrap-reverse")) style->flex_wrap = FLEX_WRAP_REVERSE;
+        }
     } else if (!strcmp(name, "flex-grow")) {
         Len len;
         if (parse_number_value(value, &len)) style->flex_grow = len;
+    } else if (!strcmp(name, "flex-shrink")) {
+        Len len;
+        if (parse_number_value(value, &len)) style->flex_shrink = len;
     } else if (!strcmp(name, "flex-basis")) {
         Len len;
         if (parse_len(value, &len)) style->flex_basis = len;
     } else if (!strcmp(name, "flex")) {
         if (word_is(value, "none")) {
             style->flex_grow = (Len){0, U_NUMBER};
+            style->flex_shrink = (Len){0, U_NUMBER};
+            style->flex_basis = LEN_AUTO;
+        } else if (word_is(value, "auto")) {
+            style->flex_grow = (Len){1, U_NUMBER};
+            style->flex_shrink = (Len){1, U_NUMBER};
+            style->flex_basis = LEN_AUTO;
+        } else if (word_is(value, "initial")) {
+            style->flex_grow = (Len){0, U_NUMBER};
+            style->flex_shrink = (Len){1, U_NUMBER};
             style->flex_basis = LEN_AUTO;
         } else {
-            char token[64];
+            char tokens[3][64];
+            int count = 0;
             const char *cursor = value;
-            int index = 0;
-            while (index < 3 && next_token(&cursor, token, sizeof(token))) {
-                Len len;
-                if (index == 0 && parse_number_value(token, &len)) style->flex_grow = len;
-                else if (parse_len(token, &len)) {
-                    if (word_is(token, "auto")) style->flex_basis = LEN_AUTO;
-                    else style->flex_basis = len;
+            while (count < 3 && next_token(&cursor, tokens[count], sizeof(tokens[count]))) ++count;
+            Len first = {0, U_NUMBER};
+            bool first_number = count > 0 && parse_number_value(tokens[0], &first) && first.unit == U_NUMBER;
+            if (first_number) {
+                style->flex_grow = first;
+                style->flex_shrink = (Len){1, U_NUMBER};
+                style->flex_basis = (Len){0, U_PX};
+                if (count >= 2) {
+                    Len second = {0, U_NUMBER};
+                    bool second_number = parse_number_value(tokens[1], &second) && second.unit == U_NUMBER;
+                    if (second_number) {
+                        style->flex_shrink = second;
+                        if (count >= 3) {
+                            Len basis;
+                            if (parse_len(tokens[2], &basis)) style->flex_basis = basis;
+                        }
+                    } else {
+                        Len basis;
+                        if (parse_len(tokens[1], &basis)) style->flex_basis = basis;
+                    }
                 }
-                ++index;
+            } else if (count > 0) {
+                style->flex_grow = (Len){1, U_NUMBER};
+                style->flex_shrink = (Len){1, U_NUMBER};
+                Len basis;
+                if (parse_len(tokens[0], &basis)) style->flex_basis = basis;
             }
         }
     } else if (!strcmp(name, "grid-template-columns") || !strcmp(name, "grid-template-rows")) {
@@ -1085,6 +1215,82 @@ static void apply_declaration(Style *style, const Style *parent, const char *nam
             } else {
                 memcpy(style->grid_rows, tracks, count * sizeof(*tracks));
                 style->grid_row_count = count;
+            }
+        }
+    } else if (!strcmp(name, "grid-template-areas")) {
+        style->grid_areas = word_is(value, "none") ? NULL : value;
+    } else if (!strcmp(name, "grid-column-start")) {
+        int line = 0, span = 1;
+        if (parse_grid_part(value, strlen(value), &line, &span)) {
+            style->grid_column_start = line;
+            style->grid_column_span = span;
+        }
+    } else if (!strcmp(name, "grid-column-end")) {
+        int line = 0, span = 1;
+        if (parse_grid_part(value, strlen(value), &line, &span)) {
+            if (line > 0 && style->grid_column_start > 0 && line > style->grid_column_start)
+                style->grid_column_span = line - style->grid_column_start;
+            else if (span > 1) style->grid_column_span = span;
+        }
+    } else if (!strcmp(name, "grid-row-start")) {
+        int line = 0, span = 1;
+        if (parse_grid_part(value, strlen(value), &line, &span)) {
+            style->grid_row_start = line;
+            style->grid_row_span = span;
+        }
+    } else if (!strcmp(name, "grid-row-end")) {
+        int line = 0, span = 1;
+        if (parse_grid_part(value, strlen(value), &line, &span)) {
+            if (line > 0 && style->grid_row_start > 0 && line > style->grid_row_start)
+                style->grid_row_span = line - style->grid_row_start;
+            else if (span > 1) style->grid_row_span = span;
+        }
+    } else if (!strcmp(name, "grid-column")) {
+        int start = 0, span = 1;
+        if (parse_grid_span(value, &start, &span)) {
+            style->grid_column_start = start;
+            style->grid_column_span = span;
+        }
+    } else if (!strcmp(name, "grid-row")) {
+        int start = 0, span = 1;
+        if (parse_grid_span(value, &start, &span)) {
+            style->grid_row_start = start;
+            style->grid_row_span = span;
+        }
+    } else if (!strcmp(name, "grid-area")) {
+        const char *first_slash = strchr(value, '/');
+        if (!first_slash) {
+            style->grid_area_name = *value ? value : NULL;
+        } else {
+            const char *parts[4];
+            size_t lengths[4];
+            const char *start = value;
+            int part = 0;
+            for (const char *p = value; ; ++p) {
+                if (*p == '/' || !*p) {
+                    if (part < 4) { parts[part] = start; lengths[part] = (size_t)(p - start); }
+                    ++part;
+                    if (!*p) break;
+                    start = p + 1;
+                }
+            }
+            if (part == 4) {
+                parse_grid_line_span(parts[0], lengths[0], parts[2], lengths[2],
+                                     &style->grid_row_start, &style->grid_row_span);
+                parse_grid_line_span(parts[1], lengths[1], parts[3], lengths[3],
+                                     &style->grid_column_start, &style->grid_column_span);
+            }
+        }
+    } else if (!strcmp(name, "z-index")) {
+        if (word_is(value, "auto")) {
+            style->z_index_set = false;
+            style->z_index = 0;
+        } else {
+            char *end = NULL;
+            long z = strtol(value, &end, 10);
+            if (end != value) {
+                style->z_index_set = true;
+                style->z_index = (int)z;
             }
         }
     }
@@ -1159,13 +1365,21 @@ static Style *compute_style(Cascade *cascade, lxb_dom_element_t *element, const 
     style->background_size[0] = style->background_size[1] = LEN_AUTO;
     style->position = POS_STATIC;
     style->flex_direction = FLEX_ROW;
+    style->flex_wrap = FLEX_NOWRAP;
     style->justify_content = JUSTIFY_START;
     style->align_items = CROSS_STRETCH;
     style->top = style->right = style->bottom = style->left = LEN_AUTO;
     style->gap_row = style->gap_column = LEN_NONE;
     style->flex_grow = (Len){0, U_NUMBER};
+    style->flex_shrink = (Len){1, U_NUMBER};
     style->flex_basis = LEN_AUTO;
     style->grid_column_count = style->grid_row_count = 0;
+    style->grid_areas = NULL;
+    style->grid_area_name = NULL;
+    style->grid_column_start = style->grid_row_start = 0;
+    style->grid_column_span = style->grid_row_span = 1;
+    style->z_index = 0;
+    style->z_index_set = false;
 
     Match matches[96];
     size_t count = 0;
@@ -1191,6 +1405,7 @@ static Style *compute_style(Cascade *cascade, lxb_dom_element_t *element, const 
             }
             substitute_vars(&cascade->sheet, declaration->value, value, sizeof(value));
             const char *before_image = style->background_image, *before_family = style->font_family;
+            const char *before_areas = style->grid_areas, *before_area_name = style->grid_area_name;
             apply_declaration(style, parent, declaration->name, value);
             if (style->background_image && style->background_image != before_image)
                 style->background_image = arena_strndup(&cascade->arena, style->background_image,
@@ -1198,6 +1413,11 @@ static Style *compute_style(Cascade *cascade, lxb_dom_element_t *element, const 
             if (style->font_family && style->font_family != before_family &&
                 style->font_family != parent->font_family)
                 style->font_family = arena_strndup(&cascade->arena, style->font_family, strlen(style->font_family));
+            if (style->grid_areas && style->grid_areas != before_areas)
+                style->grid_areas = arena_strndup(&cascade->arena, style->grid_areas, strlen(style->grid_areas));
+            if (style->grid_area_name && style->grid_area_name != before_area_name)
+                style->grid_area_name = arena_strndup(&cascade->arena, style->grid_area_name,
+                                                      strlen(style->grid_area_name));
         }
     /* A style attribute, over every rule. */
     const char *inline_style = element_attr(element, "style");
@@ -1225,6 +1445,7 @@ static Style *compute_style(Cascade *cascade, lxb_dom_element_t *element, const 
                 }
                 substitute_vars(&cascade->sheet, raw, value, sizeof(value));
                 const char *before_image = style->background_image, *before_family = style->font_family;
+                const char *before_areas = style->grid_areas, *before_area_name = style->grid_area_name;
                 apply_declaration(style, parent, property, value);
                 if (style->background_image && style->background_image != before_image)
                     style->background_image = arena_strndup(&cascade->arena, style->background_image,
@@ -1233,6 +1454,12 @@ static Style *compute_style(Cascade *cascade, lxb_dom_element_t *element, const 
                     style->font_family != parent->font_family)
                     style->font_family = arena_strndup(&cascade->arena, style->font_family,
                                                        strlen(style->font_family));
+                if (style->grid_areas && style->grid_areas != before_areas)
+                    style->grid_areas = arena_strndup(&cascade->arena, style->grid_areas,
+                                                      strlen(style->grid_areas));
+                if (style->grid_area_name && style->grid_area_name != before_area_name)
+                    style->grid_area_name = arena_strndup(&cascade->arena, style->grid_area_name,
+                                                          strlen(style->grid_area_name));
             }
         }
         d = *stop ? stop + 1 : stop;
@@ -1685,7 +1912,7 @@ static int layout_box(Layout *layout, Box *box, int x, int y, int cb, int depth)
         box->y = final_y;
     }
     layout_positioned_children(layout, box, box->width, depth + 1);
-    if (s->position == POS_RELATIVE) {
+    if (s->position == POS_RELATIVE || s->position == POS_STICKY) {
         int dx = 0, dy = 0;
         bool have_left = s->left.unit != U_AUTO && s->left.unit != U_NONE;
         bool have_right = s->right.unit != U_AUTO && s->right.unit != U_NONE;
@@ -2393,25 +2620,86 @@ static int max_content_width(const Box *box, int depth)
     return widest > sum ? widest : sum;
 }
 
+typedef struct {
+    Box *cell;
+    int row, col, rowspan, colspan;
+} TableCell;
+
+static int table_span_attr(const Box *cell, const char *name)
+{
+    if (!cell->element) return 1;
+    const char *value = element_attr(cell->element, name);
+    if (!value || !*value) return 1;
+    char *end = NULL;
+    long span = strtol(value, &end, 10);
+    if (end == value || span < 0) return 1;
+    return (int)span;
+}
+
 static int table_layout(Layout *layout, Box *table, int width, int depth)
 {
     Box *rows[512];
     size_t row_count = table_rows(table, rows, sizeof(rows) / sizeof(rows[0]));
     int spacing = table->style->collapse ? 0 : table->style->border_spacing;
+    size_t cell_total = 0;
+    for (size_t r = 0; r < row_count; ++r)
+        for (Box *cell = rows[r]->first; cell; cell = cell->next)
+            if (is_cell(cell)) ++cell_total;
+    TableCell *placements = d_xcalloc(cell_total ? cell_total : 1, sizeof(*placements));
+    uint64_t *occupied = d_xcalloc(row_count ? row_count : 1, sizeof(*occupied));
+    size_t placement_count = 0;
     int column_count = 0;
-    int min_width[TABLE_COLUMNS_MAX] = {0}, max_width[TABLE_COLUMNS_MAX] = {0};
-    /* Preferred widths: each cell laid out as wide as it likes. */
     for (size_t r = 0; r < row_count; ++r) {
-        int column = 0;
-        for (Box *cell = rows[r]->first; cell && column < TABLE_COLUMNS_MAX; cell = cell->next) {
+        int col = 0;
+        for (Box *cell = rows[r]->first; cell; cell = cell->next) {
             if (!is_cell(cell)) continue;
-            int preferred = layout_box(layout, cell, 0, 0, 1 << 20, depth + 1);
-            int least = min_content_width(cell, depth + 1) + offset_width(cell);
-            if (preferred > max_width[column]) max_width[column] = preferred;
-            if (least > min_width[column]) min_width[column] = least;
-            ++column;
+            while (col < TABLE_COLUMNS_MAX && (occupied[r] & (1ULL << col))) ++col;
+            if (col >= TABLE_COLUMNS_MAX) break;
+            int colspan = table_span_attr(cell, "colspan");
+            if (colspan < 1) colspan = 1;
+            if (col + colspan > TABLE_COLUMNS_MAX) colspan = TABLE_COLUMNS_MAX - col;
+            int rowspan = table_span_attr(cell, "rowspan");
+            if (rowspan == 0) rowspan = (int)row_count - (int)r;
+            if (rowspan < 1) rowspan = 1;
+            if (r + (size_t)rowspan > row_count) rowspan = (int)(row_count - r);
+            uint64_t mask = 0;
+            for (int c = 0; c < colspan; ++c) mask |= 1ULL << (col + c);
+            for (int rr = 0; rr < rowspan && r + (size_t)rr < row_count; ++rr)
+                occupied[r + rr] |= mask;
+            placements[placement_count++] = (TableCell){cell, (int)r, col, rowspan, colspan};
+            if (col + colspan > column_count) column_count = col + colspan;
+            col += colspan;
         }
-        if (column > column_count) column_count = column;
+    }
+    int min_width[TABLE_COLUMNS_MAX] = {0}, max_width[TABLE_COLUMNS_MAX] = {0};
+    for (size_t p = 0; p < placement_count; ++p) {
+        Box *cell = placements[p].cell;
+        int preferred = layout_box(layout, cell, 0, 0, 1 << 20, depth + 1);
+        if (cell->style->width.unit == U_PX || cell->style->width.unit == U_EM ||
+            cell->style->width.unit == U_PERCENT) {
+            int explicit_width = len_px(cell->style->width, cell->style, width);
+            if (explicit_width > preferred) preferred = explicit_width;
+        }
+        int least = min_content_width(cell, depth + 1) + offset_width(cell);
+        if (placements[p].colspan == 1) {
+            int col = placements[p].col;
+            if (col < TABLE_COLUMNS_MAX) {
+                if (preferred > max_width[col]) max_width[col] = preferred;
+                if (least > min_width[col]) min_width[col] = least;
+            }
+        } else {
+            int inner_pref = preferred - spacing * (placements[p].colspan - 1);
+            int inner_min = least - spacing * (placements[p].colspan - 1);
+            if (inner_pref < 0) inner_pref = 0;
+            if (inner_min < 0) inner_min = 0;
+            int share_pref = (inner_pref + placements[p].colspan - 1) / placements[p].colspan;
+            int share_min = (inner_min + placements[p].colspan - 1) / placements[p].colspan;
+            for (int c = 0; c < placements[p].colspan && placements[p].col + c < TABLE_COLUMNS_MAX; ++c) {
+                int col = placements[p].col + c;
+                if (share_pref > max_width[col]) max_width[col] = share_pref;
+                if (share_min > min_width[col]) min_width[col] = share_min;
+            }
+        }
     }
     int columns[TABLE_COLUMNS_MAX] = {0};
     int total_max = 0, total_min = 0;
@@ -2433,7 +2721,6 @@ static int table_layout(Layout *layout, Box *table, int width, int depth)
         }
         if (column_count && given < extra) columns[0] += extra - given;
     } else {
-        /* Between the least and the preferred, in proportion to the gap. */
         int gap = total_max - total_min, have = target - total_min, given = 0;
         for (int c = 0; c < column_count; ++c) {
             int share = gap ? (int)((long long)have * (max_width[c] - min_width[c]) / gap) : 0;
@@ -2442,37 +2729,63 @@ static int table_layout(Layout *layout, Box *table, int width, int depth)
         }
         if (column_count) columns[column_count - 1] += have - given;
     }
-    /* Rows, top to bottom, each as tall as its tallest cell. */
-    int y = spacing;
-    for (size_t r = 0; r < row_count; ++r) {
-        Box *row = rows[r];
-        calc_outlines(row, width);
-        int x = spacing, tallest = 0, column = 0;
-        for (Box *cell = row->first; cell && column < TABLE_COLUMNS_MAX; cell = cell->next) {
-            if (!is_cell(cell)) continue;
-            Style *s = cell->style;
-            Len saved = s->width;
-            s->width = (Len){(float)columns[column], U_PX};
-            s->width.unit = U_AUTO;
-            layout_box(layout, cell, table->x + x, table->y + y, columns[column], depth + 1);
-            cell->width = columns[column] - offset_width(cell);
-            s->width = saved;
-            if (outer_height(cell) > tallest) tallest = outer_height(cell);
-            x += columns[column] + spacing;
-            ++column;
-        }
-        /* Every cell stretches to the row's height. */
-        for (Box *cell = row->first; cell; cell = cell->next)
-            if (is_cell(cell)) cell->height = tallest - offset_height(cell);
-        row->x = table->x;
-        row->y = table->y + y;
-        row->width = x;
-        row->height = tallest;
-        y += tallest + spacing;
+    for (size_t p = 0; p < placement_count; ++p) {
+        Box *cell = placements[p].cell;
+        int span_width = spacing * (placements[p].colspan - 1);
+        for (int c = 0; c < placements[p].colspan && placements[p].col + c < TABLE_COLUMNS_MAX; ++c)
+            span_width += columns[placements[p].col + c];
+        layout_box(layout, cell, 0, 0, span_width > 0 ? span_width : 1, depth + 1);
+        cell->width = span_width - offset_width(cell);
+        if (cell->width < 0) cell->width = 0;
     }
-    table->height = y;
+    int *row_heights = d_xcalloc(row_count ? row_count : 1, sizeof(*row_heights));
+    for (size_t p = 0; p < placement_count; ++p) {
+        if (placements[p].rowspan != 1) continue;
+        int h = outer_height(placements[p].cell);
+        if (h > row_heights[placements[p].row]) row_heights[placements[p].row] = h;
+    }
+    for (size_t p = 0; p < placement_count; ++p) {
+        int rowspan = placements[p].rowspan;
+        if (rowspan <= 1) continue;
+        int row = placements[p].row;
+        int total = spacing * (rowspan - 1);
+        for (int r = 0; r < rowspan && row + r < (int)row_count; ++r)
+            total += row_heights[row + r];
+        int deficit = outer_height(placements[p].cell) - total;
+        if (deficit <= 0) continue;
+        int share = deficit / rowspan;
+        int remainder = deficit - share * rowspan;
+        for (int r = 0; r < rowspan && row + r < (int)row_count; ++r)
+            row_heights[row + r] += share + (remainder > 0 ? remainder-- : 0);
+    }
+    for (size_t p = 0; p < placement_count; ++p) {
+        Box *cell = placements[p].cell;
+        int x = spacing;
+        for (int c = 0; c < placements[p].col && c < column_count; ++c) x += columns[c] + spacing;
+        int y = spacing;
+        for (int r = 0; r < placements[p].row && r < (int)row_count; ++r) y += row_heights[r] + spacing;
+        int span_height = spacing * (placements[p].rowspan - 1);
+        for (int r = 0; r < placements[p].rowspan && placements[p].row + r < (int)row_count; ++r)
+            span_height += row_heights[placements[p].row + r];
+        cell->height = span_height - offset_height(cell);
+        if (cell->height < 0) cell->height = 0;
+        move_box(cell, table->x + x, table->y + y, depth + 1);
+    }
     int used = spacing;
     for (int c = 0; c < column_count; ++c) used += columns[c] + spacing;
+    int y_cursor = spacing;
+    for (size_t r = 0; r < row_count; ++r) {
+        Box *row = rows[r];
+        row->x = table->x;
+        row->y = table->y + y_cursor;
+        row->width = used;
+        row->height = row_heights[r];
+        y_cursor += row_heights[r] + spacing;
+    }
+    table->height = y_cursor;
+    free(row_heights);
+    free(occupied);
+    free(placements);
     return used;
 }
 
@@ -2487,11 +2800,238 @@ static void move_margin_box(Box *box, int margin_x, int margin_y, int depth)
     if (dx || dy) move_box(box, dx, dy, depth);
 }
 
+static void flex_item_sizes(Box *item, int cb, bool column, int depth,
+                            int *basis, int *min_basis, float *grow, float *shrink,
+                            bool *explicit_main)
+{
+    Style *is = item->style;
+    calc_outlines(item, cb);
+    int min_outer = column ? 0 : min_content_width(item, depth + 1) + offset_width(item);
+    int max_outer = -1;
+    if (column) {
+        if (is->min_height.unit != U_NONE && is->min_height.unit != U_AUTO) {
+            int v = len_px(is->min_height, is, cb) - sizing_height(item) + offset_height(item);
+            if (v > min_outer) min_outer = v;
+        }
+        if (is->max_height.unit != U_NONE && is->max_height.unit != U_AUTO)
+            max_outer = len_px(is->max_height, is, cb) - sizing_height(item) + offset_height(item);
+    } else {
+        if (is->min_width.unit != U_NONE && is->min_width.unit != U_AUTO) {
+            int v = len_px(is->min_width, is, cb) - sizing_width(item) + offset_width(item);
+            if (v > min_outer) min_outer = v;
+        }
+        if (is->max_width.unit != U_NONE && is->max_width.unit != U_AUTO)
+            max_outer = len_px(is->max_width, is, cb) - sizing_width(item) + offset_width(item);
+    }
+    int b = 0;
+    bool explicit = false;
+    if (is->flex_basis.unit != U_AUTO && is->flex_basis.unit != U_NONE) {
+        b = len_px(is->flex_basis, is, cb);
+        explicit = true;
+    } else if (column) {
+        if (is->height.unit == U_PX || is->height.unit == U_EM) {
+            b = len_px(is->height, is, 0) + offset_height(item);
+            explicit = true;
+        }
+    } else if (is->width.unit == U_PX || is->width.unit == U_EM || is->width.unit == U_PERCENT) {
+        b = len_px(is->width, is, cb) + offset_width(item);
+        explicit = true;
+    } else {
+        b = max_content_width(item, depth + 1) + offset_width(item);
+    }
+    if (max_outer >= 0 && b > max_outer) b = max_outer;
+    if (b < 0) b = 0;
+    *basis = b;
+    *min_basis = min_outer;
+    *grow = is->flex_grow.unit == U_NUMBER ? is->flex_grow.value : 0;
+    *shrink = is->flex_shrink.unit == U_NUMBER ? is->flex_shrink.value : 1.0f;
+    *explicit_main = explicit;
+}
+
+static void shrink_flex_line(int *basis, const int *min_basis, const float *shrink,
+                             int count, int overflow)
+{
+    int remaining = overflow;
+    for (int guard = 0; guard < count + 2 && remaining > 0; ++guard) {
+        double total_weight = 0;
+        for (int i = 0; i < count; ++i) {
+            if (basis[i] <= min_basis[i]) continue;
+            float factor = shrink[i] > 0 ? shrink[i] : 1.0f;
+            total_weight += (double)basis[i] * factor;
+        }
+        if (total_weight <= 0) break;
+        int reduced = 0;
+        for (int i = 0; i < count && remaining > 0; ++i) {
+            if (basis[i] <= min_basis[i]) continue;
+            float factor = shrink[i] > 0 ? shrink[i] : 1.0f;
+            double weight = (double)basis[i] * factor;
+            int share = (int)lround((double)overflow * weight / total_weight);
+            if (share < 1) share = 1;
+            int room = basis[i] - min_basis[i];
+            if (share > room) share = room;
+            if (share > remaining) share = remaining;
+            basis[i] -= share;
+            remaining -= share;
+            reduced += share;
+        }
+        if (!reduced) break;
+    }
+}
+
+static int flex_wrap_row_layout(Layout *layout, Box *box, int width, int depth)
+{
+    Style *s = box->style;
+    int gap_main = len_px(s->gap_column, s, width);
+    int gap_cross = len_px(s->gap_row, s, width);
+    Box *items[FLEX_ITEMS_MAX];
+    int count = 0;
+    for (Box *child = box->first; child && count < FLEX_ITEMS_MAX; child = child->next) {
+        if ((child->kind == BOX_ELEMENT || child->kind == BOX_ANONYMOUS) &&
+            (child->style->position == POS_ABSOLUTE || child->style->position == POS_FIXED))
+            continue;
+        if (child->kind == BOX_SPACE) continue;
+        items[count++] = child;
+    }
+    if (!count) { box->height = 0; return 0; }
+    int basis[FLEX_ITEMS_MAX], min_basis[FLEX_ITEMS_MAX];
+    float grow[FLEX_ITEMS_MAX], shrink[FLEX_ITEMS_MAX];
+    bool explicit_main[FLEX_ITEMS_MAX];
+    for (int i = 0; i < count; ++i)
+        flex_item_sizes(items[i], width, false, depth, &basis[i], &min_basis[i],
+                        &grow[i], &shrink[i], &explicit_main[i]);
+    int line_start[FLEX_ITEMS_MAX], line_end[FLEX_ITEMS_MAX], line_count = 0;
+    int at = 0;
+    while (at < count) {
+        int start_at = at;
+        int used = 0;
+        while (at < count) {
+            int add = basis[at] + (at > start_at ? gap_main : 0);
+            if (at > start_at && used + add > width) break;
+            used += add;
+            ++at;
+        }
+        line_start[line_count] = start_at;
+        line_end[line_count] = at;
+        ++line_count;
+    }
+    int outer_main[FLEX_ITEMS_MAX] = {0}, outer_cross[FLEX_ITEMS_MAX] = {0};
+    int line_height[FLEX_ITEMS_MAX] = {0};
+    for (int line = 0; line < line_count; ++line) {
+        int first = line_start[line], last = line_end[line];
+        int n = last - first;
+        int line_basis[FLEX_ITEMS_MAX];
+        int total = 0;
+        float grow_total = 0;
+        for (int i = first; i < last; ++i) {
+            line_basis[i] = basis[i];
+            total += basis[i];
+            grow_total += grow[i];
+        }
+        int gaps = gap_main * (n - 1);
+        if (width > 0 && total + gaps > width && total > 0) {
+            int line_min[FLEX_ITEMS_MAX];
+            for (int i = first; i < last; ++i) line_min[i] = min_basis[i];
+            shrink_flex_line(line_basis, line_min, shrink, count, total + gaps - width);
+            total = 0;
+            for (int i = first; i < last; ++i) total += line_basis[i];
+        }
+        int remaining = width > 0 ? width - total - gaps : 0;
+        if (remaining > 0 && grow_total > 0) {
+            int given = 0;
+            for (int i = first; i < last; ++i) {
+                if (grow[i] <= 0) continue;
+                int share = (int)lroundf((float)remaining * grow[i] / grow_total);
+                line_basis[i] += share;
+                given += share;
+            }
+            for (int i = first; i < last && given < remaining; ++i)
+                if (grow[i] > 0) { line_basis[i] += remaining - given; given = remaining; }
+        }
+        for (int i = first; i < last; ++i) {
+            Box *item = items[i];
+            Style *is = item->style;
+            Len saved_width = is->width;
+            is->width = LEN_AUTO;
+            layout_box(layout, item, 0, 0, line_basis[i] > 0 ? line_basis[i] : 1, depth + 1);
+            is->width = saved_width;
+            outer_main[i] = outer_width(item);
+            outer_cross[i] = outer_height(item);
+            if (outer_cross[i] > line_height[line]) line_height[line] = outer_cross[i];
+        }
+    }
+    if (s->align_items == CROSS_STRETCH) {
+        for (int i = 0; i < count; ++i) {
+            int line = 0;
+            while (line + 1 < line_count && i >= line_end[line]) ++line;
+            Box *item = items[i];
+            if (item->style->height.unit == U_AUTO && outer_cross[i] < line_height[line]) {
+                item->height += line_height[line] - outer_cross[i];
+                outer_cross[i] = line_height[line];
+            }
+        }
+    }
+    int line_y[FLEX_ITEMS_MAX] = {0};
+    int total_height = 0;
+    for (int line = 0; line < line_count; ++line)
+        total_height += line_height[line] + (line + 1 < line_count ? gap_cross : 0);
+    if (s->flex_wrap == FLEX_WRAP_REVERSE) {
+        int cursor = total_height;
+        for (int line = 0; line < line_count; ++line) {
+            cursor -= line_height[line];
+            line_y[line] = cursor;
+            cursor -= gap_cross;
+        }
+    } else {
+        int cursor = 0;
+        for (int line = 0; line < line_count; ++line) {
+            line_y[line] = cursor;
+            cursor += line_height[line] + gap_cross;
+        }
+    }
+    box->height = total_height;
+    int widest_line = 0;
+    for (int line = 0; line < line_count; ++line) {
+        int first = line_start[line], last = line_end[line];
+        int n = last - first;
+        int used = gap_main * (n - 1);
+        for (int i = first; i < last; ++i) used += outer_main[i];
+        if (used > widest_line) widest_line = used;
+        int main_extent = width > 0 ? width : used;
+        int free_space = main_extent - used;
+        if (free_space < 0) free_space = 0;
+        int start = 0, extra_gap = 0;
+        switch (s->justify_content) {
+        case JUSTIFY_CENTER: start = free_space / 2; break;
+        case JUSTIFY_END: start = free_space; break;
+        case JUSTIFY_BETWEEN:
+            if (n > 1) extra_gap = free_space / (n - 1);
+            break;
+        case JUSTIFY_AROUND:
+            if (n > 0) { extra_gap = free_space / n; start = extra_gap / 2; }
+            break;
+        default: break;
+        }
+        int cursor = start;
+        for (int step = 0; step < n; ++step) {
+            int i = (s->flex_direction == FLEX_ROW_REVERSE) ? last - 1 - step : first + step;
+            Box *item = items[i];
+            int cross = 0;
+            if (s->align_items == CROSS_CENTER) cross = (line_height[line] - outer_cross[i]) / 2;
+            else if (s->align_items == CROSS_END) cross = line_height[line] - outer_cross[i];
+            move_margin_box(item, box->x + cursor, box->y + line_y[line] + cross, depth + 1);
+            cursor += outer_main[i] + gap_main + extra_gap;
+        }
+    }
+    return widest_line;
+}
+
 static int flex_layout(Layout *layout, Box *box, int width, int depth)
 {
     Style *s = box->style;
     bool column = s->flex_direction == FLEX_COLUMN || s->flex_direction == FLEX_COLUMN_REVERSE;
     bool reverse = s->flex_direction == FLEX_ROW_REVERSE || s->flex_direction == FLEX_COLUMN_REVERSE;
+    if (!column && s->flex_wrap != FLEX_NOWRAP)
+        return flex_wrap_row_layout(layout, box, width, depth);
     int gap_main = len_px(column ? s->gap_row : s->gap_column, s, width);
     int gap_cross = len_px(column ? s->gap_column : s->gap_row, s, width);
     Box *items[FLEX_ITEMS_MAX];
@@ -2504,50 +3044,25 @@ static int flex_layout(Layout *layout, Box *box, int width, int depth)
         items[count++] = child;
     }
     if (!count) { box->height = 0; return 0; }
-    int basis[FLEX_ITEMS_MAX];
+    int basis[FLEX_ITEMS_MAX], min_basis[FLEX_ITEMS_MAX];
     bool explicit_main[FLEX_ITEMS_MAX];
-    float grow[FLEX_ITEMS_MAX];
+    float grow[FLEX_ITEMS_MAX], shrink[FLEX_ITEMS_MAX];
     float grow_total = 0;
     int main_available = column
         ? ((s->height.unit == U_PX || s->height.unit == U_EM) ? len_px(s->height, s, 0) : 0)
         : width;
     int total_basis = 0;
     for (int i = 0; i < count; ++i) {
-        Box *item = items[i];
-        Style *is = item->style;
-        calc_outlines(item, width);
-        int b = 0;
-        bool explicit = false;
-        if (is->flex_basis.unit != U_AUTO && is->flex_basis.unit != U_NONE) {
-            b = len_px(is->flex_basis, is, width);
-            explicit = true;
-        } else if (column) {
-            if (is->height.unit == U_PX || is->height.unit == U_EM) {
-                b = len_px(is->height, is, 0) + offset_height(item);
-                explicit = true;
-            }
-        } else {
-            if (is->width.unit == U_PX || is->width.unit == U_EM || is->width.unit == U_PERCENT) {
-                b = len_px(is->width, is, width) + offset_width(item);
-                explicit = true;
-            } else {
-                b = max_content_width(item, depth + 1) + offset_width(item);
-            }
-        }
-        if (b < 0) b = 0;
-        basis[i] = b;
-        explicit_main[i] = explicit;
-        grow[i] = is->flex_grow.unit == U_NUMBER ? is->flex_grow.value : 0;
+        flex_item_sizes(items[i], width, column, depth, &basis[i], &min_basis[i],
+                        &grow[i], &shrink[i], &explicit_main[i]);
         if (grow[i] > 0) grow_total += grow[i];
-        total_basis += b;
+        total_basis += basis[i];
     }
     int gaps = gap_main * (count - 1);
     if (main_available > 0 && total_basis + gaps > main_available && total_basis > 0) {
-        int usable = main_available - gaps;
-        if (usable < 0) usable = 0;
-        for (int i = 0; i < count; ++i)
-            basis[i] = (int)((long long)basis[i] * usable / total_basis);
-        total_basis = usable;
+        shrink_flex_line(basis, min_basis, shrink, count, total_basis + gaps - main_available);
+        total_basis = 0;
+        for (int i = 0; i < count; ++i) total_basis += basis[i];
     }
     int remaining = main_available > 0 ? main_available - total_basis - gaps : 0;
     if (remaining > 0 && grow_total > 0) {
@@ -2647,10 +3162,68 @@ static int flex_layout(Layout *layout, Box *box, int width, int depth)
     return column ? max_cross : used;
 }
 
-static void resolve_track_sizes(const Style *style, const Len *tracks, int count,
-                                int available, int gap, int *sizes)
+#define GRID_AREAS_MAX 16
+
+typedef struct {
+    char name[32];
+    int row_start, row_end, col_start, col_end;
+} GridArea;
+
+static int parse_grid_areas(const char *text, int *columns_out, GridArea *areas, int max_areas)
 {
-    int fixed = 0, auto_count = 0;
+    int rows = 0, cols = 0, count = 0;
+    const char *p = text ? text : "";
+    while (*p) {
+        while (*p && d_isspace(*p)) ++p;
+        if (!*p) break;
+        if (*p != '"' && *p != '\'') { ++p; continue; }
+        char quote = *p++;
+        int col = 0;
+        while (*p && *p != quote) {
+            while (*p && d_isspace(*p)) ++p;
+            if (*p == quote) break;
+            const char *start = p;
+            while (*p && !d_isspace(*p) && *p != quote) ++p;
+            size_t length = (size_t)(p - start);
+            bool empty = true;
+            for (size_t i = 0; i < length; ++i)
+                if (start[i] != '.') { empty = false; break; }
+            if (length && !empty && length < sizeof(areas[0].name)) {
+                int found = -1;
+                for (int i = 0; i < count; ++i)
+                    if (strlen(areas[i].name) == length && !memcmp(areas[i].name, start, length)) {
+                        found = i;
+                        break;
+                    }
+                if (found < 0 && count < max_areas) {
+                    found = count++;
+                    memcpy(areas[found].name, start, length);
+                    areas[found].name[length] = '\0';
+                    areas[found].row_start = rows;
+                    areas[found].row_end = rows + 1;
+                    areas[found].col_start = col;
+                    areas[found].col_end = col + 1;
+                } else if (found >= 0) {
+                    if (rows < areas[found].row_start) areas[found].row_start = rows;
+                    if (rows + 1 > areas[found].row_end) areas[found].row_end = rows + 1;
+                    if (col < areas[found].col_start) areas[found].col_start = col;
+                    if (col + 1 > areas[found].col_end) areas[found].col_end = col + 1;
+                }
+            }
+            ++col;
+        }
+        if (*p == quote) ++p;
+        if (col > cols) cols = col;
+        ++rows;
+    }
+    if (columns_out) *columns_out = cols;
+    return count;
+}
+
+static void resolve_track_sizes(const Style *style, const Len *tracks, int count,
+                                int available, int gap, const int *intrinsic, int *sizes)
+{
+    int fixed = 0, auto_count = 0, auto_total = 0;
     float fr_total = 0;
     for (int i = 0; i < count; ++i) {
         sizes[i] = 0;
@@ -2659,6 +3232,8 @@ static void resolve_track_sizes(const Style *style, const Len *tracks, int count
             if (track->value > 0) fr_total += track->value;
         } else if (track->unit == U_AUTO || track->unit == U_NONE) {
             ++auto_count;
+            sizes[i] = intrinsic && intrinsic[i] > 0 ? intrinsic[i] : 0;
+            auto_total += sizes[i];
         } else {
             int value = track->unit == U_PERCENT
                             ? (int)((float)available * track->value / 100.0f)
@@ -2667,7 +3242,7 @@ static void resolve_track_sizes(const Style *style, const Len *tracks, int count
             fixed += sizes[i];
         }
     }
-    int remaining = available - gap * (count - 1) - fixed;
+    int remaining = available - gap * (count - 1) - fixed - auto_total;
     if (remaining < 0) remaining = 0;
     if (fr_total > 0) {
         int given = 0;
@@ -2679,14 +3254,49 @@ static void resolve_track_sizes(const Style *style, const Len *tracks, int count
         }
         for (int i = 0; i < count && given < remaining; ++i)
             if (tracks[i].unit == U_FR) { sizes[i] += remaining - given; given = remaining; }
-    } else if (auto_count > 0) {
+    } else if (auto_count > 0 && remaining > 0) {
         int share = remaining / auto_count;
         int extra = remaining - share * auto_count;
         for (int i = 0; i < count; ++i) {
             if (tracks[i].unit != U_AUTO && tracks[i].unit != U_NONE) continue;
-            sizes[i] = share + (extra > 0 ? extra-- : 0);
+            sizes[i] += share + (extra > 0 ? extra-- : 0);
         }
     }
+}
+
+static int grid_item_intrinsic_width(Box *item, int cb, int depth)
+{
+    Style *is = item->style;
+    int value = 0;
+    if (is->width.unit == U_PX || is->width.unit == U_EM || is->width.unit == U_PERCENT)
+        value = len_px(is->width, is, cb) - sizing_width(item) + offset_width(item);
+    else
+        value = max_content_width(item, depth + 1) + offset_width(item);
+    if (is->max_width.unit != U_NONE && is->max_width.unit != U_AUTO) {
+        int maximum = len_px(is->max_width, is, cb) - sizing_width(item) + offset_width(item);
+        if (value > maximum) value = maximum;
+    }
+    return value > 0 ? value : 0;
+}
+
+static bool grid_rect_free(const unsigned char *occupied, int row, int col,
+                           int rowspan, int colspan, int row_capacity)
+{
+    if (row < 0 || col < 0 || row + rowspan > row_capacity) return false;
+    unsigned char mask = 0;
+    for (int c = 0; c < colspan; ++c) mask |= (unsigned char)(1u << (col + c));
+    for (int r = row; r < row + rowspan; ++r)
+        if (occupied[r] & mask) return false;
+    return true;
+}
+
+static void grid_mark_occupied(unsigned char *occupied, int row, int col,
+                               int rowspan, int colspan, int row_capacity)
+{
+    unsigned char mask = 0;
+    for (int c = 0; c < colspan; ++c) mask |= (unsigned char)(1u << (col + c));
+    for (int r = row; r < row + rowspan && r < row_capacity; ++r)
+        occupied[r] |= mask;
 }
 
 static int grid_layout(Layout *layout, Box *box, int width, int depth)
@@ -2702,59 +3312,173 @@ static int grid_layout(Layout *layout, Box *box, int width, int depth)
         items[count++] = child;
     }
     if (!count) { box->height = 0; return 0; }
-    int col_count = s->grid_column_count > 0 ? s->grid_column_count : 1;
-    if (col_count > GRID_TRACKS_MAX) col_count = GRID_TRACKS_MAX;
-    Len default_columns[GRID_TRACKS_MAX];
-    const Len *column_tracks = s->grid_columns;
-    if (s->grid_column_count == 0) {
-        default_columns[0] = (Len){1, U_FR};
-        column_tracks = default_columns;
+    GridArea areas[GRID_AREAS_MAX];
+    int area_count = 0, area_cols = 0;
+    if (s->grid_areas)
+        area_count = parse_grid_areas(s->grid_areas, &area_cols, areas, GRID_AREAS_MAX);
+    int col_count = s->grid_column_count > 0 ? s->grid_column_count : area_cols;
+    for (int i = 0; i < count; ++i) {
+        Style *is = items[i]->style;
+        int cspan = is->grid_column_span > 0 ? is->grid_column_span : 1;
+        if (is->grid_area_name) {
+            for (int a = 0; a < area_count; ++a)
+                if (!strcmp(areas[a].name, is->grid_area_name)) {
+                    cspan = areas[a].col_end - areas[a].col_start;
+                    break;
+                }
+        }
+        if (is->grid_column_start > 0) {
+            int need = is->grid_column_start - 1 + cspan;
+            if (need > col_count) col_count = need;
+        }
     }
+    if (col_count < 1) col_count = 1;
+    if (col_count > GRID_TRACKS_MAX) col_count = GRID_TRACKS_MAX;
+    Len column_tracks[GRID_TRACKS_MAX];
+    for (int c = 0; c < GRID_TRACKS_MAX; ++c) column_tracks[c] = (Len){1, U_FR};
+    if (s->grid_column_count > 0)
+        for (int c = 0; c < s->grid_column_count && c < GRID_TRACKS_MAX; ++c)
+            column_tracks[c] = s->grid_columns[c];
+    int item_row[FLEX_ITEMS_MAX] = {0}, item_col[FLEX_ITEMS_MAX] = {0};
+    int item_row_span[FLEX_ITEMS_MAX] = {1}, item_col_span[FLEX_ITEMS_MAX] = {1};
+    unsigned char occupied[FLEX_ITEMS_MAX] = {0};
+    int row_count = s->grid_row_count;
+    for (int i = 0; i < count; ++i) {
+        Box *item = items[i];
+        Style *is = item->style;
+        int col_start = is->grid_column_start, row_start = is->grid_row_start;
+        int cspan = is->grid_column_span > 0 ? is->grid_column_span : 1;
+        int rspan = is->grid_row_span > 0 ? is->grid_row_span : 1;
+        if (is->grid_area_name) {
+            for (int a = 0; a < area_count; ++a)
+                if (!strcmp(areas[a].name, is->grid_area_name)) {
+                    col_start = areas[a].col_start + 1;
+                    row_start = areas[a].row_start + 1;
+                    cspan = areas[a].col_end - areas[a].col_start;
+                    rspan = areas[a].row_end - areas[a].row_start;
+                    break;
+                }
+        }
+        if (cspan < 1) cspan = 1;
+        if (cspan > col_count) cspan = col_count;
+        if (rspan < 1) rspan = 1;
+        if (rspan > FLEX_ITEMS_MAX) rspan = FLEX_ITEMS_MAX;
+        int col = col_start > 0 ? col_start - 1 : -1;
+        if (col >= col_count) col = col_count - 1;
+        if (col >= 0 && col + cspan > col_count) cspan = col_count - col;
+        int row = row_start > 0 ? row_start - 1 : -1;
+        if (row >= FLEX_ITEMS_MAX) row = FLEX_ITEMS_MAX - 1;
+        bool placed = false;
+        if (col >= 0 && row >= 0) {
+            if (row + rspan > FLEX_ITEMS_MAX) rspan = FLEX_ITEMS_MAX - row;
+            placed = true;
+        } else if (col >= 0) {
+            for (int r = 0; r + rspan <= FLEX_ITEMS_MAX; ++r)
+                if (grid_rect_free(occupied, r, col, rspan, cspan, FLEX_ITEMS_MAX)) {
+                    row = r; placed = true; break;
+                }
+        } else if (row >= 0) {
+            for (int c = 0; c + cspan <= col_count; ++c)
+                if (grid_rect_free(occupied, row, c, rspan, cspan, FLEX_ITEMS_MAX)) {
+                    col = c; placed = true; break;
+                }
+        } else {
+            for (int r = 0; r + rspan <= FLEX_ITEMS_MAX && !placed; ++r)
+                for (int c = 0; c + cspan <= col_count; ++c)
+                    if (grid_rect_free(occupied, r, c, rspan, cspan, FLEX_ITEMS_MAX)) {
+                        row = r; col = c; placed = true; break;
+                    }
+        }
+        if (!placed) { row = 0; col = 0; }
+        if (col < 0) col = 0;
+        if (row < 0) row = 0;
+        if (col + cspan > col_count) cspan = col_count - col;
+        if (row + rspan > FLEX_ITEMS_MAX) rspan = FLEX_ITEMS_MAX - row;
+        grid_mark_occupied(occupied, row, col, rspan, cspan, FLEX_ITEMS_MAX);
+        item_row[i] = row; item_col[i] = col;
+        item_row_span[i] = rspan; item_col_span[i] = cspan;
+        if (row + rspan > row_count) row_count = row + rspan;
+    }
+    if (row_count < 1) row_count = 1;
+    if (row_count > FLEX_ITEMS_MAX) row_count = FLEX_ITEMS_MAX;
     int gap_col = len_px(s->gap_column, s, width);
     int gap_row = len_px(s->gap_row, s, width);
-    int columns[GRID_TRACKS_MAX] = {0};
-    resolve_track_sizes(s, column_tracks, col_count, width, gap_col, columns);
-    int row_count = (count + col_count - 1) / col_count;
-    if (s->grid_row_count > row_count) row_count = s->grid_row_count;
-    if (row_count > FLEX_ITEMS_MAX) row_count = FLEX_ITEMS_MAX;
-    int row_heights[FLEX_ITEMS_MAX] = {0};
+    int intrinsic[GRID_TRACKS_MAX] = {0};
     for (int i = 0; i < count; ++i) {
-        int column = i % col_count, row = i / col_count;
-        if (row >= row_count) break;
-        layout_box(layout, items[i], 0, 0, columns[column], depth + 1);
-        int h = outer_height(items[i]);
-        if (h > row_heights[row]) row_heights[row] = h;
+        Box *item = items[i];
+        int col = item_col[i], span = item_col_span[i];
+        if (column_tracks[col].unit != U_AUTO && column_tracks[col].unit != U_NONE) continue;
+        calc_outlines(item, width);
+        int preferred = grid_item_intrinsic_width(item, width, depth);
+        if (span == 1) {
+            if (preferred > intrinsic[col]) intrinsic[col] = preferred;
+        } else {
+            int inner = preferred - gap_col * (span - 1);
+            if (inner < 0) inner = 0;
+            int share = (inner + span - 1) / span;
+            for (int c = col; c < col + span && c < col_count; ++c)
+                if (share > intrinsic[c]) intrinsic[c] = share;
+        }
     }
-    int rows[FLEX_ITEMS_MAX] = {0};
+    int columns[GRID_TRACKS_MAX] = {0};
+    resolve_track_sizes(s, column_tracks, col_count, width, gap_col, intrinsic, columns);
+    int item_outer_height[FLEX_ITEMS_MAX] = {0};
+    for (int i = 0; i < count; ++i) {
+        int col = item_col[i], span = item_col_span[i];
+        int span_width = gap_col * (span - 1);
+        for (int c = col; c < col + span; ++c) span_width += columns[c];
+        layout_box(layout, items[i], 0, 0, span_width > 0 ? span_width : 1, depth + 1);
+        item_outer_height[i] = outer_height(items[i]);
+    }
+    int row_heights[FLEX_ITEMS_MAX] = {0};
     for (int r = 0; r < row_count; ++r) {
         if (s->grid_row_count > r) {
             Len track = s->grid_rows[r];
-            if (track.unit == U_PX || track.unit == U_EM) rows[r] = len_px(track, s, 0);
-            else if (track.unit == U_PERCENT) rows[r] = len_px(track, s, box->height);
-            else rows[r] = row_heights[r];
-        } else {
-            rows[r] = row_heights[r];
+            if (track.unit == U_PX || track.unit == U_EM) row_heights[r] = len_px(track, s, 0);
+            else if (track.unit == U_PERCENT) row_heights[r] = len_px(track, s, box->height);
         }
-        if (rows[r] < 0) rows[r] = 0;
     }
-    int y = 0;
-    for (int r = 0; r < row_count; ++r) {
+    for (int i = 0; i < count; ++i) {
+        if (item_row_span[i] != 1) continue;
+        int r = item_row[i];
+        if (r < row_count && item_outer_height[i] > row_heights[r])
+            row_heights[r] = item_outer_height[i];
+    }
+    for (int i = 0; i < count; ++i) {
+        int span = item_row_span[i];
+        if (span <= 1) continue;
+        int row = item_row[i];
+        int total = gap_row * (span - 1);
+        for (int r = row; r < row + span && r < row_count; ++r) total += row_heights[r];
+        int deficit = item_outer_height[i] - total;
+        if (deficit <= 0) continue;
+        int share = deficit / span;
+        int remainder = deficit - share * span;
+        for (int r = row; r < row + span && r < row_count; ++r) {
+            row_heights[r] += share + (remainder > 0 ? remainder-- : 0);
+        }
+    }
+    for (int i = 0; i < count; ++i) {
+        Box *item = items[i];
+        int row = item_row[i], col = item_col[i];
+        int rowspan = item_row_span[i], colspan = item_col_span[i];
+        int span_height = gap_row * (rowspan - 1);
+        for (int r = row; r < row + rowspan && r < row_count; ++r) span_height += row_heights[r];
+        if (item->style->height.unit == U_AUTO && outer_height(item) < span_height)
+            item->height += span_height - outer_height(item);
         int x = 0;
-        for (int c = 0; c < col_count; ++c) {
-            int index = r * col_count + c;
-            if (index < count) {
-                Box *item = items[index];
-                layout_box(layout, item, box->x + x, box->y + y, columns[c], depth + 1);
-                if (item->style->height.unit == U_AUTO && outer_height(item) < rows[r])
-                    item->height += rows[r] - outer_height(item);
-            }
-            x += columns[c] + gap_col;
-        }
-        y += rows[r] + gap_row;
+        for (int c = 0; c < col; ++c) x += columns[c] + gap_col;
+        int y = 0;
+        for (int r = 0; r < row; ++r) y += row_heights[r] + gap_row;
+        move_margin_box(item, box->x + x, box->y + y, depth + 1);
     }
-    box->height = y - (row_count ? gap_row : 0);
+    int total_height = 0;
+    for (int r = 0; r < row_count; ++r)
+        total_height += row_heights[r] + (r + 1 < row_count ? gap_row : 0);
+    box->height = total_height;
     int used_width = 0;
-    for (int c = 0; c < col_count; ++c) used_width += columns[c] + (c ? gap_col : 0);
+    for (int c = 0; c < col_count; ++c)
+        used_width += columns[c] + (c + 1 < col_count ? gap_col : 0);
     return used_width;
 }
 
@@ -2916,11 +3640,13 @@ static void draw_marker(Painter *p, const Box *box)
     d_render_draw_marker(p->renderer, on_surface(p, rect), s->color, false, -1);
 }
 
+static void paint_children(Layout *layout, Painter *p, const Box *box, int depth);
+
 static void paint_box(Layout *layout, Painter *p, const Box *box, int depth)
 {
     if (depth >= LAYOUT_DEPTH_MAX) return;
     if (!box->style->visible && box->kind != BOX_WORD && box->kind != BOX_SPACE) {
-        for (const Box *child = box->first; child; child = child->next) paint_box(layout, p, child, depth + 1);
+        paint_children(layout, p, box, depth + 1);
         return;
     }
     switch (box->kind) {
@@ -2955,8 +3681,52 @@ static void paint_box(Layout *layout, Painter *p, const Box *box, int depth)
                       r.height - box->border[EDGE_TOP] - box->border[EDGE_BOTTOM]};
         d_render_set_clip(p->renderer, on_surface(p, inner));
     }
-    for (const Box *child = box->first; child; child = child->next) paint_box(layout, p, child, depth + 1);
+    paint_children(layout, p, box, depth + 1);
     if (clip) d_render_del_clip(p->renderer);
+}
+
+static void paint_children(Layout *layout, Painter *p, const Box *box, int depth)
+{
+    bool any_z = false;
+    for (const Box *child = box->first; child; child = child->next)
+        if (child->style->z_index_set && child->style->z_index != 0) { any_z = true; break; }
+    if (!any_z) {
+        for (const Box *child = box->first; child; child = child->next)
+            paint_box(layout, p, child, depth);
+        return;
+    }
+    int last = INT_MIN;
+    for (;;) {
+        int next = INT_MAX;
+        for (const Box *child = box->first; child; child = child->next) {
+            int z = child->style->z_index_set ? child->style->z_index : 0;
+            if (z < 0 && z > last && z < next) next = z;
+        }
+        if (next == INT_MAX) break;
+        for (const Box *child = box->first; child; child = child->next) {
+            int z = child->style->z_index_set ? child->style->z_index : 0;
+            if (z == next) paint_box(layout, p, child, depth);
+        }
+        last = next;
+    }
+    for (const Box *child = box->first; child; child = child->next) {
+        int z = child->style->z_index_set ? child->style->z_index : 0;
+        if (z == 0) paint_box(layout, p, child, depth);
+    }
+    last = 0;
+    for (;;) {
+        int next = INT_MAX;
+        for (const Box *child = box->first; child; child = child->next) {
+            int z = child->style->z_index_set ? child->style->z_index : 0;
+            if (z > last && z < next) next = z;
+        }
+        if (next == INT_MAX) break;
+        for (const Box *child = box->first; child; child = child->next) {
+            int z = child->style->z_index_set ? child->style->z_index : 0;
+            if (z == next) paint_box(layout, p, child, depth);
+        }
+        last = next;
+    }
 }
 
 /* Block boxes in document order, numbered from 1: the identity a text run
