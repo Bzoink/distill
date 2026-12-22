@@ -195,7 +195,11 @@
           "expect": "settled-dom"
         },
         {"stage": "extract", "path": "blocks", "expect": "FETCH-BODY-OK"},
-        {"stage": "extract", "path": "diagnostics.content_status", "expect": "content-found"}
+        {"stage": "extract", "path": "diagnostics.content_status", "expect": "content-found"},
+        {"stage": "extract", "path": "response_data.matched", "expect": "true"},
+        {"stage": "extract", "path": "response_data.blocks", "expect_absent": ["FETCH-BODY-OK"]},
+        {"stage": "extract", "path": "response_data.sources", "expect": "\"deduplicated\": true"},
+        {"stage": "extract", "path": "blocks", "expect_count": [{"text": "FETCH-BODY-OK", "count": 1}]}
       ]
     },
     {
@@ -1717,6 +1721,42 @@
         {"stage": "browse-template", "expect_order": ["Jump to main content", "Menu", "Before table", "Prices", "Bolt", "Between table and form", "Query", "Search", "A boat", "Boat caption", "After figure", "Next page"]},
         {"stage": "browse-cells", "columns": 80, "expect_order": ["Jump to main content", "Menu", "Before table", "Prices", "Bolt", "Between table and form", "Query", "[ Search ]", "A boat", "Boat caption", "After figure", "Next page"]},
         {"stage": "browse-markdown", "expect_order": ["Menu", "Before table", "Prices", "Bolt", "Between table and form", "Query", "After figure", "Next page"]}
+      ]
+    },
+    {
+      "id": "55-unrelated-response",
+      "path": "55-unrelated-response.html",
+      "gate": true,
+      "plan_section": "Network JSON recovery, unrelated response",
+      "exercises": ["response-adapter-rejection", "response-privacy"],
+      "why": "A same-origin JSON response that does not match the adapter must not leak its fields, tokens or raw body into extraction, templates or Markdown.",
+      "assertions": [
+        {"stage": "extract", "path": "response_data.detected", "expect": "true"},
+        {"stage": "extract", "path": "response_data.matched", "expect": "false"},
+        {"stage": "extract", "path": "response_data.sources", "expect_absent": ["SECRET-TOKEN-55", "SECRET-PASSWORD-55", "UNRELATED-PARAGRAPH-SHOULD-NOT-APPEAR"]},
+        {"stage": "extract", "expect_absent": ["SECRET-TOKEN-55", "SECRET-PASSWORD-55", "UNRELATED-PARAGRAPH-SHOULD-NOT-APPEAR"]},
+        {"stage": "template", "expect_absent": ["SECRET-TOKEN-55", "SECRET-PASSWORD-55", "UNRELATED-PARAGRAPH-SHOULD-NOT-APPEAR"]},
+        {"stage": "markdown", "expect_absent": ["SECRET-TOKEN-55", "SECRET-PASSWORD-55", "UNRELATED-PARAGRAPH-SHOULD-NOT-APPEAR"]}
+      ]
+    },
+    {
+      "id": "56-json-response",
+      "path": "56-json-response.html",
+      "gate": true,
+      "plan_section": "Network JSON recovery, article response",
+      "exercises": ["response-adapter", "missing-content-recovery", "browse-sequence"],
+      "why": "The page never displays the fetched article paragraphs; the matching response adapter recovers them into blocks, Reader mode, Browse sequence and Markdown without duplicating DOM content.",
+      "assertions": [
+        {"stage": "extract", "path": "response_data.matched", "expect": "true"},
+        {"stage": "extract", "path": "response_data.adapter", "expect": "article-json"},
+        {"stage": "extract", "path": "response_data.sources", "expect": "\"deduplicated\": false"},
+        {"stage": "extract", "path": "response_data.blocks", "expect": "Fetched, not served"},
+        {"stage": "extract", "path": "response_data.blocks", "expect": "FETCH-BODY-OK"},
+        {"stage": "extract", "path": "blocks", "expect_order": ["Received 2 paragraphs", "Fetched, not served", "FETCH-BODY-OK"]},
+        {"stage": "template", "expect_order": ["Received 2 paragraphs", "Fetched, not served", "FETCH-BODY-OK"]},
+        {"stage": "browse-template", "expect_order": ["Received 2 paragraphs", "Fetched, not served", "FETCH-BODY-OK"]},
+        {"stage": "cells", "columns": 80, "expect_order": ["Received 2 paragraphs", "Fetched, not served", "FETCH-BODY-OK"]},
+        {"stage": "markdown", "expect_order": ["Fetched, not served", "FETCH-BODY-OK"]}
       ]
     }
   ],

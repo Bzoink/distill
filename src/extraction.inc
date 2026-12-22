@@ -3216,6 +3216,126 @@ static char *structured_data_json(Engine *engine, lxb_dom_node_t *root)
     dbuf_puts(&out, "]"); return dbuf_take(&out);
 }
 
+static int64_t json_array_count_cstr(Engine *engine, const char *json)
+{
+    if (!json) return 0;
+    JSValue parsed = JS_ParseJSON(engine->context, json, strlen(json), "distill-count.json");
+    if (JS_IsException(parsed)) {
+        JS_FreeValue(engine->context, JS_GetException(engine->context));
+        return 0;
+    }
+    int64_t length = json_array_length_for_context(engine->context, parsed);
+    JS_FreeValue(engine->context, parsed);
+    return length;
+}
+
+static char *append_json_arrays_raw(const char *left, const char *right)
+{
+    if (!right || d_eq(right, "[]")) return d_strdup(left ? left : "[]");
+    if (!left || d_eq(left, "[]")) return d_strdup(right);
+    size_t ll = strlen(left), rl = strlen(right);
+    if (ll < 2 || rl < 2) return d_strdup(left);
+    char *out = d_xmalloc(ll + rl + 1);
+    memcpy(out, left, ll - 1);
+    out[ll - 1] = ',';
+    memcpy(out + ll, right + 1, rl - 1);
+    out[ll + rl - 1] = '\0';
+    return out;
+}
+
+static bool response_text_present(const char *text, const char *dom_blocks,
+                                  const char *serialized, const char *content)
+{
+    (void)serialized;
+    if (!text || !*text) return true;
+    if (dom_blocks && strstr(dom_blocks, text)) return true;
+    if (content && strstr(content, text)) return true;
+    return false;
+}
+
+static bool response_record_duplicate(const ResponseRecord *record, const char *dom_blocks,
+                                      const char *serialized, const char *content)
+{
+    for (size_t i = 0; i < record->paragraph_count; ++i)
+        if (!response_text_present(record->paragraphs[i], dom_blocks, serialized, content))
+            return false;
+    return true;
+}
+
+static char *response_blocks_json(Engine *engine, const char *dom_blocks,
+                                  const char *serialized, const char *content,
+                                  size_t *block_count_out, bool *matched_out)
+{
+    DBuffer out;
+    dbuf_init(&out);
+    dbuf_puts(&out, "[");
+    bool first = true;
+    size_t block_count = 0;
+    bool matched = false;
+    for (size_t i = 0; i < engine->response_count; ++i) {
+        const ResponseRecord *record = &engine->responses[i];
+        matched = true;
+        if (response_record_duplicate(record, dom_blocks, serialized, content)) continue;
+        if (!first) dbuf_puts(&out, ",");
+        first = false;
+        char *qt = json_quote("h2"), *qx = json_quote(record->title), *qh = json_quote("");
+        dbuf_printf(&out, "{\"type\":%s,\"text\":%s,\"href\":%s}", qt, qx, qh);
+        free(qt); free(qx); free(qh);
+        ++block_count;
+        for (size_t p = 0; p < record->paragraph_count; ++p) {
+            if (!first) dbuf_puts(&out, ",");
+            first = false;
+            qt = json_quote("p");
+            qx = json_quote(record->paragraphs[p]);
+            qh = json_quote("");
+            dbuf_printf(&out, "{\"type\":%s,\"text\":%s,\"href\":%s}", qt, qx, qh);
+            free(qt); free(qx); free(qh);
+            ++block_count;
+        }
+    }
+    dbuf_puts(&out, "]");
+    *block_count_out = block_count;
+    *matched_out = matched;
+    return dbuf_take(&out);
+}
+
+static char *response_data_json(Engine *engine, const char *response_blocks,
+                                const char *dom_blocks, const char *serialized,
+                                const char *content)
+{
+    DBuffer out;
+    dbuf_init(&out);
+    bool detected = engine->response_json_seen > 0;
+    bool matched = engine->response_count > 0;
+    const char *adapter = matched ? engine->responses[0].adapter : "";
+    const char *version = matched ? engine->responses[0].version : "";
+    char *qa = json_quote(adapter), *qv = json_quote(version);
+    dbuf_printf(&out, "{\"detected\":%s,\"matched\":%s,\"inspected\":%zu,"
+                "\"adapter\":%s,\"version\":%s,\"blocks\":%s,\"sources\":[",
+                detected ? "true" : "false", matched ? "true" : "false",
+                engine->response_json_seen, qa, qv, response_blocks);
+    free(qa); free(qv);
+    bool first = true;
+    for (size_t i = 0; i < engine->response_count; ++i) {
+        const ResponseRecord *record = &engine->responses[i];
+        if (!first) dbuf_puts(&out, ",");
+        first = false;
+        char *qu = json_quote(record->url);
+        char *qad = json_quote(record->adapter);
+        char *qver = json_quote(record->version);
+        char *qct = json_quote(record->content_type ? record->content_type : "");
+        bool deduplicated = response_record_duplicate(record, dom_blocks, serialized, content);
+        dbuf_printf(&out, "{\"url\":%s,\"adapter\":%s,\"version\":%s,\"status\":%ld,"
+                    "\"content_type\":%s,\"bytes\":%zu,\"paragraphs\":%zu,"
+                    "\"deduplicated\":%s}",
+                    qu, qad, qver, record->status, qct, record->bytes,
+                    record->paragraph_count, deduplicated ? "true" : "false");
+        free(qu); free(qad); free(qver); free(qct);
+    }
+    dbuf_puts(&out, "]}");
+    return dbuf_take(&out);
+}
+
 static char *run_extraction(Engine *engine, const char *serialized, bool include_readability)
 {
     lxb_html_document_t *document = lxb_html_document_create();
@@ -3326,8 +3446,6 @@ static char *run_extraction(Engine *engine, const char *serialized, bool include
     append_blocks(engine, &dom_blocks_buffer, root, main_found ? &item : NULL, &rejected,
                   &sequence);
     char *dom_blocks = dbuf_take(&dom_blocks_buffer);
-    dbuf_puts(&sequence_buffer, "]");
-    char *sequence_json = dbuf_take(&sequence_buffer);
     free(visible_forms.items);
     free(table_nodes.items);
     free(visible_links.items);
@@ -3339,6 +3457,25 @@ static char *run_extraction(Engine *engine, const char *serialized, bool include
         free(links); links = merged_links;
         free(media); media = merged_media;
     }
+    size_t response_block_count = 0;
+    bool response_matched = false;
+    char *response_blocks = response_blocks_json(engine, dom_blocks, serialized, content,
+                                                 &response_block_count, &response_matched);
+    if (response_block_count > 0) {
+        size_t base = (size_t)json_array_count_cstr(engine, blocks);
+        for (size_t i = 0; i < response_block_count; ++i) {
+            if (!sequence.first) dbuf_puts(&sequence_buffer, ",");
+            sequence.first = false;
+            dbuf_printf(&sequence_buffer, "{\"kind\":\"block\",\"index\":%zu,\"main\":true}",
+                        base + i);
+        }
+        char *merged = append_json_arrays_raw(blocks, response_blocks);
+        free(blocks);
+        blocks = merged;
+    }
+    char *response_data = response_data_json(engine, response_blocks, dom_blocks, serialized, content);
+    dbuf_puts(&sequence_buffer, "]");
+    char *sequence_json = dbuf_take(&sequence_buffer);
     const char *selected = "structured-text"; if (d_eq(shape.kind, "article")) selected = readability.ok ? "readability" : "structured-text"; else if (d_eq(shape.kind, "table")) selected = "table"; else if (d_eq(shape.kind, "search-results")) selected = "search-results"; else if (d_eq(shape.kind, "form")) selected = "form"; else if (d_eq(shape.kind, "video")) selected = "video-metadata"; else if (d_eq(shape.kind, "image-heavy")) selected = "media-reference";
     DBuffer out; dbuf_init(&out); char *page_title = document_title(root);
     if (!*page_title && *embedded.title) { free(page_title); page_title = d_strdup(embedded.title); }
@@ -3357,11 +3494,11 @@ static char *run_extraction(Engine *engine, const char *serialized, bool include
     char *qembedded_adapter = json_quote(embedded.adapter);
     char *qembedded_version = json_quote(embedded.version);
     char *qembedded_title = json_quote(embedded.title);
-    dbuf_printf(&out, ",\"sequence\":%s,\"blocks\":%s,\"tables\":%s,\"search_results\":%s,\"forms\":%s,\"videos\":%s,\"audio\":%s,\"media\":%s,\"links\":%s,\"structured_data\":%s,\"embedded_data\":{\"detected\":%s,\"matched\":%s,\"adapter\":%s,\"version\":%s,\"title\":%s,\"unknown_components\":[", sequence_json, blocks, tables, search, forms, videos, audio, media, links, structured, embedded.detected ? "true" : "false", embedded.matched ? "true" : "false", qembedded_adapter, qembedded_version, qembedded_title);
+    dbuf_printf(&out, ",\"sequence\":%s,\"blocks\":%s,\"tables\":%s,\"search_results\":%s,\"forms\":%s,\"videos\":%s,\"audio\":%s,\"media\":%s,\"links\":%s,\"structured_data\":%s,\"response_data\":%s,\"embedded_data\":{\"detected\":%s,\"matched\":%s,\"adapter\":%s,\"version\":%s,\"title\":%s,\"unknown_components\":[", sequence_json, blocks, tables, search, forms, videos, audio, media, links, structured, response_data, embedded.detected ? "true" : "false", embedded.matched ? "true" : "false", qembedded_adapter, qembedded_version, qembedded_title);
     for (size_t i = 0; i < embedded.unknown.length; ++i) {
         if (i) dbuf_puts(&out, ",");
         char *quoted = json_quote(embedded.unknown.items[i]); dbuf_puts(&out, quoted); free(quoted);
     }
     dbuf_printf(&out, "],\"sources\":%s,\"blocks\":%s,\"links\":%s,\"media\":%s,\"navigation\":%s},\"sanitization\":{\"allowed_schemes\":[\"http\",\"https\",\"mailto\",\"tel\"],\"rejected_uris\":%zu}}", embedded_sources, embedded_blocks, embedded_links, embedded_media, embedded_navigation, rejected);
-    free(qembedded_adapter); free(qembedded_version); free(qembedded_title); free(qurl); free(qbase); free(qtitle); free(page_title); free(qkind); free(qevidence); free(qselected); free(content); free(tables); free(search); free(forms); free(videos); free(audio); free(media); free(links); free(structured); free(sequence_json); free(blocks); free(dom_blocks); free(embedded_sources); free(embedded_blocks); free(embedded_links); free(embedded_media); free(embedded_navigation); free(shape.kind); free(shape.evidence); free(main_blocks_json); embedded_free(&embedded); free_main_content(&item); free_main_content_profile(&profile); free_readability(&readability); hide_rules_clear(); lxb_html_document_destroy(document); extraction_fast_visibility = previous_fast_visibility; return dbuf_take(&out);
+    free(qembedded_adapter); free(qembedded_version); free(qembedded_title); free(qurl); free(qbase); free(qtitle); free(page_title); free(qkind); free(qevidence); free(qselected); free(content); free(tables); free(search); free(forms); free(videos); free(audio); free(media); free(links); free(structured); free(response_data); free(response_blocks); free(sequence_json); free(blocks); free(dom_blocks); free(embedded_sources); free(embedded_blocks); free(embedded_links); free(embedded_media); free(embedded_navigation); free(shape.kind); free(shape.evidence); free(main_blocks_json); embedded_free(&embedded); free_main_content(&item); free_main_content_profile(&profile); free_readability(&readability); hide_rules_clear(); lxb_html_document_destroy(document); extraction_fast_visibility = previous_fast_visibility; return dbuf_take(&out);
 }

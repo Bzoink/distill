@@ -1,0 +1,14 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Unrelated response</title>
+<main>
+  <h1>Unrelated response</h1>
+  <p>This page does not display the fetched account record.</p>
+  <p id="status">pending</p>
+</main>
+<script>
+  fetch("55-unrelated.json").then(response => response.json()).then(data => {
+    document.getElementById("status").textContent =
+      data && data.title === "Account notice" ? "loaded" : "ignored";
+  });
+</script>

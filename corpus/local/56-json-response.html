@@ -1,0 +1,11 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>JSON response</title>
+<main id="content"><p>Received 0 paragraphs</p></main>
+<script>
+  fetch("04-article.json").then(response => response.json()).then(data => {
+    window.data = data;
+    document.querySelector("#content p").textContent =
+      "Received " + data.paragraphs.length + " paragraphs";
+  });
+</script>

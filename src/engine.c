@@ -120,6 +120,23 @@ typedef struct {
     size_t capacity;
 } RequestVec;
 
+/* Content recovered from an eligible JSON response. Only fields named by a
+   matching adapter are stored: the raw body and unknown fields never enter
+   diagnostics or output. */
+typedef struct {
+    char *identity;      /* full final URL, for deduplication only */
+    char *url;           /* query and fragment stripped for diagnostics */
+    char *adapter;
+    char *version;
+    char *title;
+    char *byline;
+    char **paragraphs;
+    size_t paragraph_count;
+    long status;
+    char *content_type;
+    size_t bytes;
+} ResponseRecord;
+
 typedef struct {
     Timer *items;
     size_t length;
@@ -184,6 +201,10 @@ struct Engine {
     TimerVec timers;
     ListenerVec listeners;
     RequestVec requests;
+    ResponseRecord *responses;
+    size_t response_count;
+    size_t response_capacity;
+    size_t response_json_seen;
 };
 
 static uint64_t clock_ms(void)
@@ -1771,20 +1792,207 @@ static void run_timers(Engine *engine)
     engine->timers.length = write;
 }
 
+#define DISTILL_RESPONSE_JSON_BYTES (256u * 1024u)
+#define DISTILL_RESPONSE_MAX 32u
+#define DISTILL_RESPONSE_PARAGRAPHS_MAX 256u
+#define DISTILL_RESPONSE_TEXT_MAX 16384u
+
+static const char *response_header_value(const Request *request, const char *name)
+{
+    for (size_t i = 0; i < request->response_headers.length; ++i)
+        if (d_ieq(request->response_headers.items[i].name, name))
+            return request->response_headers.items[i].value;
+    return NULL;
+}
+
+static char *redact_url_for_diagnostics(const char *url)
+{
+    if (!url) return d_strdup("");
+    const char *cut = strpbrk(url, "?#");
+    size_t length = cut ? (size_t)(cut - url) : strlen(url);
+    char *out = d_strndup(url, length);
+    char *scheme = strstr(out, "://");
+    if (scheme) {
+        char *authority = scheme + 3;
+        char *at = strchr(authority, '@');
+        char *slash = strchr(authority, '/');
+        if (at && (!slash || at < slash)) memmove(authority, at + 1, strlen(at + 1) + 1);
+    }
+    return out;
+}
+
+static bool same_origin_url(const char *a, const char *b)
+{
+    if (!a || !b) return false;
+    const char *as = strstr(a, "://"), *bs = strstr(b, "://");
+    if (!as || !bs) return false;
+    size_t al = (size_t)(as - a), bl = (size_t)(bs - b);
+    if (al != bl || d_ncasecmp(a, b, al) != 0) return false;
+    const char *ah = as + 3, *bh = bs + 3;
+    size_t ahl = strcspn(ah, "/?#"), bhl = strcspn(bh, "/?#");
+    return ahl == bhl && d_ncasecmp(ah, bh, ahl) == 0;
+}
+
+static void free_response_record(ResponseRecord *record)
+{
+    if (!record) return;
+    free(record->identity);
+    free(record->url);
+    free(record->adapter);
+    free(record->version);
+    free(record->title);
+    free(record->byline);
+    for (size_t i = 0; i < record->paragraph_count; ++i) free(record->paragraphs[i]);
+    free(record->paragraphs);
+    free(record->content_type);
+    *record = (ResponseRecord){0};
+}
+
+static char *response_json_string(Engine *engine, JSValueConst object, const char *name,
+                                  bool required)
+{
+    JSValue value = JS_GetPropertyStr(engine->context, object, name);
+    if (JS_IsUndefined(value) || JS_IsNull(value)) {
+        JS_FreeValue(engine->context, value);
+        return required ? NULL : d_strdup("");
+    }
+    if (!JS_IsString(value)) {
+        JS_FreeValue(engine->context, value);
+        return required ? NULL : d_strdup("");
+    }
+    char *raw = js_string(engine->context, value);
+    JS_FreeValue(engine->context, value);
+    char *text = d_trim(raw);
+    free(raw);
+    if ((required && !*text) || strlen(text) > DISTILL_RESPONSE_TEXT_MAX) {
+        free(text);
+        return NULL;
+    }
+    return text;
+}
+
+/* The first response adapter: an article record with a title and an array of
+   paragraph strings. Unknown fields are ignored; a partial or differently
+   typed record is left to the application. */
+static bool response_article_adapter(Engine *engine, JSValueConst parsed,
+                                     ResponseRecord *record)
+{
+    if (!JS_IsObject(parsed) || JS_IsArray(parsed)) return false;
+    char *title = response_json_string(engine, parsed, "title", true);
+    if (!title) return false;
+    char *byline = response_json_string(engine, parsed, "byline", false);
+    if (!byline) { free(title); return false; }
+    JSValue paragraphs = JS_GetPropertyStr(engine->context, parsed, "paragraphs");
+    if (!JS_IsArray(paragraphs)) {
+        JS_FreeValue(engine->context, paragraphs);
+        free(title); free(byline);
+        return false;
+    }
+    int64_t count = json_array_length_for_context(engine->context, paragraphs);
+    if (count <= 0 || count > (int64_t)DISTILL_RESPONSE_PARAGRAPHS_MAX) {
+        JS_FreeValue(engine->context, paragraphs);
+        free(title); free(byline);
+        return false;
+    }
+    char **items = d_xcalloc((size_t)count, sizeof(*items));
+    bool ok = true;
+    for (int64_t i = 0; i < count && ok; ++i) {
+        JSValue value = JS_GetPropertyUint32(engine->context, paragraphs, (uint32_t)i);
+        if (!JS_IsString(value)) {
+            ok = false;
+            JS_FreeValue(engine->context, value);
+            break;
+        }
+        char *raw = js_string(engine->context, value);
+        JS_FreeValue(engine->context, value);
+        char *text = d_trim(raw);
+        free(raw);
+        if (!*text || strlen(text) > DISTILL_RESPONSE_TEXT_MAX) {
+            free(text);
+            ok = false;
+            break;
+        }
+        items[i] = text;
+    }
+    JS_FreeValue(engine->context, paragraphs);
+    if (!ok) {
+        for (int64_t i = 0; i < count; ++i) free(items[i]);
+        free(items);
+        free(title); free(byline);
+        return false;
+    }
+    record->adapter = d_strdup("article-json");
+    record->version = d_strdup("1");
+    record->title = title;
+    record->byline = byline;
+    record->paragraphs = items;
+    record->paragraph_count = (size_t)count;
+    return true;
+}
+
+/* Inspect a completed fetch response before its promise resolves. The body is
+   read as-is; nothing is consumed, rewritten or logged. */
+static void observe_json_response(Engine *engine, Request *request)
+{
+    if (!engine || !request || request->kind != REQUEST_FETCH) return;
+    if (request->status < 200 || request->status >= 300) return;
+    if (!request->body.data || !request->body.length ||
+        request->body.length > DISTILL_RESPONSE_JSON_BYTES) return;
+    const char *content_type = response_header_value(request, "content-type");
+    if (!content_type) return;
+    char *lower_type = d_lower(content_type);
+    bool json = d_contains(lower_type, "application/json") ||
+                d_contains(lower_type, "+json") ||
+                d_contains(lower_type, "text/json");
+    free(lower_type);
+    if (!json) return;
+    const char *effective = request->effective_url && *request->effective_url
+                                ? request->effective_url : request->url;
+    if (!same_origin_url(effective, engine->source_url)) return;
+    for (size_t i = 0; i < engine->response_count; ++i)
+        if (d_eq(engine->responses[i].identity, effective)) return;
+    ++engine->response_json_seen;
+    if (engine->response_count >= DISTILL_RESPONSE_MAX) return;
+    JSValue parsed = JS_ParseJSON(engine->context, request->body.data,
+                                  request->body.length, "distill-response-observe.json");
+    if (JS_IsException(parsed)) {
+        JS_FreeValue(engine->context, JS_GetException(engine->context));
+        return;
+    }
+    ResponseRecord record = {0};
+    if (!response_article_adapter(engine, parsed, &record)) {
+        JS_FreeValue(engine->context, parsed);
+        return;
+    }
+    JS_FreeValue(engine->context, parsed);
+    record.identity = d_strdup(effective);
+    record.url = redact_url_for_diagnostics(effective);
+    record.status = request->status;
+    record.content_type = d_trim(content_type);
+    record.bytes = request->body.length;
+    d_vec_reserve((void **)&engine->responses, &engine->response_capacity,
+                  engine->response_count, sizeof(*engine->responses),
+                  engine->response_count + 1);
+    engine->responses[engine->response_count++] = record;
+}
+
 static void finish_request(Engine *engine, Request *request)
 {
     if (request->kind == REQUEST_ASYNC_SCRIPT) {
         if (engine->async_pending > 0) --engine->async_pending;
-    } else if (!JS_IsUndefined(request->resolve)) {
-        JSValue response = make_response(engine, request);
-        JSValue result = JS_Call(engine->context, request->resolve, JS_UNDEFINED, 1, &response);
-        if (JS_IsException(result)) note_exception(engine, "fetch resolve");
-        JS_FreeValue(engine->context, result);
-        JS_FreeValue(engine->context, response);
-        JS_FreeValue(engine->context, request->resolve);
-        JS_FreeValue(engine->context, request->reject);
-        request->resolve = JS_UNDEFINED;
-        request->reject = JS_UNDEFINED;
+    } else {
+        observe_json_response(engine, request);
+        if (!JS_IsUndefined(request->resolve)) {
+            JSValue response = make_response(engine, request);
+            JSValue result = JS_Call(engine->context, request->resolve, JS_UNDEFINED, 1, &response);
+            if (JS_IsException(result)) note_exception(engine, "fetch resolve");
+            JS_FreeValue(engine->context, result);
+            JS_FreeValue(engine->context, response);
+            JS_FreeValue(engine->context, request->resolve);
+            JS_FreeValue(engine->context, request->reject);
+            request->resolve = JS_UNDEFINED;
+            request->reject = JS_UNDEFINED;
+        }
     }
     if (request->easy) {
         curl_easy_cleanup(request->easy);
@@ -3798,6 +4006,14 @@ static char *reader_template(Engine *engine, const char *json, const char *theme
     JSValue embedded_navigation = JS_GetPropertyStr(engine->context, embedded_data, "navigation");
     JSValue main_content = JS_GetPropertyStr(engine->context, parsed, "main_content");
     JSValue main_blocks = JS_GetPropertyStr(engine->context, main_content, "blocks");
+    JSValue response_data = JS_GetPropertyStr(engine->context, parsed, "response_data");
+    JSValue response_blocks = JS_GetPropertyStr(engine->context, response_data, "blocks");
+    bool response_matched = false;
+    if (JS_IsObject(response_data)) {
+        JSValue matched = JS_GetPropertyStr(engine->context, response_data, "matched");
+        response_matched = JS_ToBool(engine->context, matched);
+        JS_FreeValue(engine->context, matched);
+    }
     char *shape_kind = json_property_string(engine, shape, "kind");
     char *title = json_property_string(engine, parsed, "title");
     char *content = d_strdup("");
@@ -4039,8 +4255,10 @@ static char *reader_template(Engine *engine, const char *json, const char *theme
             browse_rendered = true;
         }
     }
+    bool blocks_rendered = false;
     if (browse_rendered) {
         /* The ordered sequence above is the complete Browse view. */
+        blocks_rendered = true;
     } else if (engine->external_search) {
         dbuf_puts(&output, duckduckgo_challenge
             ? "<p>DuckDuckGo requested verification before showing search results.</p><p>"
@@ -4058,6 +4276,7 @@ static char *reader_template(Engine *engine, const char *json, const char *theme
         if (!article_only && json_blocks_outside_main(engine, blocks) > 0) {
             dbuf_puts(&output, "<p class=\"eyebrow main-rest\">Rest of the page</p>");
             append_json_blocks(engine, blocks, &output, true);
+            blocks_rendered = true;
         }
         /* None of these is a text block, and all of them are ordinarily
            inside main rather than outside it. Leaving them to the "rest of
@@ -4083,6 +4302,7 @@ static char *reader_template(Engine *engine, const char *json, const char *theme
         append_json_forms(engine, forms, &output);
     } else if (d_eq(shape_kind, "docs")) {
         append_json_blocks(engine, blocks, &output, main_found);
+        blocks_rendered = true;
         append_json_forms(engine, forms, &output);
     } else if (d_eq(shape_kind, "table")) {
         append_json_table(engine, tables, &output);
@@ -4094,6 +4314,7 @@ static char *reader_template(Engine *engine, const char *json, const char *theme
         append_json_forms(engine, forms, &output);
     } else if (d_eq(shape_kind, "video")) {
         append_json_blocks(engine, blocks, &output, main_found);
+        blocks_rendered = true;
         append_json_videos(engine, videos, &output);
         append_json_links(engine, links, &output);
         append_json_forms(engine, forms, &output);
@@ -4103,11 +4324,18 @@ static char *reader_template(Engine *engine, const char *json, const char *theme
         append_json_forms(engine, forms, &output);
     } else {
         append_json_blocks(engine, blocks, &output, main_found);
+        blocks_rendered = true;
         append_json_table(engine, tables, &output);
         append_json_results(engine, results, &output);
         append_json_forms(engine, forms, &output);
         append_json_videos(engine, videos, &output);
         append_json_media(engine, media, &output, true);
+    }
+    if (!browse_rendered && response_matched && !blocks_rendered &&
+        json_array_length(engine, response_blocks) > 0) {
+        dbuf_puts(&output, "<section class=\"response-content\">");
+        append_json_blocks(engine, response_blocks, &output, false);
+        dbuf_puts(&output, "</section>");
     }
     /* Audio is the one medium the reader plays itself, and no shape decision
        should be able to swallow it: a podcast page is an article, a station
@@ -4131,6 +4359,8 @@ static char *reader_template(Engine *engine, const char *json, const char *theme
     JS_FreeValue(engine->context, audio);
     JS_FreeValue(engine->context, media);
     JS_FreeValue(engine->context, links);
+    JS_FreeValue(engine->context, response_blocks);
+    JS_FreeValue(engine->context, response_data);
     JS_FreeValue(engine->context, embedded_blocks);
     JS_FreeValue(engine->context, embedded_navigation);
     JS_FreeValue(engine->context, embedded_data);
@@ -4317,6 +4547,9 @@ static void engine_cleanup(Engine *engine)
     free(engine->listeners.items);
     for (size_t i = 0; i < engine->requests.length; ++i) free_request(engine, engine->requests.items[i]);
     free(engine->requests.items);
+    for (size_t i = 0; i < engine->response_count; ++i)
+        free_response_record(&engine->responses[i]);
+    free(engine->responses);
     if (engine->context) {
         JS_FreeValue(engine->context, engine->document);
         JS_FreeValue(engine->context, engine->window);
