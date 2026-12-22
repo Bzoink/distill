@@ -240,6 +240,24 @@ def run(binary, base, defect=None):
         check(s[3].get("url", "").endswith("search?q=reader&token=CSRF-PASSTHROUGH&go=Search"),
               "the button submits as itself", s[3].get("url"))
 
+    # A multipart form with a selected file: the framebuffer picker, binary
+    # body and upload all share the shell's form contract.
+    upload_path = os.path.join(home, "upload.bin")
+    with open(upload_path, "wb") as handle:
+        handle.write(b"\x00hello\n")
+    r = fb(f"{base}/53-multipart-form.html", [
+        "wait", "send \\t", "send \\t", "send \\r", "STATE",
+        f"send {upload_path}\\r", "STATE", "send \\t", "send \\r", "wait", "STATE", "quit"])
+    s = r.states
+    if check(len(s) == 3, "the multipart upload script ran", r.process.stderr[-300:]):
+        check((s[0].get("prompt") or {}).get("kind") == "file",
+              "a file input opens the shell file picker", s[0].get("prompt"))
+        file_control = [c for c in s[1].get("controls", []) if c["name"] == "file"]
+        check(file_control and file_control[0]["value"] == upload_path,
+              "the picked file is stored on the file input", file_control)
+        check(s[2].get("title") == "Uploaded" and s[2].get("url", "").endswith("/upload"),
+              "a multipart file upload reaches the server", s[2])
+
     # A POST with a password, and a session carried across engine runs.
     r = fb(f"{base}/login", ["wait", "send \\t", "send corpus\\t", "send fixture-password", "STATE",
                              "SHOT password", "send \\r", "wait", "STATE", "quit"])
@@ -262,6 +280,15 @@ def run(binary, base, defect=None):
     s = r.state(0)
     check(s.get("url", "").endswith("/09-article.html") and s.get("title") == "A careful reader",
           "location.assign performs a real navigation", s)
+    r = fb(f"{base}/69-nav-href.html", ["wait", "STATE", "quit"])
+    s = r.state(0)
+    check(s.get("url", "").endswith("/09-article.html") and s.get("title") == "A careful reader",
+          "location.href performs a real navigation", s)
+    r = fb(f"{base}/09-article.html", ["wait", "send o", f"send {base}/69-history-back.html\\r",
+                                       "wait", "STATE", "quit"])
+    s = r.state(0)
+    check(s.get("url", "").endswith("/09-article.html") and s.get("title") == "A careful reader",
+          "history.back() navigates to the previous document", s)
 
     # HTTP authentication prompts, masks the password and retries.
     r = fb(f"{base}/basic-auth", ["wait", "STATE", "send distill\\r", "wait", "STATE",

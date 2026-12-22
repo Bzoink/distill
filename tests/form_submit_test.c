@@ -4,6 +4,7 @@
 
 #include <assert.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static DFormStatus build(const DFormField *fields, size_t count, size_t submitter,
@@ -94,20 +95,51 @@ static void test_encodings(void)
         {.form_index = 0, .tag = "button", .type = "submit", .name = "go", .value = "1"},
     };
     DFormRequest request;
+    /* An unselected file input contributes no part. */
     assert(d_form_build(fields, 3, 2, "https://example.com/u", "post",
-                        "multipart/form-data", &request) == D_FORM_UNSUPPORTED_ENCODING);
-    assert(request.unsupported && strstr(request.unsupported, "file upload"));
+                        "multipart/form-data", &request) == D_FORM_OK);
+    assert(strstr(request.content_type, "multipart/form-data; boundary=") != NULL);
+    assert(strstr(request.body, "name=\"q\"") != NULL);
+    assert(strstr(request.body, "name=\"f\"") == NULL);
     d_form_request_free(&request);
 
+    assert(d_form_build(fields, 3, 2, "https://example.com/u", "post",
+                        "text/plain", &request) == D_FORM_OK);
+    assert(!strcmp(request.body, "q=x\r\ngo=1\r\n"));
+    d_form_request_free(&request);
+
+    assert(d_form_build(fields, 3, 2, "https://example.com/u", "post",
+                        "application/x-www-form-urlencoded", &request) == D_FORM_OK);
+    assert(!strcmp(request.body, "q=x&go=1"));
+    d_form_request_free(&request);
+
+    const char *upload_path = "distill-form-upload.tmp";
+    FILE *upload_file = fopen(upload_path, "wb");
+    assert(upload_file);
+    const unsigned char upload_bytes[] = {'a', 0, 'b', '\n'};
+    assert(fwrite(upload_bytes, 1, sizeof(upload_bytes), upload_file) == sizeof(upload_bytes));
+    fclose(upload_file);
+    fields[1].file_path = upload_path;
     assert(d_form_build(fields, 3, 2, "https://example.com/u", "post",
                         "text/plain", &request) == D_FORM_UNSUPPORTED_ENCODING);
-    assert(request.unsupported && strstr(request.unsupported, "file upload"));
+    assert(request.unsupported && strstr(request.unsupported, "multipart/form-data"));
     d_form_request_free(&request);
-
     assert(d_form_build(fields, 3, 2, "https://example.com/u", "post",
                         "application/x-www-form-urlencoded", &request) == D_FORM_UNSUPPORTED_ENCODING);
-    assert(request.unsupported && strstr(request.unsupported, "file upload"));
     d_form_request_free(&request);
+    assert(d_form_build(fields, 3, 2, "https://example.com/u", "post",
+                        "multipart/form-data", &request) == D_FORM_OK);
+    const char *file_headers =
+        "Content-Disposition: form-data; name=\"f\"; filename=\"distill-form-upload.tmp\"\r\n"
+        "Content-Type: application/octet-stream\r\n\r\n";
+    const char *part = strstr(request.body, file_headers);
+    assert(part != NULL);
+    part += strlen(file_headers);
+    assert(memcmp(part, upload_bytes, sizeof(upload_bytes)) == 0);
+    assert(request.body_length > sizeof(upload_bytes));
+    d_form_request_free(&request);
+    fields[1].file_path = NULL;
+    assert(remove(upload_path) == 0);
 
     DFormField text_only[] = {
         {.form_index = 0, .tag = "input", .type = "text", .name = "q", .value = "x"},

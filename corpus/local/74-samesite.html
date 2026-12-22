@@ -1,0 +1,19 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>SameSite cookie filtering</title>
+<main><p id="content">SAMESITE-PENDING</p></main>
+<script>
+(async () => {
+  document.cookie = 'lax_cookie=1; Path=/; SameSite=Lax';
+  document.cookie = 'strict_cookie=1; Path=/; SameSite=Strict';
+  const same = await (await fetch('/cookie-echo')).json();
+  const cross = await (await fetch(
+    `http://localhost:${location.port}/cookie-echo`, {credentials: 'include'}
+  )).json();
+  const ok = same.cookie.includes('lax_cookie=1') &&
+    same.cookie.includes('strict_cookie=1') &&
+    !cross.cookie.includes('lax_cookie=1') &&
+    !cross.cookie.includes('strict_cookie=1');
+  document.getElementById('content').textContent = ok ? 'SAMESITE-OK' : 'SAMESITE-FAIL';
+})();
+</script>

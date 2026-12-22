@@ -312,6 +312,30 @@ def run(binary, base):
     finally:
         t.close()
 
+    # A multipart form with a binary file upload: the picker selects a local
+    # file, the body keeps every byte through the shell and engine, and the
+    # server sees the title and filename.
+    upload_path = os.path.join(home, "upload.bin")
+    with open(upload_path, "wb") as handle:
+        handle.write(b"\x00hello\n")
+    t = term(f"{base}/53-multipart-form.html")
+    try:
+        check(t.wait_for("Multipart upload"), "the multipart form renders", t.text()[:300])
+        t.send("\t")
+        t.send("\t")
+        t.send("\r")
+        check(t.wait_for("File:"), "a file input opens the shell file picker", t.text()[:300])
+        t.send(upload_path + "\r")
+        t.pump(0.2)
+        t.send("\t")
+        t.send("\r")
+        check(t.wait_for("UPLOAD-OK") and "bytes=7" in t.text() and
+              "hex=0068656c6c6f0a" in t.text(),
+              "a multipart file upload carries the selected bytes", t.text()[:400])
+        t.quit()
+    finally:
+        t.close()
+
     # The profile cookie jar keeps the login across a shell restart.
     t = term(f"{base}/account")
     try:
@@ -366,6 +390,7 @@ def run(binary, base):
     # object in the page.
     for fixture, label in (("69-nav-assign.html", "location.assign"),
                            ("69-nav-replace.html", "location.replace"),
+                           ("69-nav-href.html", "location.href"),
                            ("69-nav-open.html", "window.open")):
         t = term(f"{base}/{fixture}")
         try:
@@ -373,6 +398,20 @@ def run(binary, base):
             t.quit()
         finally:
             t.close()
+
+    # Cross-document history: a page calling history.back() reaches the
+    # previous page in the shell's history.
+    t = term(f"{base}/09-article.html")
+    try:
+        t.wait_for("A careful reader")
+        t.send("o")
+        t.wait_for("Go to:")
+        t.send(f"{base}/69-history-back.html\r")
+        check(t.wait_for("A careful reader") and "HISTORY-SECOND" not in t.text(),
+              "history.back() navigates to the previous document", t.text()[:300])
+        t.quit()
+    finally:
+        t.close()
 
     # Resize: the page reflows to the new width.
     t = term(f"{base}/09-article.html", columns=100, rows=30)

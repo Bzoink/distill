@@ -2,6 +2,7 @@
    expiry and the HttpOnly boundary between HTTP requests and scripts. */
 
 #include "cookie.h"
+#include "cutil.h"
 
 #include <assert.h>
 #include <curl/curl.h>
@@ -77,50 +78,94 @@ static void test_domain_and_path_rules(void)
 static void test_script_cookie_attributes(void)
 {
     time_t now = 1000;
-    char *line = d_cookie_script_line("sid=abc; Path=/app; Max-Age=60; Secure; SameSite=Lax",
-                                      "example.com", "/app/page", true, now);
+    DCookieSameSite samesite = D_COOKIE_SAMESITE_LAX;
+    char *line = d_cookie_script_line("sid=abc; Path=/app; Max-Age=60; Secure; SameSite=Strict",
+                                      "example.com", "/app/page", true, now, &samesite);
     assert(line && !strcmp(line, "example.com\tFALSE\t/app\tTRUE\t1060\tsid\tabc"));
+    assert(samesite == D_COOKIE_SAMESITE_STRICT);
     free(line);
 
     /* Without Path, the cookie gets the request's directory. */
-    line = d_cookie_script_line("a=1", "example.com", "/docs/page", false, now);
+    line = d_cookie_script_line("a=1", "example.com", "/docs/page", false, now, NULL);
     assert(line && !strcmp(line, "example.com\tFALSE\t/docs\tFALSE\t0\ta\t1"));
     free(line);
 
     /* An explicit Domain makes it apply to subdomains too. */
     line = d_cookie_script_line("d=2; Domain=.example.com; Path=/",
-                                "www.example.com", "/", false, now);
+                                "www.example.com", "/", false, now, NULL);
     assert(line && !strcmp(line, ".example.com\tTRUE\t/\tFALSE\t0\td\t2"));
     free(line);
 
     line = d_cookie_script_line("e=3; Expires=Wed, 21 Oct 2037 07:28:00 GMT",
-                                "example.com", "/", false, now);
+                                "example.com", "/", false, now, NULL);
     assert(line && !strcmp(line, "example.com\tFALSE\t/\tFALSE\t2139722880\te\t3"));
     free(line);
 
     /* Max-Age takes precedence over Expires. */
     line = d_cookie_script_line("m=4; Max-Age=10; Expires=Wed, 21 Oct 2037 07:28:00 GMT",
-                                "example.com", "/", false, now);
+                                "example.com", "/", false, now, NULL);
     assert(line && !strcmp(line, "example.com\tFALSE\t/\tFALSE\t1010\tm\t4"));
     free(line);
 
     /* Max-Age zero expires immediately. */
-    line = d_cookie_script_line("gone=5; Max-Age=0", "example.com", "/", false, now);
+    line = d_cookie_script_line("gone=5; Max-Age=0", "example.com", "/", false, now, NULL);
     assert(line && strstr(line, "\t1\tgone\t5") != NULL);
     free(line);
 
     /* An invalid Path falls back to the default path. */
-    line = d_cookie_script_line("p=6; Path=relative", "example.com", "/docs/page", false, now);
+    line = d_cookie_script_line("p=6; Path=relative", "example.com", "/docs/page", false, now, NULL);
     assert(line && !strcmp(line, "example.com\tFALSE\t/docs\tFALSE\t0\tp\t6"));
     free(line);
 
     /* Scripts cannot create HttpOnly cookies, cross-domain cookies, or Secure
        cookies on a non-secure page. */
-    assert(!d_cookie_script_line("x=1; HttpOnly", "example.com", "/", false, now));
-    assert(!d_cookie_script_line("x=1; Domain=other.com", "example.com", "/", false, now));
-    assert(!d_cookie_script_line("x=1; Secure", "example.com", "/", false, now));
-    assert(!d_cookie_script_line("=x", "example.com", "/", false, now));
-    assert(!d_cookie_script_line("x=1\r\n; Path=/", "example.com", "/", false, now));
+    assert(!d_cookie_script_line("x=1; HttpOnly", "example.com", "/", false, now, NULL));
+    assert(!d_cookie_script_line("x=1; Domain=other.com", "example.com", "/", false, now, NULL));
+    assert(!d_cookie_script_line("x=1; Secure", "example.com", "/", false, now, NULL));
+    assert(!d_cookie_script_line("=x", "example.com", "/", false, now, NULL));
+    assert(!d_cookie_script_line("x=1\r\n; Path=/", "example.com", "/", false, now, NULL));
+}
+
+static void test_samesite_metadata_and_request_string(void)
+{
+    time_t now = 1000;
+    DCookieSameSite samesite;
+    DCookieMetadata meta = {0};
+    struct curl_slist *list = NULL;
+    const char *specs[] = {
+        "s=1; Path=/; SameSite=Strict",
+        "l=1; Path=/; SameSite=Lax",
+        "n=1; Path=/; SameSite=None; Secure",
+    };
+    for (size_t i = 0; i < 3; ++i) {
+        char *line = d_cookie_script_line(specs[i], "example.com", "/", true, now, &samesite);
+        assert(line);
+        list = curl_slist_append(list, line);
+        d_cookie_metadata_record_line(&meta, line, samesite);
+        free(line);
+    }
+    char *same = d_cookie_request_string(list, "example.com", "/", true, now, true, &meta);
+    assert(strstr(same, "s=1") && strstr(same, "l=1") && strstr(same, "n=1"));
+    free(same);
+    char *cross = d_cookie_request_string(list, "example.com", "/", true, now, false, &meta);
+    assert(strstr(cross, "n=1") && !strstr(cross, "s=1") && !strstr(cross, "l=1"));
+    free(cross);
+    char *insecure = d_cookie_request_string(list, "example.com", "/", false, now, false, &meta);
+    assert(!*insecure);
+    free(insecure);
+    curl_slist_free_all(list);
+
+    char *server = d_cookie_server_line("srv=1; Path=/; HttpOnly; SameSite=Strict",
+                                        "example.com", "/", false, now, &samesite);
+    assert(server && d_starts(server, "#HttpOnly_example.com\tFALSE\t/\tFALSE\t"));
+    assert(samesite == D_COOKIE_SAMESITE_STRICT);
+    free(server);
+    server = d_cookie_server_line("d=1; Path=/", "example.com", "/", false, now, &samesite);
+    assert(server && samesite == D_COOKIE_SAMESITE_LAX);
+    free(server);
+    assert(d_cookie_metadata_get(&meta, "example.com", "/", "missing") ==
+           D_COOKIE_SAMESITE_LAX);
+    d_cookie_metadata_free(&meta);
 }
 
 int main(void)
@@ -129,6 +174,7 @@ int main(void)
     test_url_filtering();
     test_domain_and_path_rules();
     test_script_cookie_attributes();
+    test_samesite_metadata_and_request_string();
     puts("cookie: ok");
     return 0;
 }

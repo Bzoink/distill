@@ -3,8 +3,8 @@
 <title>Multipart upload</title>
 <!--
   The form declares multipart/form-data and contains a file input. Extraction
-  records both; the reader template carries the encoding, and submission must
-  refuse rather than silently send URL-encoded data.
+  records both; the reader template carries the encoding, and submission sends
+  the selected file as a binary multipart part.
 -->
 <form id="upload" action="/upload" method="post" enctype="multipart/form-data">
   <label for="title">Title</label>

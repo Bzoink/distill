@@ -15,6 +15,8 @@ lying) declaration stays authoritative -- see local/08-messy.html.
 
 import argparse
 import base64
+import email
+import email.policy
 import hashlib
 from html import escape
 import json
@@ -58,6 +60,29 @@ class CorpusHandler(SimpleHTTPRequestHandler):
     def do_GET(self):
         route = urlparse(self.path)
 
+        if route.path == "/samesite-server":
+            page = (
+                "<!doctype html><meta charset=\"utf-8\"><title>Server SameSite</title>"
+                "<p id=\"content\">SERVER-SAMESITE-PENDING</p><script>"
+                "(async () => {"
+                "const same = await (await fetch('/cookie-echo')).json();"
+                "const cross = await (await fetch("
+                "`http://localhost:${location.port}/cookie-echo`, {credentials: 'include'}"
+                ")).json();"
+                "const ok = same.cookie.includes('server_strict=1') && "
+                "!cross.cookie.includes('server_strict=1');"
+                "document.getElementById('content').textContent = "
+                "ok ? 'SERVER-SAMESITE-OK' : 'SERVER-SAMESITE-FAIL';"
+                "})();"
+                "</script>"
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Set-Cookie", "server_strict=1; Path=/; SameSite=Strict")
+            self.send_header("Content-Length", str(len(page)))
+            self.end_headers()
+            self.wfile.write(page)
+            return
         if route.path == "/import-large.css":
             self._css_response("/*" + ("x" * (600 * 1024)) +
                                "*/#import-large { height: 99px; }")
@@ -201,6 +226,51 @@ class CorpusHandler(SimpleHTTPRequestHandler):
             self._json({"ok": True, "root": ROOT})
             return
 
+        if route.path == "/upload":
+            try:
+                length = max(0, int(self.headers.get("Content-Length", "0")))
+            except ValueError:
+                length = 0
+            raw = self.rfile.read(length)
+            content_type = self.headers.get("Content-Type", "")
+            title = None
+            filename = None
+            file_bytes = b""
+            ok = False
+            if content_type.lower().startswith("multipart/form-data"):
+                message = email.message_from_bytes(
+                    b"Content-Type: " + content_type.encode("latin-1") +
+                    b"\r\nMIME-Version: 1.0\r\n\r\n" + raw,
+                    policy=email.policy.default)
+                if message.is_multipart():
+                    for part in message.iter_parts():
+                        name = part.get_param("name", header="content-disposition")
+                        payload = part.get_payload(decode=True) or b""
+                        if name == "title":
+                            title = payload.decode("utf-8", errors="replace")
+                        elif name == "file":
+                            filename = part.get_filename()
+                            file_bytes = payload
+                    ok = title is not None and filename is not None
+            if ok:
+                page = (
+                    "<!doctype html><meta charset=\"utf-8\"><title>Uploaded</title>"
+                    f"<p id=\"content\">UPLOAD-OK title={escape(title)} "
+                    f"filename={escape(filename)} bytes={len(file_bytes)} "
+                    f"hex={file_bytes.hex()}</p>"
+                ).encode("utf-8")
+                self.send_response(200)
+            else:
+                page = (
+                    "<!doctype html><meta charset=\"utf-8\"><title>Upload rejected</title>"
+                    "<p id=\"content\">UPLOAD-BAD</p>"
+                ).encode("utf-8")
+                self.send_response(400)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(page)))
+            self.end_headers()
+            self.wfile.write(page)
+            return
         if route.path == "/forms-echo":
             self._form_echo("GET", route.query)
             return
@@ -278,6 +348,51 @@ class CorpusHandler(SimpleHTTPRequestHandler):
                 "body": raw.decode("utf-8", errors="replace"),
                 "body_hex": raw.hex(),
             })
+            return
+        if route.path == "/upload":
+            try:
+                length = max(0, int(self.headers.get("Content-Length", "0")))
+            except ValueError:
+                length = 0
+            raw = self.rfile.read(length)
+            content_type = self.headers.get("Content-Type", "")
+            title = None
+            filename = None
+            file_bytes = b""
+            ok = False
+            if content_type.lower().startswith("multipart/form-data"):
+                message = email.message_from_bytes(
+                    b"Content-Type: " + content_type.encode("latin-1") +
+                    b"\r\nMIME-Version: 1.0\r\n\r\n" + raw,
+                    policy=email.policy.default)
+                if message.is_multipart():
+                    for part in message.iter_parts():
+                        name = part.get_param("name", header="content-disposition")
+                        payload = part.get_payload(decode=True) or b""
+                        if name == "title":
+                            title = payload.decode("utf-8", errors="replace")
+                        elif name == "file":
+                            filename = part.get_filename()
+                            file_bytes = payload
+                    ok = title is not None and filename is not None
+            if ok:
+                page = (
+                    "<!doctype html><meta charset=\"utf-8\"><title>Uploaded</title>"
+                    f"<p id=\"content\">UPLOAD-OK title={escape(title)} "
+                    f"filename={escape(filename)} bytes={len(file_bytes)} "
+                    f"hex={file_bytes.hex()}</p>"
+                ).encode("utf-8")
+                self.send_response(200)
+            else:
+                page = (
+                    "<!doctype html><meta charset=\"utf-8\"><title>Upload rejected</title>"
+                    "<p id=\"content\">UPLOAD-BAD</p>"
+                ).encode("utf-8")
+                self.send_response(400)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(page)))
+            self.end_headers()
+            self.wfile.write(page)
             return
         if route.path == "/forms-echo":
             try:

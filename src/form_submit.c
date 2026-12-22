@@ -87,6 +87,7 @@ static bool is_action(const DFormField *field)
 /* A required radio is satisfied by any radio of its name in its form. */
 static bool field_is_empty(const DFormField *fields, size_t count, const DFormField *field)
 {
+    if (type_is(field, "file")) return !field->file_path || !*field->file_path;
     if (type_is(field, "radio")) {
         for (size_t i = 0; i < count; ++i) {
             const DFormField *other = &fields[i];
@@ -104,6 +105,7 @@ static bool field_is_empty(const DFormField *fields, size_t count, const DFormFi
 static bool field_is_successful(const DFormField *field, const DFormField *submitter)
 {
     if (field->disabled || !field->name || !*field->name) return false;
+    if (type_is(field, "file")) return field->file_path && *field->file_path;
     if (type_is(field, "submit")) return field == submitter;
     if (type_is(field, "reset") || type_is(field, "button")) return false;
     if (is_choice(field)) return field->checked;
@@ -166,6 +168,14 @@ static void append_disposition_name(DBuffer *out, const char *name)
     }
 }
 
+static const char *path_basename(const char *path)
+{
+    const char *slash = strrchr(path ? path : "", '/');
+    const char *backslash = strrchr(path ? path : "", '\\');
+    const char *last = slash > backslash ? slash : backslash;
+    return last && last[1] ? last + 1 : (path ? path : "");
+}
+
 DFormStatus d_form_build(const DFormField *fields, size_t count, size_t submitter_index,
                          const char *action, const char *method, const char *enctype,
                          DFormRequest *out)
@@ -183,11 +193,17 @@ DFormStatus d_form_build(const DFormField *fields, size_t count, size_t submitte
         out->unsupported = d_cat2("unsupported form encoding: ", enctype ? enctype : "");
         return D_FORM_UNSUPPORTED_ENCODING;
     }
+    bool has_selected_file = false;
     for (size_t i = 0; i < count; ++i) {
-        if (fields[i].form_index == form && type_is(&fields[i], "file")) {
-            out->unsupported = d_strdup("file uploads are not supported");
-            return D_FORM_UNSUPPORTED_ENCODING;
+        if (fields[i].form_index == form && type_is(&fields[i], "file") &&
+            fields[i].file_path && *fields[i].file_path) {
+            has_selected_file = true;
+            break;
         }
+    }
+    if (has_selected_file && encoding != FORM_ENCODING_MULTIPART) {
+        out->unsupported = d_strdup("file uploads require multipart/form-data");
+        return D_FORM_UNSUPPORTED_ENCODING;
     }
 
     for (size_t i = 0; i < count; ++i) {
@@ -226,9 +242,27 @@ DFormStatus d_form_build(const DFormField *fields, size_t count, size_t submitte
             if (field->form_index != form || !field_is_successful(field, submitter)) continue;
             dbuf_printf(&data, "--%s\r\nContent-Disposition: form-data; name=\"", boundary);
             append_disposition_name(&data, field->name);
-            dbuf_puts(&data, "\"\r\n\r\n");
-            dbuf_puts(&data, field->value ? field->value : "");
-            dbuf_puts(&data, "\r\n");
+            if (type_is(field, "file")) {
+                size_t file_length = 0;
+                char *file_data = d_read_file(field->file_path, &file_length);
+                if (!file_data) {
+                    out->unsupported = d_cat2("unable to read file: ", field->file_path);
+                    dbuf_free(&data);
+                    free(out->content_type);
+                    out->content_type = NULL;
+                    return D_FORM_UNSUPPORTED_ENCODING;
+                }
+                dbuf_puts(&data, "\"; filename=\"");
+                append_disposition_name(&data, path_basename(field->file_path));
+                dbuf_puts(&data, "\"\r\nContent-Type: application/octet-stream\r\n\r\n");
+                dbuf_append(&data, file_data, file_length);
+                dbuf_puts(&data, "\r\n");
+                free(file_data);
+            } else {
+                dbuf_puts(&data, "\"\r\n\r\n");
+                dbuf_puts(&data, field->value ? field->value : "");
+                dbuf_puts(&data, "\r\n");
+            }
         }
         dbuf_printf(&data, "--%s--\r\n", boundary);
         char *header = d_cat2("multipart/form-data; boundary=", boundary);
@@ -237,7 +271,15 @@ DFormStatus d_form_build(const DFormField *fields, size_t count, size_t submitte
     const char *body = data.data ? data.data : "";
     out->method = d_strdup(post ? "POST" : "GET");
     out->target = post ? d_strdup(action) : d_form_append_query(action, body);
-    out->body = post ? d_strdup(body) : NULL;
+    if (post) {
+        out->body_length = data.length;
+        out->body = d_xmalloc(data.length + 1);
+        if (data.length) memcpy(out->body, data.data, data.length);
+        out->body[data.length] = '\0';
+    } else {
+        out->body = NULL;
+        out->body_length = 0;
+    }
     if (post && encoding == FORM_ENCODING_URLENCODED)
         out->content_type = d_strdup("application/x-www-form-urlencoded");
     else if (post && encoding == FORM_ENCODING_TEXT)
@@ -253,7 +295,7 @@ void d_form_request_free(DFormRequest *request)
     free(request->method);
     free(request->content_type);
     /* The body may be a password. */
-    if (request->body) memset(request->body, 0, strlen(request->body));
+    if (request->body) memset(request->body, 0, request->body_length);
     free(request->body);
     free(request->missing);
     free(request->unsupported);

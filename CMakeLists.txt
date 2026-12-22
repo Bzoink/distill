@@ -316,7 +316,8 @@ if(NOT WIN32)
     target_compile_definitions(distill-shell-session-test PRIVATE
         DISTILL_SESSION_FIXTURE="${CMAKE_SOURCE_DIR}/corpus/local/63-persistent.html"
         DISTILL_SESSION_RESIZE_FIXTURE="${CMAKE_SOURCE_DIR}/corpus/local/68-responsive-resize.html"
-        DISTILL_SESSION_RELOAD_FIXTURE="${CMAKE_SOURCE_DIR}/corpus/local/69-nav-reload.html")
+        DISTILL_SESSION_RELOAD_FIXTURE="${CMAKE_SOURCE_DIR}/corpus/local/69-nav-reload.html"
+        DISTILL_SESSION_HISTORY_FIXTURE="${CMAKE_SOURCE_DIR}/corpus/local/69-history-back.html")
     add_dependencies(distill-shell-session-test distill)
     distill_enable_assertions(distill-shell-session-test)
     add_test(NAME distill-shell-session

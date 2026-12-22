@@ -268,3 +268,85 @@ actionable, and persistent-action memory is measured and capped.
 Treat the approximate layout model as a separate larger project. Define
 measurable layout targets and regression fixtures before changing flex, grid,
 tables, positioning, margins, padding or font metrics.
+
+## Follow-up suggestions
+
+These are not required to close the original plan, but are useful next steps.
+
+### High value
+
+1. **Implemented: Real `location.href` and cross-document history navigation**
+   - Direct `location.href = ...` now requests real shell navigation.
+   - `history.back`/`forward`/`go` past the current document's in-page entries
+     now requests cross-document movement through the shell history protocol.
+
+2. **Implemented: `SameSite` cookie metadata and enforcement**
+   - `SameSite` is stored beside libcurl jar entries (including session-file
+     persistence) for server-set and script-set cookies.
+   - Cross-site fetch/XHR/subresource requests with credentials include only
+     `SameSite=None` cookies carrying `Secure`; same-site requests still send
+     Lax/Strict cookies.
+
+3. **Implemented: Real file uploads**
+   - TUI, framebuffer and GTK shells provide a file picker for `<input
+     type="file">`.
+   - Multipart form bodies carry selected files as binary parts with
+     filename and Content-Type, preserving NUL bytes through the shell
+     request protocol and engine.
+   - Text-only multipart and `text/plain` submissions remain supported.
+
+4. **Broader WebCrypto, fetch and Response support**
+   - `crypto.subtle`: SHA-1/SHA-384/SHA-512, HMAC, PBKDF2 and AES-GCM.
+   - Fetch/Response: streaming bodies, `Response`/`Request` constructors,
+     `AbortSignal.timeout`, cache/mode/referrer policy options.
+   - XHR: `responseType` for `blob` and `arraybuffer`, progress events and
+     abort.
+
+### Layout and extraction
+
+5. **Extend Phase 6 layout coverage**
+   - Expand flex/grid support: `flex-wrap`, intrinsic sizing, percentage gaps,
+     grid spans and named areas.
+   - Add `sticky` positioning, stacking contexts, table `rowspan`/`colspan`
+     and richer font metrics.
+   - Add geometry and paint fixtures before widening each area.
+
+6. **CSS fidelity**
+   - Resolve `@import` inside inline `<style>` blocks as well as linked
+     stylesheets.
+   - Consider `@supports`, CSS layers and remaining cascade/selector edge cases.
+
+### Navigation and documents
+
+7. **Cross-origin iframe policy**
+   - Same-origin frames are merged into extraction and cross-origin frames are
+     skipped. Define a bounded policy for sandboxed or external frames, or at
+     least surface their URLs as external references.
+
+8. **`window.open` policy**
+   - Currently opens in the same window and returns `null`.
+   - A configurable policy could use the system browser, block with a clear
+     message, or provide a minimal popup/window abstraction.
+
+### Robustness and shell polish
+
+9. **HTTP authentication beyond main documents**
+   - Extend Basic/Digest authentication and credential caching to fetch/XHR
+     and subresources, not only the main document request.
+
+10. **Cookie/profile UX**
+    - Add explicit clear-cookies and private-session controls.
+    - Consider a keyring or credential-store option for saved HTTP auth
+      credentials.
+
+11. **Additional automated coverage**
+    - Run the framebuffer, TUI and paint gates in CI if they are not already
+      part of the pipeline.
+    - Add limit/fuzz tests for CSS import chains, iframe depth and size, cookie
+      parsing and authentication headers.
+
+### Recommended next order
+
+1. Broader WebCrypto/fetch/XHR support.
+2. Expanded Phase 6 layout coverage.
+3. CSS fidelity and `@import` in inline styles.

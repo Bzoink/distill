@@ -46,6 +46,7 @@ typedef struct {
     /* The request itself. `request_data` may hold a password. */
     const char *request_method;
     const char *request_data;
+    size_t request_data_length;
     const char *request_content_type;
     const char *auth_user;
     const char *auth_password;

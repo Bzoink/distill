@@ -112,6 +112,8 @@ typedef struct Request {
     struct curl_slist *headers;
     bool credentials_omit;
     bool credentials_same_origin;
+    bool cookies_manual;
+    bool store_cookies;
     RedirectMode redirect_mode;
     JSValue signal;
     DBuffer body;
@@ -183,10 +185,13 @@ struct Engine {
     char *session_path;
     const char *storage_file;
     char *script_cookies;
+    DCookieMetadata cookie_meta;
     char *navigation_url;
     char *navigation_kind;
+    int navigation_history_steps;
     const char *auth_user;
     const char *auth_password;
+    size_t request_data_length;
     char *www_authenticate;
     uint64_t started;
     uint64_t cap_ms;
@@ -323,6 +328,7 @@ static void note_fetch_started(uint64_t in_flight)
 static uint64_t requests_attached(const Engine *engine);
 static void process_network(Engine *engine);
 static bool same_origin_url(const char *a, const char *b);
+static bool same_site_url(const char *a, const char *b);
 static void merge_same_origin_iframes(Engine *engine);
 
 /* One line per step on stdout: "progress PERCENT PHASE". The caller wanted to
@@ -754,6 +760,28 @@ static char *cookie_string_for_url(Engine *engine, const char *url)
     return cookies;
 }
 
+static char *cookie_request_string_for_url(Engine *engine, const char *url, bool same_site)
+{
+    if (!is_http_url(url) || !engine->share) return d_strdup("");
+    CURL *probe = curl_easy_init();
+    if (!probe) return d_strdup("");
+    configure_curl_common(engine, probe, NULL);
+    struct curl_slist *list = NULL;
+    CURLcode result = curl_easy_getinfo(probe, CURLINFO_COOKIELIST, &list);
+    char *host = url_cookie_domain(url);
+    char *path = url_path(url);
+    bool secure_url = d_starts(url, "https://");
+    char *cookies = result == CURLE_OK
+        ? d_cookie_request_string(list, host, path, secure_url, time(NULL), same_site,
+                                  &engine->cookie_meta)
+        : d_strdup("");
+    curl_slist_free_all(list);
+    curl_easy_cleanup(probe);
+    free(host);
+    free(path);
+    return cookies;
+}
+
 static char *cookie_pair(const char *value)
 {
     const char *end = strchr(value ? value : "", ';');
@@ -800,20 +828,29 @@ static void remember_script_cookie(Engine *engine, const char *pair)
     engine->script_cookies = dbuf_take(&out);
 }
 
+static void import_cookie_line(Engine *engine, const char *line)
+{
+    if (!engine->share || !line) return;
+    CURL *easy = curl_easy_init();
+    if (!easy) return;
+    curl_easy_setopt(easy, CURLOPT_SHARE, engine->share);
+    curl_easy_setopt(easy, CURLOPT_COOKIEFILE, "");
+    curl_easy_setopt(easy, CURLOPT_COOKIELIST, line);
+    curl_easy_cleanup(easy);
+}
+
 static void import_script_cookie(Engine *engine, const char *assignment)
 {
     if (!engine->share || !is_http_url(engine->source_url)) return;
     char *host = url_cookie_domain(engine->source_url);
     char *path = url_path(engine->source_url);
     bool secure_context = d_starts(engine->source_url, "https://");
-    char *line = d_cookie_script_line(assignment, host, path, secure_context, time(NULL));
+    DCookieSameSite samesite = D_COOKIE_SAMESITE_LAX;
+    char *line = d_cookie_script_line(assignment, host, path, secure_context, time(NULL),
+                                      &samesite);
     if (line) {
-        CURL *easy = curl_easy_init();
-        if (easy) {
-            configure_curl_common(engine, easy, NULL);
-            curl_easy_setopt(easy, CURLOPT_COOKIELIST, line);
-            curl_easy_cleanup(easy);
-        }
+        import_cookie_line(engine, line);
+        d_cookie_metadata_record_line(&engine->cookie_meta, line, samesite);
         free(line);
     }
     free(host);
@@ -838,6 +875,18 @@ static JSValue navigate_callback(JSContext *ctx, JSValueConst this_val,
     free(engine->navigation_kind);
     engine->navigation_url = url;
     engine->navigation_kind = kind;
+    return JS_UNDEFINED;
+}
+
+static JSValue history_navigate_callback(JSContext *ctx, JSValueConst this_val,
+                                         int argc, JSValueConst *argv)
+{
+    (void)this_val;
+    Engine *engine = JS_GetContextOpaque(ctx);
+    if (!argc) return JS_UNDEFINED;
+    int32_t steps = 0;
+    JS_ToInt32(ctx, &steps, argv[0]);
+    if (steps) engine->navigation_history_steps = steps;
     return JS_UNDEFINED;
 }
 
@@ -901,7 +950,35 @@ static JSValue storage_write_callback(JSContext *ctx, JSValueConst this_val,
 
 typedef struct {
     char *www_authenticate;
+    HeaderVec set_cookies;
 } SyncHeaders;
+
+static void record_cookie_header_value(Engine *engine, const char *value,
+                                       const char *url, bool manual)
+{
+    if (!engine || !value || !*value || !url || !is_http_url(url)) return;
+    char *host = url_cookie_domain(url);
+    char *path = url_path(url);
+    bool secure = d_starts(url, "https://");
+    DCookieSameSite samesite = D_COOKIE_SAMESITE_LAX;
+    char *line = d_cookie_server_line(value, host, path, secure, time(NULL), &samesite);
+    if (line) {
+        if (manual) import_cookie_line(engine, line);
+        d_cookie_metadata_record_line(&engine->cookie_meta, line, samesite);
+        free(line);
+    }
+    free(host);
+    free(path);
+}
+
+static void record_cookie_headers(Engine *engine, const HeaderVec *headers,
+                                  const char *url, bool manual)
+{
+    if (!engine || !headers || !url) return;
+    for (size_t i = 0; i < headers->length; ++i)
+        if (d_ieq(headers->items[i].name, "set-cookie"))
+            record_cookie_header_value(engine, headers->items[i].value, url, manual);
+}
 
 static size_t sync_header_callback(void *ptr, size_t size, size_t count, void *opaque)
 {
@@ -911,6 +988,13 @@ static size_t sync_header_callback(void *ptr, size_t size, size_t count, void *o
     if (length >= 5 && strncmp(line, "HTTP/", 5) == 0) {
         free(headers->www_authenticate);
         headers->www_authenticate = NULL;
+        header_vec_clear(&headers->set_cookies);
+        return length;
+    }
+    if (length >= 11 && d_ncasecmp(line, "set-cookie:", 11) == 0) {
+        char *value = d_trim(d_strndup(line + 11, length - 11));
+        if (*value) header_vec_push(&headers->set_cookies, "set-cookie", value);
+        free(value);
         return length;
     }
     if (length >= 17 && d_ncasecmp(line, "www-authenticate:", 17) == 0) {
@@ -1066,6 +1150,8 @@ static bool fetch_sync_request(Engine *engine, const char *url, DBuffer *body,
     CURL *easy = curl_easy_init();
     if (!easy) return false;
     SyncHeaders sync_headers = {0};
+    bool cross_site = engine->source_url && !same_site_url(url, engine->source_url);
+    bool manual_cookies = cross_site;
     curl_easy_setopt(easy, CURLOPT_URL, url);
     /* A provider key is sent as a custom header. Do not forward it through a
        redirect to a different endpoint or host. */
@@ -1076,6 +1162,10 @@ static bool fetch_sync_request(Engine *engine, const char *url, DBuffer *body,
     curl_easy_setopt(easy, CURLOPT_HEADERFUNCTION, sync_header_callback);
     curl_easy_setopt(easy, CURLOPT_HEADERDATA, &sync_headers);
     configure_curl_common(engine, easy, engine->source_url == url ? NULL : engine->source_url);
+    if (manual_cookies) {
+        curl_easy_setopt(easy, CURLOPT_SHARE, NULL);
+        curl_easy_setopt(easy, CURLOPT_COOKIEFILE, NULL);
+    }
     if (engine->auth_user && *engine->auth_user && engine->auth_password &&
         same_origin_url(url, engine->source_url)) {
         curl_easy_setopt(easy, CURLOPT_HTTPAUTH,
@@ -1103,6 +1193,16 @@ static bool fetch_sync_request(Engine *engine, const char *url, DBuffer *body,
     if (request_content_type && *request_content_type &&
         !strpbrk(request_content_type, "\r\n"))
         curl_header_append(&content_headers, "Content-Type", request_content_type);
+    if (manual_cookies) {
+        char *allowed = cookie_request_string_for_url(engine, url, false);
+        if (allowed && *allowed) {
+            char *line = d_cat2("Cookie: ", allowed);
+            struct curl_slist *updated = curl_slist_append(content_headers, line);
+            if (updated) content_headers = updated;
+            free(line);
+        }
+        free(allowed);
+    }
     struct curl_slist *headers = default_request_headers(
         document_request ? NULL : engine->source_url, provider_headers, document_request);
     for (const struct curl_slist *item = content_headers; item; item = item->next) {
@@ -1117,6 +1217,11 @@ static bool fetch_sync_request(Engine *engine, const char *url, DBuffer *body,
     if (request_method && d_ieq(request_method, "post")) {
         curl_easy_setopt(easy, CURLOPT_POST, 1L);
         curl_easy_setopt(easy, CURLOPT_POSTFIELDS, request_data ? request_data : "");
+        if (request_data)
+            curl_easy_setopt(easy, CURLOPT_POSTFIELDSIZE_LARGE,
+                             (curl_off_t)(engine->request_data_length
+                                              ? engine->request_data_length
+                                              : strlen(request_data)));
     }
     note_fetch_started(requests_attached(engine) + 1);
     CURLcode result = curl_easy_perform(easy);
@@ -1127,6 +1232,9 @@ static bool fetch_sync_request(Engine *engine, const char *url, DBuffer *body,
         curl_easy_getinfo(easy, CURLINFO_EFFECTIVE_URL, &final_url);
         *effective_url = final_url ? d_strdup(final_url) : d_strdup(url);
     }
+    const char *cookie_url = effective_url && *effective_url ? *effective_url : url;
+    record_cookie_headers(engine, &sync_headers.set_cookies, cookie_url, manual_cookies);
+    header_vec_free(&sync_headers.set_cookies);
     curl_slist_free_all(headers);
     curl_easy_cleanup(easy);
     free(engine->www_authenticate);
@@ -1390,9 +1498,14 @@ static bool attach_request_handle(Engine *engine, Request *request)
         curl_easy_setopt(request->easy, CURLOPT_USERNAME, engine->auth_user);
         curl_easy_setopt(request->easy, CURLOPT_PASSWORD, engine->auth_password);
     }
-    if (request->credentials_omit ||
+    bool suppress_cookies = request->credentials_omit ||
         (request->credentials_same_origin &&
-         !same_origin_url(request->url, engine->source_url))) {
+         !same_origin_url(request->url, engine->source_url));
+    bool cross_site = engine->source_url && !same_site_url(request->url, engine->source_url);
+    bool manual_cookies = cross_site && !suppress_cookies;
+    request->cookies_manual = manual_cookies;
+    request->store_cookies = !suppress_cookies;
+    if (suppress_cookies || manual_cookies) {
         curl_easy_setopt(request->easy, CURLOPT_SHARE, NULL);
         curl_easy_setopt(request->easy, CURLOPT_COOKIEFILE, NULL);
     }
@@ -1400,6 +1513,16 @@ static bool attach_request_handle(Engine *engine, Request *request)
     curl_easy_setopt(request->easy, CURLOPT_HEADERDATA, request);
     curl_slist_free_all(request->wire_headers);
     request->wire_headers = default_request_headers(engine->source_url, request->headers, false);
+    if (manual_cookies) {
+        char *allowed = cookie_request_string_for_url(engine, request->url, false);
+        if (allowed && *allowed) {
+            char *line = d_cat2("Cookie: ", allowed);
+            struct curl_slist *updated = curl_slist_append(request->wire_headers, line);
+            if (updated) request->wire_headers = updated;
+            free(line);
+        }
+        free(allowed);
+    }
     curl_easy_setopt(request->easy, CURLOPT_HTTPHEADER, request->wire_headers);
     curl_easy_setopt(request->easy, CURLOPT_CONNECTTIMEOUT_MS, connection_timeout_ms(engine));
     if (request->method && !d_ieq(request->method, "GET")) {
@@ -1461,6 +1584,7 @@ static Request *start_request(Engine *engine, RequestKind kind, const char *url,
     request->signal = signal;
     request->credentials_omit = credentials_omit;
     request->credentials_same_origin = credentials_same_origin;
+    request->store_cookies = true;
     request->redirect_mode = redirect_mode;
     dbuf_init(&request->body);
     if (!attach_request_handle(engine, request)) { free_request(engine, request); return NULL; }
@@ -2078,6 +2202,41 @@ static bool same_origin_url(const char *a, const char *b)
     return ahl == bhl && d_ncasecmp(ah, bh, ahl) == 0;
 }
 
+static char *site_host_of(const char *url)
+{
+    char *host = url_cookie_domain(url);
+    char *lower = d_lower(host);
+    free(host);
+    bool numeric = strchr(lower, ':') != NULL;
+    if (!numeric) {
+        numeric = strchr(lower, '.') != NULL;
+        for (const char *p = lower; *p; ++p)
+            if (!((*p >= '0' && *p <= '9') || *p == '.')) { numeric = false; break; }
+    }
+    if (numeric) return lower;
+    const char *last = strrchr(lower, '.');
+    if (!last) return lower;
+    const char *previous = last;
+    while (previous > lower && previous[-1] != '.') --previous;
+    char *site = d_strdup(previous);
+    free(lower);
+    return site;
+}
+
+static bool same_site_url(const char *a, const char *b)
+{
+    if (!a || !b) return false;
+    const char *as = strstr(a, "://"), *bs = strstr(b, "://");
+    if (!as || !bs) return false;
+    size_t al = (size_t)(as - a), bl = (size_t)(bs - b);
+    if (al != bl || d_ncasecmp(a, b, al) != 0) return false;
+    char *ah = site_host_of(a), *bh = site_host_of(b);
+    bool same = d_eq(ah, bh);
+    free(ah);
+    free(bh);
+    return same;
+}
+
 static void free_response_record(ResponseRecord *record)
 {
     if (!record) return;
@@ -2226,6 +2385,12 @@ static void finish_request(Engine *engine, Request *request)
     if (request->kind == REQUEST_ASYNC_SCRIPT) {
         if (engine->async_pending > 0) --engine->async_pending;
     } else {
+        if (request->store_cookies) {
+            const char *cookie_url = request->effective_url && *request->effective_url
+                                         ? request->effective_url : request->url;
+            record_cookie_headers(engine, &request->response_headers, cookie_url,
+                                  request->cookies_manual);
+        }
         observe_json_response(engine, request);
         if (request->redirect_mode == REDIRECT_ERROR &&
             request->status >= 300 && request->status < 400) {
@@ -2790,13 +2955,15 @@ static const char *const HOST_JS[] = {
 "globalThis.performance = {now: () => Date.now(), mark() {}, measure() {}, getEntries() { return []; }, getEntriesByName() { return []; }, getEntriesByType() { return []; }, clearMarks() {}, clearMeasures() {}}; __setWindow('performance', performance);",
 "globalThis.PerformanceObserver = class { constructor(callback) { this.callback=callback; } observe() {} disconnect() {} takeRecords() { return []; } }; PerformanceObserver.supportedEntryTypes=[]; __setWindow('PerformanceObserver', PerformanceObserver);",
 "globalThis.NodeFilter = {SHOW_ALL:4294967295, SHOW_ELEMENT:1, SHOW_TEXT:4, SHOW_COMMENT:128, FILTER_ACCEPT:1, FILTER_REJECT:2, FILTER_SKIP:3}; __setWindow('NodeFilter', NodeFilter);",
+"globalThis.__distillLocationHref = String(location.href || '');",
 "globalThis.__distillSetLocation = function(href) {",
 "  const absolute = __resolveURL(String(href), location.href);",
 "  const parsed = new URL(absolute);",
-"  location.href = parsed.href;",
+"  __distillLocationHref = parsed.href;",
 "  location.protocol = parsed.protocol;",
 "  location.host = parsed.host;",
 "  location.hostname = parsed.hostname;",
+"  location.port = parsed.port;",
 "  location.pathname = parsed.pathname;",
 "  location.search = parsed.search;",
 "  location.hash = parsed.hash;",
@@ -2846,7 +3013,11 @@ static const char *const HOST_JS[] = {
 "    delta = Number(delta) || 0;",
 "    if (!delta) return;",
 "    const next = __distillHistoryIndex + delta;",
-"    if (next < 0 || next >= __distillHistoryEntries.length) return;",
+"    if (next < 0 || next >= __distillHistoryEntries.length) {",
+"      const steps = next < 0 ? next : next - (__distillHistoryEntries.length - 1);",
+"      if (steps) __distillHistory(steps);",
+"      return;",
+"    }",
 "    const oldHash = location.hash;",
 "    const previousEntry = __distillHistoryEntries[__distillHistoryIndex];",
 "    if (previousEntry) previousEntry.scroll = {x: __distillScroll.x, y: __distillScroll.y};",
@@ -2863,6 +3034,15 @@ static const char *const HOST_JS[] = {
 "__setWindow('history', history);",
 "__distillHistoryEntries.push({state: null, title: document.title || '', url: location.href, scroll: {x: __distillScroll.x, y: __distillScroll.y}});",
 "try {",
+"  Object.defineProperty(location, 'href', {",
+"    get() { return __distillLocationHref; },",
+"    set(value) {",
+"      const target = __resolveURL(String(value), location.href);",
+"      __distillSetLocation(target);",
+"      __distillNavigate('assign', target);",
+"    },",
+"    configurable: true",
+"  });",
 "  location.assign = function(url) { const target = __resolveURL(String(url), location.href); __distillSetLocation(target); __distillNavigate('assign', target); };",
 "  location.replace = function(url) { const target = __resolveURL(String(url), location.href); __distillSetLocation(target); __distillNavigate('replace', target); };",
 "  location.reload = function() { __distillNavigate('reload', location.href); };",
@@ -3891,15 +4071,34 @@ static JSValue make_location(Engine *engine)
     const char *colon = strchr(url, ':');
     char *protocol = colon ? d_strndup(url, (size_t)(colon - url + 1)) : d_strdup("");
     char *host = d_starts(origin, protocol) ? d_strdup(origin + strlen(protocol)) : d_strdup(origin);
+    char *hostname = d_strdup(host);
+    char *port = d_strdup("");
+    if (hostname[0] == '[') {
+        char *end = strchr(hostname, ']');
+        if (end && end[1] == ':') {
+            free(port);
+            port = d_strdup(end + 2);
+            end[1] = '\0';
+        }
+    } else {
+        char *colon_port = strrchr(hostname, ':');
+        if (colon_port) {
+            free(port);
+            port = d_strdup(colon_port + 1);
+            *colon_port = '\0';
+        }
+    }
     JSValue location = JS_NewObject(ctx);
     JS_SetPropertyStr(ctx, location, "href", js_str(ctx, url));
     JS_SetPropertyStr(ctx, location, "protocol", js_str(ctx, protocol));
     JS_SetPropertyStr(ctx, location, "host", js_str(ctx, host));
-    JS_SetPropertyStr(ctx, location, "hostname", js_str(ctx, host));
+    JS_SetPropertyStr(ctx, location, "hostname", js_str(ctx, hostname));
+    JS_SetPropertyStr(ctx, location, "port", js_str(ctx, port));
     JS_SetPropertyStr(ctx, location, "pathname", js_str(ctx, path));
     JS_SetPropertyStr(ctx, location, "search", js_str(ctx, search));
     JS_SetPropertyStr(ctx, location, "hash", js_str(ctx, hash));
-    free(origin); free(path); free(search); free(hash); free(protocol); free(host);
+    free(origin); free(path); free(search); free(hash); free(protocol);
+    free(host); free(hostname); free(port);
     return location;
 }
 
@@ -3913,6 +4112,8 @@ static bool install_host(Engine *engine)
                       JS_NewCFunction(ctx, fetch_callback, "__distillFetch", 2));
     JS_SetPropertyStr(ctx, engine->global, "__distillNavigate",
                       JS_NewCFunction(ctx, navigate_callback, "__distillNavigate", 2));
+    JS_SetPropertyStr(ctx, engine->global, "__distillHistory",
+                      JS_NewCFunction(ctx, history_navigate_callback, "__distillHistory", 1));
     JS_SetPropertyStr(ctx, engine->global, "__distillCookieGet",
                       JS_NewCFunction(ctx, cookie_get_callback, "__distillCookieGet", 0));
     JS_SetPropertyStr(ctx, engine->global, "__distillCookieSet",
@@ -6117,6 +6318,7 @@ static void engine_cleanup(Engine *engine)
     if (engine->share) curl_share_cleanup(engine->share);
     free(engine->session_path);
     free(engine->script_cookies);
+    d_cookie_metadata_free(&engine->cookie_meta);
     free(engine->navigation_url);
     free(engine->navigation_kind);
     free(engine->www_authenticate);
@@ -6172,8 +6374,27 @@ static void load_session(Engine *engine)
             if (end) *end = '\0';
             size_t size = strlen(line);
             if (size && line[size - 1] == '\r') line[--size] = '\0';
-            if (size && (line[0] != '#' || d_starts(line, "#HttpOnly_")))
+            if (d_starts(line, "#Distill-SameSite\t")) {
+                char *fields[5] = {0};
+                size_t count = 0;
+                char *cursor = line;
+                while (count < 5) {
+                    fields[count++] = cursor;
+                    char *tab = strchr(cursor, '\t');
+                    if (!tab) break;
+                    *tab = '\0';
+                    cursor = tab + 1;
+                }
+                if (count == 5) {
+                    DCookieSameSite samesite = D_COOKIE_SAMESITE_LAX;
+                    if (d_ieq(fields[4], "strict")) samesite = D_COOKIE_SAMESITE_STRICT;
+                    else if (d_ieq(fields[4], "none")) samesite = D_COOKIE_SAMESITE_NONE;
+                    d_cookie_metadata_set(&engine->cookie_meta, fields[1], fields[2],
+                                          fields[3], samesite);
+                }
+            } else if (size && (line[0] != '#' || d_starts(line, "#HttpOnly_"))) {
                 curl_easy_setopt(easy, CURLOPT_COOKIELIST, line);
+            }
             line = end ? end + 1 : NULL;
         }
         curl_easy_cleanup(easy);
@@ -6200,6 +6421,13 @@ static void save_session(Engine *engine)
         for (struct curl_slist *item = list; item; item = item->next) {
             dbuf_puts(&out, item->data);
             dbuf_puts(&out, "\n");
+        }
+        for (size_t i = 0; i < engine->cookie_meta.count; ++i) {
+            const DCookieMeta *meta = &engine->cookie_meta.items[i];
+            const char *samesite = meta->samesite == D_COOKIE_SAMESITE_STRICT ? "strict" :
+                                   meta->samesite == D_COOKIE_SAMESITE_NONE ? "none" : "lax";
+            dbuf_printf(&out, "#Distill-SameSite\t%s\t%s\t%s\t%s\n",
+                        meta->domain, meta->path, meta->name, samesite);
         }
         if (d_fs_exists(engine->session_path) &&
             !d_fs_replace(engine->session_path, out.data, out.length))
@@ -6700,15 +6928,21 @@ static void persistent_reply_ready(int generation, const char *actions, bool cha
 
 static void persistent_emit_navigation(Engine *engine)
 {
-    if (!engine || !engine->navigation_url) return;
-    printf("navigate %s %s\n",
-           engine->navigation_kind && *engine->navigation_kind ? engine->navigation_kind : "assign",
-           engine->navigation_url);
-    fflush(stdout);
+    if (!engine) return;
+    if (engine->navigation_url) {
+        printf("navigate %s %s\n",
+               engine->navigation_kind && *engine->navigation_kind ? engine->navigation_kind : "assign",
+               engine->navigation_url);
+        fflush(stdout);
+    } else if (engine->navigation_history_steps) {
+        printf("history %d\n", engine->navigation_history_steps);
+        fflush(stdout);
+    }
     free(engine->navigation_url);
     free(engine->navigation_kind);
     engine->navigation_url = NULL;
     engine->navigation_kind = NULL;
+    engine->navigation_history_steps = 0;
 }
 
 static void persistent_reply_error(const char *message)
@@ -7230,6 +7464,7 @@ static int run_page(const DEngineRequest *request)
     engine.storage_file = request->storage_file;
     engine.auth_user = request->auth_user;
     engine.auth_password = request->auth_password;
+    engine.request_data_length = request->request_data_length;
     engine.progress = progress;
     engine.memory_limit = memory_mb * 1024u * 1024u;
     engine.max_scripts = max_scripts;

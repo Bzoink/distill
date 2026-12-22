@@ -1734,7 +1734,7 @@
       "gate": true,
       "plan_section": "Extraction breadth, unsupported form encoding",
       "exercises": ["enctype", "file-input", "template-form-attributes"],
-      "why": "A form declaring multipart/form-data and containing a file input must carry its encoding into the reader template so submission can refuse it explicitly.",
+      "why": "A form declaring multipart/form-data and containing a file input carries its encoding into the reader template and uploads the selected file as a binary multipart part.",
       "assertions": [
         {"stage": "extract", "path": "forms[0].enctype", "expect": "multipart/form-data"},
         {"stage": "extract", "path": "forms[0].fields[0].name", "expect": "title"},
@@ -1956,6 +1956,28 @@
         {"stage": "dom", "selector": "#external-style", "expect": "EXTERNAL-STYLE-OK"},
         {"stage": "dom", "selector": "#external-child-probe", "expect": "EXTERNAL-MEDIA-OK"},
         {"stage": "extract", "expect_absent": ["EXTERNAL-CSS-LEAK", "QUIET-EXTERNAL-LEAK"]}
+      ]
+    },
+    {
+      "id": "74-samesite",
+      "path": "74-samesite.html",
+      "gate": true,
+      "plan_section": "Cookies",
+      "exercises": ["SameSite", "cookie-samesite-filtering"],
+      "why": "Script-set SameSite=Lax and SameSite=Strict cookies are sent to the page's own origin but not to a cross-site fetch, even when credentials are included.",
+      "assertions": [
+        {"stage": "dom", "selector": "#content", "expect": "SAMESITE-OK"}
+      ]
+    },
+    {
+      "id": "74b-samesite-server",
+      "path": "samesite-server",
+      "gate": true,
+      "plan_section": "Cookies",
+      "exercises": ["SameSite", "server-cookie-samesite"],
+      "why": "A server-set SameSite=Strict cookie is also filtered on a cross-site fetch while still sent same-site.",
+      "assertions": [
+        {"stage": "dom", "selector": "#content", "expect": "SERVER-SAMESITE-OK"}
       ]
     },
     {

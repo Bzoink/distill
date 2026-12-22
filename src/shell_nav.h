@@ -25,6 +25,7 @@ typedef struct {
     const char *session_file;  /* NULL for none */
     const char *storage_file;  /* persistent localStorage, NULL for memory only */
     const char *request_content_type; /* POST Content-Type, NULL for default */
+    size_t request_body_length; /* 0 uses strlen(request body) for text */
     const char *auth_user;     /* HTTP authentication credentials, if any */
     const char *auth_password;
     int width;                 /* 0 to leave the engine's default */
@@ -64,6 +65,8 @@ typedef struct {
     char *auth_host;
     char *auth_challenge;
     bool auth_pending;
+    int history_steps;
+    bool history_pending;
     int percent;
     char phase[16];
     DNavKind kind;
@@ -81,6 +84,7 @@ typedef enum {
     D_NAV_NAVIGATE,            /* the page asked the shell to navigate */
     D_NAV_AUTH_REQUIRED,       /* the page asked for HTTP authentication */
     D_NAV_RESOURCE_LIMIT,      /* an action exceeded the shell's memory limit */
+    D_NAV_HISTORY,             /* the page asked for cross-document history */
 } DNavOutcome;
 
 /* Start the engine on `url`. A request body (which may hold a password) goes
@@ -104,6 +108,7 @@ DNavKind d_nav_navigation_kind(const DShellNav *nav);
 const char *d_nav_auth_host(const DShellNav *nav);
 const char *d_nav_auth_challenge(const DShellNav *nav);
 long d_nav_peak_rss_kib(const DShellNav *nav);
+int d_nav_history_steps(const DShellNav *nav);
 
 /* The written reader page's path, now the caller's to remove. */
 char *d_nav_take_template(DShellNav *nav);

@@ -196,6 +196,7 @@ typedef struct {
     char *url;
     char *method;
     char *data;
+    size_t data_length;
     char *content_type;
     char *auth_user;
     char *auth_password;
@@ -223,6 +224,7 @@ typedef struct {
     char *auth_host;
     char *auth_challenge;
     bool auth_replace;
+    int history_steps;
     bool ok;
     bool challenge;
     guint serial;
@@ -879,7 +881,10 @@ static void free_load_request(LoadRequest *request)
     if (!request) return;
     g_free(request->url);
     g_free(request->method);
-    g_free(request->data);
+    if (request->data) {
+        if (request->data_length) memset(request->data, 0, request->data_length);
+        g_free(request->data);
+    }
     g_free(request->content_type);
     g_free(request->auth_user);
     if (request->auth_password) {
@@ -1034,6 +1039,7 @@ static void load_worker(GTask *task, gpointer source_object, gpointer task_data,
         .storage_file = storage_file_path(),
         .request_content_type = request->content_type && *request->content_type
                                     ? request->content_type : NULL,
+        .request_body_length = request->data_length,
         .auth_user = request->auth_user && *request->auth_user ? request->auth_user : NULL,
         .auth_password = request->auth_password && *request->auth_password
                              ? request->auth_password : NULL,
@@ -1042,10 +1048,12 @@ static void load_worker(GTask *task, gpointer source_object, gpointer task_data,
         .persistent = true,
     };
     char *error = NULL;
+    const char *body = request->data && (request->data_length || *request->data)
+                           ? request->data : NULL;
     bool started = d_nav_start(nav, &options,
                                request->url,
                                request->method && *request->method ? request->method : NULL,
-                               request->data && *request->data ? request->data : NULL,
+                               body,
                                request->https_guessed,
                                request->replace_current ? D_NAV_RELOAD : D_NAV_NEW,
                                &error);
@@ -1074,6 +1082,11 @@ static void load_worker(GTask *task, gpointer source_object, gpointer task_data,
             result->ok = true;
             result->navigate_url = g_strdup(d_nav_navigation_url(nav));
             result->navigate_replace = d_nav_navigation_kind(nav) == D_NAV_RELOAD;
+            d_nav_cancel(nav);
+            g_free(nav);
+        } else if (outcome == D_NAV_HISTORY) {
+            result->ok = true;
+            result->history_steps = d_nav_history_steps(nav);
             d_nav_cancel(nav);
             g_free(nav);
         } else if (outcome == D_NAV_AUTH_REQUIRED) {
@@ -1569,12 +1582,17 @@ static void collect_page_media(App *app);
 static void app_navigate(App *app, const char *uri, const char *method,
                          const char *data, const char *content_type,
                          bool replace_current, bool https_guessed);
+static void app_navigate_body(App *app, const char *uri, const char *method,
+                              const char *data, size_t data_length,
+                              const char *content_type,
+                              bool replace_current, bool https_guessed);
 static void app_navigate_auth(App *app, const char *uri, const char *method,
                               const char *data, const char *content_type,
                               const char *auth_user, const char *auth_password,
                               bool replace_current, bool https_guessed);
 static void gtk_auth_prompt(App *app, const char *url, const char *host,
                             const char *challenge, bool replace_current);
+static void show_history_page(App *app);
 /* One download mechanism serves both media actions. Audio fetches to a private
    temporary file and hands it to the decoder; a download fetches to the
    destination the reader chose. They differ in where the bytes land and what
@@ -2716,6 +2734,8 @@ static void reset_control(FormControl *control)
         gtk_text_buffer_set_text(buffer, control->box.value, -1);
     } else if (GTK_IS_COMBO_BOX(control->widget)) {
         reset_select_option(GTK_COMBO_BOX(control->widget), control->box.value);
+    } else if (GTK_IS_FILE_CHOOSER(control->widget)) {
+        gtk_file_chooser_unselect_all(GTK_FILE_CHOOSER(control->widget));
     } else if (GTK_IS_TOGGLE_BUTTON(control->widget)) {
         gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(control->widget), control->box.checked);
     }
@@ -2785,6 +2805,11 @@ static void add_native_controls(App *app)
             gtk_text_view_set_wrap_mode(GTK_TEXT_VIEW(control->widget), GTK_WRAP_WORD_CHAR);
             gtk_style_context_add_class(gtk_widget_get_style_context(control->widget),
                                          "distill-form-textarea");
+        } else if (form_type_is(box, "file")) {
+            control->widget = gtk_file_chooser_button_new("Choose file",
+                                                          GTK_FILE_CHOOSER_ACTION_OPEN);
+            gtk_style_context_add_class(gtk_widget_get_style_context(control->widget),
+                                         "distill-form-entry");
         } else {
             control->widget = gtk_entry_new();
             gtk_entry_set_text(GTK_ENTRY(control->widget), box->value);
@@ -2837,6 +2862,10 @@ static const char *control_value(const FormControl *control, char **owned)
         const char *value = gtk_combo_box_get_active_id(GTK_COMBO_BOX(control->widget));
         return value ? value : "";
     }
+    if (GTK_IS_FILE_CHOOSER(control->widget)) {
+        *owned = gtk_file_chooser_get_filename(GTK_FILE_CHOOSER(control->widget));
+        return *owned ? *owned : "";
+    }
     if (GTK_IS_TOGGLE_BUTTON(control->widget))
         return gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(control->widget))
             ? control->box.value : "";
@@ -2877,12 +2906,14 @@ static void form_submit(App *app, const FormControl *submit_control)
     for (size_t i = 0; i < app->control_count; ++i) {
         const FormControl *control = &app->controls[i];
         bool choice = form_control_is_choice(control);
+        const char *value = choice ? control->box.value : control_value(control, &owned[i]);
         fields[i] = (DFormField){
             .form_index = control->box.form_index,
             .tag = control->box.tag,
             .type = control->box.type,
             .name = control->box.name,
-            .value = choice ? control->box.value : control_value(control, &owned[i]),
+            .value = value,
+            .file_path = form_type_is(&control->box, "file") ? value : NULL,
             .checked = choice && control->widget &&
                        gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(control->widget)),
             .disabled = control->box.disabled,
@@ -2912,8 +2943,10 @@ static void form_submit(App *app, const FormControl *submit_control)
         g_free(message);
     } else if (status == D_FORM_OK) {
         bool post = strcmp(request.method, "POST") == 0;
-        app_navigate(app, request.target, post ? "POST" : NULL, post ? request.body : NULL,
-                     post ? request.content_type : NULL, false, false);
+        app_navigate_body(app, request.target, post ? "POST" : NULL,
+                          post ? request.body : NULL,
+                          post ? request.body_length : 0,
+                          post ? request.content_type : NULL, false, false);
     }
     d_form_request_free(&request);
 }
@@ -3080,6 +3113,26 @@ static gboolean session_tick(gpointer opaque)
         g_free(next);
         return G_SOURCE_REMOVE;
     }
+    if (outcome == D_NAV_HISTORY) {
+        int steps = d_nav_history_steps(app->session);
+        app->session_source = 0;
+        app_end_session(app);
+        bool moved = false;
+        if (steps < 0) {
+            for (int i = 0; i < -steps; ++i) {
+                if (!d_app_history_back(&app->history)) break;
+                moved = true;
+            }
+        } else {
+            for (int i = 0; i < steps; ++i) {
+                if (!d_app_history_forward(&app->history)) break;
+                moved = true;
+            }
+        }
+        if (moved) show_history_page(app);
+        else set_status(app, "No page in history");
+        return G_SOURCE_REMOVE;
+    }
     if (outcome == D_NAV_AUTH_REQUIRED) {
         char *url = g_strdup(d_nav_final_url(app->session));
         char *host = g_strdup(d_nav_auth_host(app->session) ? d_nav_auth_host(app->session) : "");
@@ -3141,6 +3194,26 @@ static void load_done(GObject *source_object, GAsyncResult *result, gpointer opa
         set_status(app, message);
         g_free(message);
         free_load_result(loaded);
+        app_unref(app);
+        return;
+    }
+    if (loaded->history_steps) {
+        int steps = loaded->history_steps;
+        free_load_result(loaded);
+        bool moved = false;
+        if (steps < 0) {
+            for (int i = 0; i < -steps; ++i) {
+                if (!d_app_history_back(&app->history)) break;
+                moved = true;
+            }
+        } else {
+            for (int i = 0; i < steps; ++i) {
+                if (!d_app_history_forward(&app->history)) break;
+                moved = true;
+            }
+        }
+        if (moved) show_history_page(app);
+        else set_status(app, "No page in history");
         app_unref(app);
         return;
     }
@@ -3216,14 +3289,15 @@ static void load_done(GObject *source_object, GAsyncResult *result, gpointer opa
     app_unref(app);
 }
 
-static void app_begin_load_auth(App *app, const char *uri, const char *method,
-                                const char *data, const char *content_type,
+static void app_begin_load_body(App *app, const char *uri, const char *method,
+                                const char *data, size_t data_length,
+                                const char *content_type,
                                 const char *auth_user, const char *auth_password,
                                 bool replace_current, bool https_guessed)
 {
     char *unwrapped = unwrap_redirect(uri);
     if (unwrapped) {
-        app_begin_load_auth(app, unwrapped, method, data, content_type,
+        app_begin_load_body(app, unwrapped, method, data, data_length, content_type,
                             auth_user, auth_password, replace_current, false);
         g_free(unwrapped);
         return;
@@ -3237,7 +3311,10 @@ static void app_begin_load_auth(App *app, const char *uri, const char *method,
     LoadRequest *request = g_new0(LoadRequest, 1);
     request->url = g_strdup(uri);
     request->method = g_strdup(method ? method : "");
-    request->data = g_strdup(data ? data : "");
+    request->data_length = data ? data_length : 0;
+    request->data = g_malloc(request->data_length + 1);
+    if (request->data_length) memcpy(request->data, data, request->data_length);
+    request->data[request->data_length] = '\0';
     request->content_type = g_strdup(content_type ? content_type : "");
     request->auth_user = g_strdup(auth_user ? auth_user : "");
     request->auth_password = g_strdup(auth_password ? auth_password : "");
@@ -3260,6 +3337,15 @@ static void app_begin_load_auth(App *app, const char *uri, const char *method,
     g_object_unref(task);
 }
 
+static void app_begin_load_auth(App *app, const char *uri, const char *method,
+                                const char *data, const char *content_type,
+                                const char *auth_user, const char *auth_password,
+                                bool replace_current, bool https_guessed)
+{
+    app_begin_load_body(app, uri, method, data, data ? strlen(data) : 0, content_type,
+                        auth_user, auth_password, replace_current, https_guessed);
+}
+
 static void app_begin_load(App *app, const char *uri, const char *method,
                            const char *data, const char *content_type,
                            bool replace_current, bool https_guessed)
@@ -3279,6 +3365,19 @@ static void app_navigate_auth(App *app, const char *uri, const char *method,
     }
     app_begin_load_auth(app, uri, method, data, content_type, auth_user, auth_password,
                         replace_current, https_guessed);
+}
+
+static void app_navigate_body(App *app, const char *uri, const char *method,
+                              const char *data, size_t data_length,
+                              const char *content_type,
+                              bool replace_current, bool https_guessed)
+{
+    if (app->loading) {
+        set_status(app, "A page is still loading");
+        return;
+    }
+    app_begin_load_body(app, uri, method, data, data_length, content_type,
+                        NULL, NULL, replace_current, https_guessed);
 }
 
 static void app_navigate(App *app, const char *uri, const char *method,

@@ -80,7 +80,7 @@ typedef struct {
 } Page;
 
 typedef enum { PROMPT_NONE, PROMPT_ADDRESS, PROMPT_FIND, PROMPT_SAVE_AS, PROMPT_EXPORT_HTML,
-               PROMPT_EXPORT_MARKDOWN, PROMPT_AUTH_USER, PROMPT_AUTH_PASSWORD } PromptKind;
+               PROMPT_EXPORT_MARKDOWN, PROMPT_AUTH_USER, PROMPT_AUTH_PASSWORD, PROMPT_FILE } PromptKind;
 
 typedef enum {
     ACTION_NONE, ACTION_BACK, ACTION_FORWARD, ACTION_RELOAD, ACTION_ADDRESS, ACTION_MENU,
@@ -193,6 +193,7 @@ static struct {
     char prompt_label[64];
     DLineEdit prompt_edit;
     char *prompt_url;
+    size_t prompt_control;
     bool prompt_secret;
     char *auth_url;
     char *auth_host;
@@ -708,12 +709,14 @@ static FocusKind restore_action_kind;
 static size_t restore_action_index;
 
 static void start_navigation_auth(const char *url, const char *method, const char *body,
-                                  const char *content_type, const char *auth_user,
-                                  const char *auth_password, bool https_guessed, DNavKind kind)
+                                  size_t body_length, const char *content_type,
+                                  const char *auth_user, const char *auth_password,
+                                  bool https_guessed, DNavKind kind)
 {
     DNavOptions options = {.engine = fb.engine, .theme = fb.theme, .zoom = fb.zoom,
                            .session_file = fb.session_file, .storage_file = fb.storage_file,
                            .request_content_type = content_type,
+                           .request_body_length = body_length,
                            .auth_user = auth_user, .auth_password = auth_password,
                            .width = fb.mode.width, .native_forms = true, .persistent = true};
     char *error = NULL;
@@ -726,24 +729,27 @@ static void start_navigation_auth(const char *url, const char *method, const cha
 }
 
 static void start_navigation(const char *url, const char *method, const char *body,
-                             const char *content_type, bool https_guessed, DNavKind kind)
+                             size_t body_length, const char *content_type,
+                             bool https_guessed, DNavKind kind)
 {
-    start_navigation_auth(url, method, body, content_type, NULL, NULL, https_guessed, kind);
+    start_navigation_auth(url, method, body, body_length, content_type, NULL, NULL,
+                          https_guessed, kind);
 }
 
 static void navigate_with_type(const char *url, const char *method, const char *body,
-                               const char *content_type, bool https_guessed)
+                               size_t body_length, const char *content_type,
+                               bool https_guessed)
 {
     if (!d_address_is_search(url) && !d_page_uri_allowed(url)) {
         set_status("Blocked: not an address a page can be loaded from");
         return;
     }
-    start_navigation(url, method, body, content_type, https_guessed, D_NAV_NEW);
+    start_navigation(url, method, body, body_length, content_type, https_guessed, D_NAV_NEW);
 }
 
 static void navigate(const char *url, const char *method, const char *body, bool https_guessed)
 {
-    navigate_with_type(url, method, body, NULL, https_guessed);
+    navigate_with_type(url, method, body, 0, NULL, https_guessed);
 }
 
 static void restore_after_action(void)
@@ -782,13 +788,34 @@ static void nav_service(void)
         set_status("%s", d_nav_action_error(&fb.nav));
         return;
     }
+    if (outcome == D_NAV_HISTORY) {
+        int steps = d_nav_history_steps(&fb.nav);
+        d_nav_cancel(&fb.nav);
+        restore_action_view = false;
+        bool moved = false;
+        if (steps < 0) {
+            for (int i = 0; i < -steps; ++i) {
+                if (!d_app_history_back(&fb.history)) break;
+                moved = true;
+            }
+        } else {
+            for (int i = 0; i < steps; ++i) {
+                if (!d_app_history_forward(&fb.history)) break;
+                moved = true;
+            }
+        }
+        const DAppPage *page = d_app_history_current(&fb.history);
+        if (moved && page && show_history_page(page)) set_status("%s", page->url);
+        else if (!moved) set_status("No page in history");
+        return;
+    }
     if (outcome == D_NAV_NAVIGATE) {
         char *next = d_strdup(d_nav_navigation_url(&fb.nav));
         DNavKind kind = d_nav_navigation_kind(&fb.nav);
         d_nav_cancel(&fb.nav);
         restore_action_view = false;
         if (next && d_page_uri_allowed(next))
-            start_navigation(next, NULL, NULL, NULL, false, kind);
+            start_navigation(next, NULL, NULL, 0, NULL, false, kind);
         else
             set_status("Blocked navigation: not an address a page can be loaded from");
         free(next);
@@ -875,7 +902,7 @@ static void go_forward(void)
 static void reload(void)
 {
     const DAppPage *page = d_app_history_current(&fb.history);
-    if (page) start_navigation(page->url, NULL, NULL, NULL, false, D_NAV_RELOAD);
+    if (page) start_navigation(page->url, NULL, NULL, 0, NULL, false, D_NAV_RELOAD);
 }
 
 /* ---- settings ------------------------------------------------------------- */
@@ -1551,6 +1578,7 @@ static void submit_form(size_t submitter)
         fields[i] = (DFormField){
             .form_index = box->form_index, .tag = box->tag, .type = box->type, .name = box->name,
             .value = choice ? box->value : page->values[i],
+            .file_path = control_type(box, "file") ? page->values[i] : NULL,
             .checked = choice && page->checked[i],
             .disabled = box->disabled, .required = box->required,
         };
@@ -1568,6 +1596,7 @@ static void submit_form(size_t submitter)
     else if (status == D_FORM_OK) {
         bool post = !strcmp(request.method, "POST");
         navigate_with_type(request.target, post ? "POST" : NULL, post ? request.body : NULL,
+                           post ? request.body_length : 0,
                            post ? request.content_type : NULL, false);
     }
     d_form_request_free(&request);
@@ -1689,6 +1718,9 @@ static void activate_control(size_t index)
             page->checked[i] = page->controls[i].checked;
         }
         if (fb.editing) d_line_edit_set(&fb.field, page->values[fb.field_control]);
+    } else if (control_type(box, "file")) {
+        prompt_open(PROMPT_FILE, "File: ", page->values[index]);
+        fb.prompt_control = index;
     } else if (control_type(box, "button")) {
         set_status("This button only does something with the page's own scripts");
     } else if (control_is_button(box)) {
@@ -1948,7 +1980,10 @@ static void draw_control(DRenderContext *context, size_t index, int scroll)
     if (r.y + r.height < 0 || r.y > page->doc_surface) return;
     bool focused = page->focus >= 0 && page->focusables[page->focus].kind == FOCUS_CONTROL &&
                    page->focusables[page->focus].index == index;
-    if (control_is_text(box)) { draw_text_control(context, index, r, focused); return; }
+    if (control_is_text(box) || control_type(box, "file")) {
+        draw_text_control(context, index, r, focused);
+        return;
+    }
     if (control_is_choice(box)) {
         int side = r.width < r.height ? r.width : r.height;
         DRenderRect square = {r.x, r.y + (r.height - side) / 2, side, side};
@@ -2819,7 +2854,8 @@ static char *state_line(void)
     dbuf_printf(&out, ",\"editing\":%s,\"prompt\":", fb.editing ? "true" : "false");
     if (fb.prompt) {
         static const char *const kinds[] = {"", "address", "find", "save-as", "export-html",
-                                            "export-markdown", "auth-user", "auth-password"};
+                                            "export-markdown", "auth-user", "auth-password",
+                                            "file"};
         dbuf_printf(&out, "{\"kind\":\"%s\",\"text\":", kinds[fb.prompt]);
         const char *prompt_text = d_line_edit_text(&fb.prompt_edit);
         char *shown = fb.prompt_secret ? masked(prompt_text, NULL) : NULL;
@@ -2957,6 +2993,23 @@ static void prompt_commit(void)
         if (!url) { set_status("Type an address or a search"); return; }
         navigate(url, NULL, NULL, guessed);
         free(url);
+    } else if (fb.prompt == PROMPT_FILE) {
+        char *path = d_strdup(text);
+        if (!*path) { free(path); return; }
+        if (!d_fs_readable(path)) {
+            set_status("No such file: %s", path);
+            free(path);
+            return;
+        }
+        size_t control = fb.prompt_control;
+        prompt_close();
+        if (control < fb.page.control_count) {
+            free(fb.page.values[control]);
+            fb.page.values[control] = path;
+            fb.page_dirty = fb.dirty = true;
+        } else {
+            free(path);
+        }
     } else if (fb.prompt == PROMPT_AUTH_USER) {
         free(fb.auth_user);
         fb.auth_user = d_strdup(text);
@@ -2970,7 +3023,7 @@ static void prompt_commit(void)
         prompt_close();
         auth_clear();
         if (url && d_page_uri_allowed(url))
-            start_navigation_auth(url, NULL, NULL, NULL, user, password, false, D_NAV_NEW);
+            start_navigation_auth(url, NULL, NULL, 0, NULL, user, password, false, D_NAV_NEW);
         else
             set_status("Blocked navigation: not an address a page can be loaded from");
         memset(password, 0, strlen(password));

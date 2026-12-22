@@ -76,7 +76,7 @@ typedef struct {
 } Page;
 
 typedef enum { PROMPT_NONE, PROMPT_ADDRESS, PROMPT_FIND, PROMPT_FIELD, PROMPT_SAVE_AS,
-               PROMPT_AUTH_USER, PROMPT_AUTH_PASSWORD } PromptKind;
+               PROMPT_AUTH_USER, PROMPT_AUTH_PASSWORD, PROMPT_FILE } PromptKind;
 typedef struct {
     PromptKind kind;
     char label[160];
@@ -605,12 +605,14 @@ static FocusKind restore_action_kind;
 static size_t restore_action_index;
 
 static void start_navigation_auth(const char *url, const char *method, const char *body,
-                                  const char *content_type, const char *auth_user,
-                                  const char *auth_password, bool https_guessed, DNavKind kind)
+                                  size_t body_length, const char *content_type,
+                                  const char *auth_user, const char *auth_password,
+                                  bool https_guessed, DNavKind kind)
 {
     DNavOptions options = {.engine = tui.engine, .theme = tui.theme, .zoom = tui.zoom,
                            .session_file = tui.session_file, .storage_file = tui.storage_file,
                            .request_content_type = content_type,
+                           .request_body_length = body_length,
                            .auth_user = auth_user, .auth_password = auth_password,
                            .persistent = true};
     char *error = NULL;
@@ -623,24 +625,27 @@ static void start_navigation_auth(const char *url, const char *method, const cha
 }
 
 static void start_navigation(const char *url, const char *method, const char *body,
-                             const char *content_type, bool https_guessed, DNavKind kind)
+                             size_t body_length, const char *content_type,
+                             bool https_guessed, DNavKind kind)
 {
-    start_navigation_auth(url, method, body, content_type, NULL, NULL, https_guessed, kind);
+    start_navigation_auth(url, method, body, body_length, content_type, NULL, NULL,
+                          https_guessed, kind);
 }
 
 static void navigate_with_type(const char *url, const char *method, const char *body,
-                               const char *content_type, bool https_guessed)
+                               size_t body_length, const char *content_type,
+                               bool https_guessed)
 {
     if (!d_address_is_search(url) && !d_page_uri_allowed(url)) {
         set_status("Blocked: not an address a page can be loaded from");
         return;
     }
-    start_navigation(url, method, body, content_type, https_guessed, D_NAV_NEW);
+    start_navigation(url, method, body, body_length, content_type, https_guessed, D_NAV_NEW);
 }
 
 static void navigate(const char *url, const char *method, const char *body, bool https_guessed)
 {
-    navigate_with_type(url, method, body, NULL, https_guessed);
+    navigate_with_type(url, method, body, 0, NULL, https_guessed);
 }
 
 static void restore_after_action(void)
@@ -679,13 +684,34 @@ static void nav_service(void)
         set_status("%s", d_nav_action_error(&tui.nav));
         return;
     }
+    if (outcome == D_NAV_HISTORY) {
+        int steps = d_nav_history_steps(&tui.nav);
+        d_nav_cancel(&tui.nav);
+        restore_action_view = false;
+        bool moved = false;
+        if (steps < 0) {
+            for (int i = 0; i < -steps; ++i) {
+                if (!d_app_history_back(&tui.history)) break;
+                moved = true;
+            }
+        } else {
+            for (int i = 0; i < steps; ++i) {
+                if (!d_app_history_forward(&tui.history)) break;
+                moved = true;
+            }
+        }
+        const DAppPage *page = d_app_history_current(&tui.history);
+        if (moved && page && show_history_page(page)) set_status("%s", page->url);
+        else if (!moved) set_status("No page in history");
+        return;
+    }
     if (outcome == D_NAV_NAVIGATE) {
         char *next = d_strdup(d_nav_navigation_url(&tui.nav));
         DNavKind kind = d_nav_navigation_kind(&tui.nav);
         d_nav_cancel(&tui.nav);
         restore_action_view = false;
         if (next && d_page_uri_allowed(next))
-            start_navigation(next, NULL, NULL, NULL, false, kind);
+            start_navigation(next, NULL, NULL, 0, NULL, false, kind);
         else
             set_status("Blocked navigation: not an address a page can be loaded from");
         free(next);
@@ -1124,6 +1150,7 @@ static void submit_form(size_t submitter)
             .form_index = control->in_form ? control->form_index : UINT_MAX,
             .tag = control->tag, .type = control->type, .name = control->name,
             .value = choice ? control->value : tui.page.values[i],
+            .file_path = control_type(control, "file") ? tui.page.values[i] : NULL,
             .checked = choice && tui.page.checked[i],
             .disabled = control->disabled, .required = control->required,
         };
@@ -1142,6 +1169,7 @@ static void submit_form(size_t submitter)
     else if (status == D_FORM_OK) {
         bool post = !strcmp(request.method, "POST");
         navigate_with_type(request.target, post ? "POST" : NULL, post ? request.body : NULL,
+                           post ? request.body_length : 0,
                            post ? request.content_type : NULL, false);
     }
     d_form_request_free(&request);
@@ -1246,6 +1274,9 @@ static void activate_control(size_t index)
             tui.page.checked[i] = layout->controls[i].checked;
             paint(i);
         }
+    } else if (control_type(control, "file")) {
+        prompt_open(PROMPT_FILE, "File: ", tui.page.values[index], false);
+        tui.prompt.control = index;
     } else if (control_type(control, "button")) {
         set_status("This button only does something with the page's own scripts");
     } else if (control_is_button(control)) {
@@ -1586,7 +1617,10 @@ static void draw_status(void)
     int y = tui.height - 1;
     if (tui.prompt.kind == PROMPT_FIND || tui.prompt.kind == PROMPT_FIELD ||
         tui.prompt.kind == PROMPT_SAVE_AS || tui.prompt.kind == PROMPT_AUTH_USER ||
-        tui.prompt.kind == PROMPT_AUTH_PASSWORD) { draw_prompt(y); return; }
+        tui.prompt.kind == PROMPT_AUTH_PASSWORD || tui.prompt.kind == PROMPT_FILE) {
+        draw_prompt(y);
+        return;
+    }
     Look bar = bar_look();
     d_screen_fill(&tui.screen, 0, y, tui.width, bar.fg, bar.bg, bar.attrs);
     char text[1100];
@@ -1934,6 +1968,23 @@ static void prompt_commit(bool submit, bool advance)
         prompt_close();
         if (url) transfer_start(url, path, TRANSFER_DOWNLOAD);
         free(url); free(path);
+    } else if (kind == PROMPT_FILE) {
+        char *path = d_strdup(text);
+        if (!*path) { free(path); return; }
+        if (!d_fs_readable(path)) {
+            set_status("No such file: %s", path);
+            free(path);
+            return;
+        }
+        size_t control = tui.prompt.control;
+        prompt_close();
+        if (control < tui.page.layout->control_count) {
+            free(tui.page.values[control]);
+            tui.page.values[control] = path;
+            paint(control);
+        } else {
+            free(path);
+        }
     } else if (kind == PROMPT_AUTH_USER) {
         free(tui.auth_user);
         tui.auth_user = d_strdup(text);
@@ -1947,7 +1998,7 @@ static void prompt_commit(bool submit, bool advance)
         prompt_close();
         auth_clear();
         if (url && d_page_uri_allowed(url))
-            start_navigation_auth(url, NULL, NULL, NULL, user, password, false, D_NAV_NEW);
+            start_navigation_auth(url, NULL, NULL, 0, NULL, user, password, false, D_NAV_NEW);
         else
             set_status("Blocked navigation: not an address a page can be loaded from");
         memset(password, 0, strlen(password));
@@ -2078,7 +2129,7 @@ static void scroll_table(int direction)
 static void reload(void)
 {
     const DAppPage *page = d_app_history_current(&tui.history);
-    if (page) start_navigation(page->url, NULL, NULL, NULL, false, D_NAV_RELOAD);
+    if (page) start_navigation(page->url, NULL, NULL, 0, NULL, false, D_NAV_RELOAD);
 }
 
 static void search_engine_next(void)

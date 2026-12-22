@@ -201,6 +201,16 @@ int main(int argc, char **argv)
     assert(strstr(d_nav_navigation_url(&reloading), "69-nav-reload.html") != NULL);
     d_nav_cleanup(&reloading);
 
+    /* history.back() past this document's in-page entries asks the shell to
+       move in its document history. */
+    snprintf(url, sizeof url, "file://%s", DISTILL_SESSION_HISTORY_FIXTURE);
+    DShellNav going_back = {0};
+    assert(d_nav_start(&going_back, &options, url, NULL, NULL, false, D_NAV_NEW, &error));
+    assert(error == NULL);
+    assert(wait_outcome(&going_back) == D_NAV_HISTORY);
+    assert(d_nav_history_steps(&going_back) == -1);
+    d_nav_cleanup(&going_back);
+
     /* Repeated persistent actions report their peak RSS, and the shell gates
        an action that exceeds the configured memory limit. */
     assert(d_proc_set_environment("DISTILL_ACTION_RSS_LIMIT_KIB", "1"));

@@ -24,13 +24,14 @@ static char *keep(DEngineArgs *args, char *text)
     return text;
 }
 
-static char *read_all_stdin(void)
+static char *read_all_stdin(size_t *length_out)
 {
     DBuffer body;
     dbuf_init(&body);
     char chunk[4096];
     size_t got;
     while ((got = fread(chunk, 1, sizeof(chunk), stdin)) > 0) dbuf_append(&body, chunk, got);
+    if (length_out) *length_out = body.length;
     dbuf_append(&body, "", 1);
     return dbuf_take(&body);
 }
@@ -51,7 +52,7 @@ static bool read_request_file(DEngineArgs *args, const char *path, bool *stdin_u
     if (d_eq(path, "-")) {
         if (*stdin_used) { *error = d_strdup("stdin can hold only one of the request and its body"); return false; }
         *stdin_used = true;
-        text = read_all_stdin();
+        text = read_all_stdin(NULL);
     } else {
         size_t length = 0;
         text = d_read_file(path, &length);
@@ -83,12 +84,13 @@ static bool read_request_file(DEngineArgs *args, const char *path, bool *stdin_u
 /* A request body carrying a password must not reach argv: the command line is
    visible in the process table and lands in shell history. It is read from a
    file, or from stdin when the path is "-". */
-static char *read_request_body(const char *path, bool *stdin_used, char **error)
+static char *read_request_body(const char *path, bool *stdin_used, char **error,
+                               size_t *length_out, bool trim_trailing)
 {
     if (d_eq(path, "-")) {
         if (*stdin_used) { *error = d_strdup("stdin can hold only one of the request and its body"); return NULL; }
         *stdin_used = true;
-        return read_all_stdin();
+        return read_all_stdin(length_out);
     }
     size_t length = 0;
     char *data = d_read_file(path, &length);
@@ -98,8 +100,11 @@ static char *read_request_body(const char *path, bool *stdin_used, char **error)
         snprintf(*error, size, "unable to read request body from %s: %s", path, strerror(errno));
         return NULL;
     }
-    /* A trailing newline from an editor or a heredoc is not part of the body. */
-    while (length && (data[length - 1] == '\n' || data[length - 1] == '\r')) data[--length] = '\0';
+    /* A trailing newline from an editor or a heredoc is not part of a text
+       body. Multipart bodies are binary and must keep every byte. */
+    if (trim_trailing)
+        while (length && (data[length - 1] == '\n' || data[length - 1] == '\r')) data[--length] = '\0';
+    if (length_out) *length_out = length;
     return data;
 }
 
@@ -231,11 +236,16 @@ int d_engine_args_parse(DEngineArgs *args, int argc, const char *const *argv, ch
         (r->request_method && !d_ieq(r->request_method, "get") && !d_ieq(r->request_method, "post")))
         return 2;
     if (request_data_file) {
-        args->request_data = read_request_body(request_data_file, &stdin_used, error);
+        bool trim_trailing = !(r->request_content_type &&
+                               d_starts(r->request_content_type, "multipart/form-data"));
+        args->request_data = read_request_body(request_data_file, &stdin_used, error,
+                                               &args->request_data_length, trim_trailing);
         if (!args->request_data) return 2;
         r->request_data = args->request_data;
+        r->request_data_length = args->request_data_length;
     } else if (request_data) {
         r->request_data = request_data;
+        r->request_data_length = strlen(request_data);
     }
     if (auth_password_file) {
         args->auth_password = read_secret_file(auth_password_file, "auth password", error);
@@ -256,7 +266,7 @@ void d_engine_args_free(DEngineArgs *args)
     /* The body may hold a password; do not leave it in freed-but-readable
        heap longer than necessary. */
     if (args->request_data) {
-        memset(args->request_data, 0, strlen(args->request_data));
+        memset(args->request_data, 0, args->request_data_length);
         free(args->request_data);
     }
     if (args->auth_password) {

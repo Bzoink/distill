@@ -19,6 +19,8 @@ typedef struct {
     /* What the control holds now: typed text, the chosen option's value, or
        for a checkbox or radio its value attribute (sent only when checked). */
     const char *value;
+    /* For a file input, the selected local path; NULL when none is chosen. */
+    const char *file_path;
     bool checked;
     bool disabled;
     bool required;
@@ -36,6 +38,7 @@ typedef struct {
     char *target;   /* the URL to load: the action, with the query for GET */
     char *method;   /* "GET" or "POST" */
     char *body;     /* POST data, or NULL */
+    size_t body_length; /* bytes in body, which may contain NUL */
     char *content_type; /* POST Content-Type, or NULL */
     char *missing;  /* for D_FORM_MISSING_REQUIRED */
     char *unsupported; /* for D_FORM_UNSUPPORTED_ENCODING */
@@ -45,7 +48,7 @@ typedef struct {
    the submitter's effective values (form attributes with formaction/formmethod/
    formenctype overrides already applied). Method is case-insensitive and
    anything but post is get. POST supports urlencoded, text/plain and
-   text-only multipart/form-data; file inputs are still refused. */
+   multipart/form-data; selected file inputs are sent as multipart file parts. */
 DFormStatus d_form_build(const DFormField *fields, size_t count, size_t submitter,
                          const char *action, const char *method, const char *enctype,
                          DFormRequest *out);

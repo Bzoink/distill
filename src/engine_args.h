@@ -31,6 +31,7 @@ typedef struct {
     char **owned;
     size_t owned_count, owned_capacity;
     char *request_data;            /* wiped when freed: it may hold a password */
+    size_t request_data_length;
     char *auth_password;           /* wiped when freed: HTTP auth secret */
 } DEngineArgs;
 

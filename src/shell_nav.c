@@ -12,11 +12,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 
-static char *write_private_body(const char *data)
+static char *write_private_body(const char *data, size_t length)
 {
     char *path = d_fs_private_file(NULL, "distill-body");
     if (!path) return NULL;
-    if (!d_fs_overwrite(path, data, strlen(data))) { d_fs_remove(path); free(path); return NULL; }
+    if (!d_fs_overwrite(path, data, length)) { d_fs_remove(path); free(path); return NULL; }
     return path;
 }
 
@@ -36,8 +36,10 @@ bool d_nav_start(DShellNav *nav, const DNavOptions *options, const char *url,
         return false;
     }
     char *body_path = NULL;
-    if (body && *body) {
-        body_path = write_private_body(body);
+    size_t body_length = options->request_body_length;
+    if (body && body_length == 0 && *body) body_length = strlen(body);
+    if (body && body_length > 0) {
+        body_path = write_private_body(body, body_length);
         if (!body_path) {
             d_fs_remove(template_path);
             free(template_path);
@@ -284,6 +286,12 @@ static void consume_lines(DShellNav *nav)
                 nav->navigation_url = d_strdup(space + 1);
                 nav->navigation_pending = true;
             }
+        } else if (!strncmp(start, "history ", 8) && start[8]) {
+            int steps = (int)strtol(start + 8, NULL, 10);
+            if (steps) {
+                nav->history_steps = steps;
+                nav->history_pending = true;
+            }
         } else if (!strncmp(start, "auth ", 5) && start[5]) {
             char *host = start + 5;
             char *space = strchr(host, ' ');
@@ -335,6 +343,10 @@ DNavOutcome d_nav_service(DShellNav *nav)
     if (nav->resource_limit_hit) {
         nav->resource_limit_hit = false;
         return D_NAV_RESOURCE_LIMIT;
+    }
+    if (nav->history_pending) {
+        nav->history_pending = false;
+        return D_NAV_HISTORY;
     }
     if (nav->auth_pending) {
         nav->auth_pending = false;
@@ -420,6 +432,11 @@ const char *d_nav_auth_challenge(const DShellNav *nav)
 long d_nav_peak_rss_kib(const DShellNav *nav)
 {
     return nav ? nav->rss_peak_kib : 0;
+}
+
+int d_nav_history_steps(const DShellNav *nav)
+{
+    return nav ? nav->history_steps : 0;
 }
 
 char *d_nav_take_template(DShellNav *nav)
