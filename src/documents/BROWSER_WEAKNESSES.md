@@ -312,10 +312,12 @@ These are not required to close the original plan, but are useful next steps.
      min/max sizing and percentage gaps.
    - Grid supports intrinsic `auto` tracks, column/row spans and
      `grid-template-areas`/`grid-area`.
-   - Tables support `colspan` and `rowspan`; direct-child `z-index` ordering
-     controls paint order; `position:sticky` is parsed with static offsets.
-   - Remaining: scroll-dependent sticky pinning, full stacking-context trees,
-     and richer font metrics. Geometry and paint assertions were added to
+   - Tables support `colspan` and `rowspan`; positioned-layer and direct-child
+     `z-index` ordering control paint order; `position:sticky` pins vertically
+     while scrolling.
+   - Letter-spacing and word-spacing affect measured and painted text.
+   - Remaining: full stacking-context trees and advanced font features
+     (kerning/feature settings). Geometry and paint assertions were added to
      `distill-layout-phase6`.
 
 6. **Implemented: CSS fidelity**
@@ -358,7 +360,6 @@ These are not required to close the original plan, but are useful next steps.
 
 ### Recommended next order
 
-1. Remaining Phase 6 layout coverage: scroll sticky, stacking contexts and
-   font metrics.
-2. Cross-origin iframe policy and `window.open` policy.
+1. Cross-origin iframe policy and `window.open` policy.
+2. Full stacking-context trees and advanced font features.
 3. HTTP authentication beyond main documents.

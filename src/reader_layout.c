@@ -106,7 +106,9 @@ struct Style {
     bool z_index_set;
     float scale;
     Len line_height_css;           /* as specified, inherited as specified */
+    Len letter_spacing_css, word_spacing_css;
     int line_height;               /* computed, px */
+    int letter_spacing, word_spacing;
     Len margin[4], padding[4];
     Len width, height, min_width, max_width, min_height, max_height;
     Len top, right, bottom, left;
@@ -424,7 +426,7 @@ static bool supports_property_supported(const char *name, size_t length,
         "border-width", "border-style", "border-color", "box-sizing", "width",
         "height", "min-width", "max-width", "min-height", "max-height", "font",
         "font-family", "font-size", "font-weight", "font-style", "line-height",
-        "letter-spacing", "text-align", "text-decoration", "text-decoration-line",
+        "letter-spacing", "word-spacing", "text-align", "text-decoration", "text-decoration-line",
         "text-transform", "white-space", "vertical-align", "list-style",
         "list-style-type", "border-collapse", "border-spacing", "flex",
         "flex-direction", "flex-wrap", "flex-flow", "flex-grow", "flex-shrink",
@@ -1067,6 +1069,7 @@ typedef struct {
     int viewport_width;
     /* Fonts by what makes them different. */
     struct FontEntry { const char *family; int size, weight; bool italic; unsigned decoration;
+                       int letter_spacing, word_spacing;
                        DRenderFont *font; Metrics metrics; } *fonts;
     size_t font_count, font_capacity;
 } Cascade;
@@ -1288,6 +1291,16 @@ static void apply_declaration(Style *style, const Style *parent, const char *nam
         if (inherit) style->line_height_css = parent->line_height_css;
         else if (word_is(value, "normal")) style->line_height_css = LEN_NONE;
         else if (parse_len(value, &len)) style->line_height_css = len;
+    } else if (!strcmp(name, "letter-spacing")) {
+        Len len;
+        if (inherit) style->letter_spacing_css = parent->letter_spacing_css;
+        else if (word_is(value, "normal")) style->letter_spacing_css = LEN_NONE;
+        else if (parse_len(value, &len)) style->letter_spacing_css = len;
+    } else if (!strcmp(name, "word-spacing")) {
+        Len len;
+        if (inherit) style->word_spacing_css = parent->word_spacing_css;
+        else if (word_is(value, "normal")) style->word_spacing_css = LEN_NONE;
+        else if (parse_len(value, &len)) style->word_spacing_css = len;
     } else if (!strcmp(name, "text-align")) {
         style->text_align = word_is(value, "right") || word_is(value, "end") ? ALIGN_RIGHT :
                             word_is(value, "center") ? ALIGN_CENTER :
@@ -1548,6 +1561,8 @@ static Metrics font_for(Cascade *cascade, Style *style)
         struct FontEntry *entry = &cascade->fonts[i];
         if (entry->size == style->font_size && entry->weight == style->font_weight &&
             entry->italic == (bool)style->font_style_italic && entry->decoration == style->decoration &&
+            entry->letter_spacing == style->letter_spacing &&
+            entry->word_spacing == style->word_spacing &&
             !strcmp(entry->family, family)) {
             style->font = entry->font;
             return entry->metrics;
@@ -1556,11 +1571,13 @@ static Metrics font_for(Cascade *cascade, Style *style)
     DRenderFontMetrics metrics = {0};
     DRenderFont *font = d_render_font_create(cascade->renderer, family, style->font_size, style->font_weight,
                                              style->font_style_italic, style->decoration, &metrics);
+    d_render_font_set_spacing(font, style->letter_spacing, style->word_spacing);
     d_vec_reserve((void **)&cascade->fonts, &cascade->font_capacity, cascade->font_count,
                   sizeof(*cascade->fonts), cascade->font_count + 1);
     Metrics out = {metrics.height, metrics.ascent, metrics.descent, metrics.x_height};
     cascade->fonts[cascade->font_count++] = (struct FontEntry){family, style->font_size, style->font_weight,
                                                                style->font_style_italic, style->decoration,
+                                                               style->letter_spacing, style->word_spacing,
                                                                font, out};
     style->font = font;
     return out;
@@ -1585,6 +1602,8 @@ static Style *compute_style(Cascade *cascade, lxb_dom_element_t *element, const 
     style->scale = parent->scale;
     style->font_family = parent->font_family;
     style->line_height_css = parent->line_height_css;
+    style->letter_spacing_css = parent->letter_spacing_css;
+    style->word_spacing_css = parent->word_spacing_css;
     style->color = parent->color;
     style->border_spacing = parent->border_spacing;
     for (int i = 0; i < 4; ++i) {
@@ -1709,6 +1728,12 @@ static Style *compute_style(Cascade *cascade, lxb_dom_element_t *element, const 
         style->border_width[edge] = style->border_solid[edge]
             ? len_px(style->border_width_css[edge], style, 0) : 0;
     }
+    Len ls = style->letter_spacing_css;
+    style->letter_spacing = (ls.unit == U_NONE || ls.unit == U_AUTO) ? 0
+                                : len_px(ls, style, style->font_size);
+    Len ws = style->word_spacing_css;
+    style->word_spacing = (ws.unit == U_NONE || ws.unit == U_AUTO) ? 0
+                              : len_px(ws, style, style->font_size);
     style->metrics = font_for(cascade, style);
     /* Line height from the font size this element ended with. */
     Len lh = style->line_height_css;
@@ -3875,11 +3900,50 @@ static void draw_marker(Painter *p, const Box *box)
 
 static void paint_children(Layout *layout, Painter *p, const Box *box, int depth);
 
+static int sticky_offset_y(const Painter *p, const Box *box)
+{
+    if (p->collecting || box->style->position != POS_STICKY) return 0;
+    const Style *s = box->style;
+    bool have_top = s->top.unit != U_AUTO && s->top.unit != U_NONE;
+    bool have_bottom = s->bottom.unit != U_AUTO && s->bottom.unit != U_NONE;
+    if (!have_top && !have_bottom) return 0;
+    int normal_top = box->y - offset_top(box);
+    int height = outer_height(box);
+    int delta = 0;
+    if (have_top) {
+        int desired = p->scroll_y + len_px(s->top, s, p->band_height);
+        if (normal_top < desired) delta = desired - normal_top;
+    }
+    if (have_bottom) {
+        int desired_bottom = p->scroll_y + p->band_height - len_px(s->bottom, s, p->band_height);
+        if (normal_top + height > desired_bottom) {
+            int d = desired_bottom - (normal_top + height);
+            if (!have_top || d < delta) delta = d;
+        }
+    }
+    if (box->parent) {
+        int parent_top = box->parent->y;
+        int parent_bottom = box->parent->y + box->parent->height;
+        int min_delta = parent_top - normal_top;
+        int max_delta = parent_bottom - (normal_top + height);
+        if (max_delta < min_delta) max_delta = min_delta;
+        if (delta < min_delta) delta = min_delta;
+        if (delta > max_delta) delta = max_delta;
+    }
+    return delta;
+}
+
 static void paint_box(Layout *layout, Painter *p, const Box *box, int depth)
 {
     if (depth >= LAYOUT_DEPTH_MAX) return;
+    int sticky_dy = 0;
+    if (box->kind == BOX_ELEMENT) {
+        sticky_dy = sticky_offset_y(p, box);
+        if (sticky_dy) move_box((Box *)box, 0, sticky_dy, 0);
+    }
     if (!box->style->visible && box->kind != BOX_WORD && box->kind != BOX_SPACE) {
         paint_children(layout, p, box, depth + 1);
+        if (sticky_dy) move_box((Box *)box, 0, -sticky_dy, 0);
         return;
     }
     switch (box->kind) {
@@ -3916,16 +3980,26 @@ static void paint_box(Layout *layout, Painter *p, const Box *box, int depth)
     }
     paint_children(layout, p, box, depth + 1);
     if (clip) d_render_del_clip(p->renderer);
+    if (sticky_dy) move_box((Box *)box, 0, -sticky_dy, 0);
 }
 
 static void paint_children(Layout *layout, Painter *p, const Box *box, int depth)
 {
-    bool any_z = false;
-    for (const Box *child = box->first; child; child = child->next)
-        if (child->style->z_index_set && child->style->z_index != 0) { any_z = true; break; }
-    if (!any_z) {
+    bool any_z = false, any_positioned = false;
+    for (const Box *child = box->first; child; child = child->next) {
+        if (child->style->z_index_set && child->style->z_index != 0) any_z = true;
+        if (child->style->position != POS_STATIC) any_positioned = true;
+    }
+    if (!any_z && !any_positioned) {
         for (const Box *child = box->first; child; child = child->next)
             paint_box(layout, p, child, depth);
+        return;
+    }
+    if (!any_z) {
+        for (const Box *child = box->first; child; child = child->next)
+            if (child->style->position == POS_STATIC) paint_box(layout, p, child, depth);
+        for (const Box *child = box->first; child; child = child->next)
+            if (child->style->position != POS_STATIC) paint_box(layout, p, child, depth);
         return;
     }
     int last = INT_MIN;
@@ -3944,7 +4018,11 @@ static void paint_children(Layout *layout, Painter *p, const Box *box, int depth
     }
     for (const Box *child = box->first; child; child = child->next) {
         int z = child->style->z_index_set ? child->style->z_index : 0;
-        if (z == 0) paint_box(layout, p, child, depth);
+        if (z == 0 && child->style->position == POS_STATIC) paint_box(layout, p, child, depth);
+    }
+    for (const Box *child = box->first; child; child = child->next) {
+        int z = child->style->z_index_set ? child->style->z_index : 0;
+        if (z == 0 && child->style->position != POS_STATIC) paint_box(layout, p, child, depth);
     }
     last = 0;
     for (;;) {

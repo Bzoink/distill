@@ -39,13 +39,15 @@ arbitrary site CSS.
   `grid-row` spans and line numbers, `grid-template-areas` / `grid-area`,
   and percentage gaps.
 - **Positioning**: `position: static | relative | absolute | fixed | sticky`,
-  with `top`, `right`, `bottom`, and `left`; relative and static sticky offsets
-  do not change flow, and absolute/fixed children are taken out of normal flow.
-  Direct-child `z-index` ordering controls paint order.
+  with `top`, `right`, `bottom`, and `left`; relative offsets do not change
+  flow, absolute/fixed children are taken out of normal flow, and sticky boxes
+  pin vertically within their containing block while scrolling. Positioned
+  children paint after in-flow siblings, and direct-child `z-index` ordering
+  controls paint order.
 - **Tables**: automatic columns, collapsed borders, `colspan`, and `rowspan`.
-- **Existing box model**: margins, padding, borders, `box-sizing`, and
-  font-size/line-height metrics remain covered and pinned by regression
-  assertions.
+- **Existing box model**: margins, padding, borders, `box-sizing`,
+  font-size/line-height metrics, and letter/word spacing remain covered and
+  pinned by regression assertions.
 
 ## Fixtures and targets
 
@@ -62,6 +64,8 @@ arbitrary site CSS.
 | Grid areas and spans | `grid-template-areas`, `grid-column: span`, `grid-row: span`, intrinsic auto column | named boxes land in their areas; spanning cells use the spanned tracks; `auto` column is 80 px |
 | Table spans | `colspan` and `rowspan` | cells after spans land in the next free column; rowspan keeps following row aligned |
 | Sticky static offset | `position:sticky` with `top`/`left` | static offset is 7 px right and 5 px down |
+| Sticky scroll pinning | `position:sticky;top:0` in a 300 px container | after scrolling 50 px the sticky background still covers viewport y 10; body is visible below it |
+| Font spacing | `letter-spacing:10px;word-spacing:20px` | next word is 40 px farther right than in the plain paragraph |
 | Stacking order | overlapping `z-index` boxes | higher `z-index` paints above later document-order boxes |
 
 Regression suite: `tests/layout_phase6_test.c`, registered as
@@ -69,6 +73,6 @@ Regression suite: `tests/layout_phase6_test.c`, registered as
 
 ## Deliberately out of scope
 
-Scroll-dependent sticky pinning, full stacking-context trees beyond
-direct-child `z-index` ordering, richer font metrics (kerning/features), and
-pixel-identical layout for arbitrary third-party CSS.
+Full stacking-context trees beyond direct-child `z-index` and positioned-layer
+ordering, advanced font features (kerning/feature settings), and pixel-identical
+layout for arbitrary third-party CSS.

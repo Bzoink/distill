@@ -3223,7 +3223,7 @@ static const char *const HOST_JS[] = {
 "    else normal[name] = inline.props[name];",
 "  }",
 "  const props = Object.assign(Object.create(null), normal, important);",
-"  const inherited = ['color', 'font-family', 'font-size', 'font-weight', 'line-height', 'letter-spacing', 'text-align', 'visibility', 'white-space'];",
+"  const inherited = ['color', 'font-family', 'font-size', 'font-weight', 'line-height', 'letter-spacing', 'word-spacing', 'text-align', 'visibility', 'white-space'];",
 "  if (node.parentNode && node.parentNode.nodeType === 1) {",
 "    const parent = __distillComputed(node.parentNode);",
 "    for (const name of inherited) if (props[name] === undefined && parent[name] !== undefined) props[name] = parent[name];",

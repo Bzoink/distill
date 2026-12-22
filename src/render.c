@@ -49,6 +49,8 @@ struct DRenderFont {
     int descent;
     int height;
     int x_height;
+    int letter_spacing;
+    int word_spacing;
     unsigned int decoration;
 };
 
@@ -382,6 +384,13 @@ void d_render_font_destroy(DRenderFont *font)
     free(font);
 }
 
+void d_render_font_set_spacing(DRenderFont *font, int letter_spacing, int word_spacing)
+{
+    if (!font) return;
+    font->letter_spacing = letter_spacing;
+    font->word_spacing = word_spacing;
+}
+
 static hb_glyph_info_t *shape_text(DRenderFont *font, const char *text,
                                    hb_glyph_position_t **positions, unsigned int *count)
 {
@@ -423,7 +432,15 @@ int d_render_text_width(DRenderFont *font, const char *text)
     hb_glyph_info_t *infos = shape_text(font, text, &positions, &count);
     if (!infos) return 0;
     int64_t width = 0;
-    for (unsigned int i = 0; i < count; ++i) width += positions[i].x_advance;
+    unsigned int clusters = 0, spaces = 0;
+    for (unsigned int i = 0; i < count; ++i) {
+        width += positions[i].x_advance;
+        if (i == 0 || infos[i].cluster != infos[i - 1].cluster) ++clusters;
+    }
+    for (const char *p = text; *p; ++p)
+        if (*p == ' ') ++spaces;
+    width += (int64_t)font->letter_spacing * (int64_t)clusters * 64;
+    width += (int64_t)font->word_spacing * (int64_t)spaces * 64;
     free(infos);
     free(positions);
     return (int)((width + 63) / 64);
@@ -450,6 +467,9 @@ size_t d_render_text_offset_at(DRenderFont *font, const char *text, int x)
         unsigned int next = i;
         while (next < count && infos[next].cluster == cluster)
             advance += positions[next++].x_advance;
+        advance += (int64_t)font->letter_spacing * 64;
+        if (cluster < length && text[cluster] == ' ')
+            advance += (int64_t)font->word_spacing * 64;
         /* Past the middle of a cluster belongs to the far side of it, which is
            where every other text surface puts the caret. */
         if ((int64_t)x * 64 < pen + advance / 2) {
@@ -472,8 +492,20 @@ int d_render_text_x_at(DRenderFont *font, const char *text, size_t offset)
     hb_glyph_info_t *infos = shape_text(font, text, &positions, &count);
     if (!infos) return 0;
     int64_t pen = 0;
-    for (unsigned int i = 0; i < count; ++i)
-        if (infos[i].cluster < offset) pen += positions[i].x_advance;
+    size_t length = strlen(text);
+    for (unsigned int i = 0; i < count;) {
+        uint32_t cluster = infos[i].cluster;
+        int64_t advance = 0;
+        unsigned int next = i;
+        while (next < count && infos[next].cluster == cluster)
+            advance += positions[next++].x_advance;
+        if (cluster < offset) {
+            pen += advance + (int64_t)font->letter_spacing * 64;
+            if (cluster < length && text[cluster] == ' ')
+                pen += (int64_t)font->word_spacing * 64;
+        }
+        i = next;
+    }
     free(infos);
     free(positions);
     return (int)((pen + 32) / 64);
@@ -521,11 +553,18 @@ void d_render_draw_text(DRenderContext *context, const char *text, DRenderFont *
     if (!infos) return;
     double pen_x = position.x;
     double baseline = position.y + position.height - font->descent;
-    for (unsigned int i = 0; i < count; ++i) {
-        double x = pen_x + positions[i].x_offset / 64.0;
-        double y = baseline - positions[i].y_offset / 64.0;
-        draw_glyph(context, font, infos[i].codepoint, x, y, color);
-        pen_x += positions[i].x_advance / 64.0;
+    size_t text_length = strlen(text);
+    for (unsigned int i = 0; i < count;) {
+        uint32_t cluster = infos[i].cluster;
+        while (i < count && infos[i].cluster == cluster) {
+            double x = pen_x + positions[i].x_offset / 64.0;
+            double y = baseline - positions[i].y_offset / 64.0;
+            draw_glyph(context, font, infos[i].codepoint, x, y, color);
+            pen_x += positions[i].x_advance / 64.0;
+            ++i;
+        }
+        pen_x += font->letter_spacing;
+        if (cluster < text_length && text[cluster] == ' ') pen_x += font->word_spacing;
     }
     if (font->decoration & 0x01u)
         d_paint_rule(context->paint, position.x, pen_x, baseline + 1.0, 1.0, color);

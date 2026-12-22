@@ -296,6 +296,25 @@ static void test_table_spans(void)
     d_page_destroy(page);
 }
 
+static void test_font_spacing(void)
+{
+    const char *html =
+        "<!doctype html><style>html,body{margin:0}body{font-size:18px;line-height:20px}"
+        "p{margin:0}.spaced{letter-spacing:10px;word-spacing:20px}</style>"
+        "<p>A B</p><p class='spaced'>C D</p>";
+    DPage *page = d_page_create(html, 400, 300, DISTILL_TEST_FONT_DIR);
+    assert(page);
+    Runs runs = runs_of(page);
+    const DTextBox *a = run_with(&runs, "A");
+    const DTextBox *b = run_with(&runs, "B");
+    const DTextBox *c = run_with(&runs, "C");
+    const DTextBox *d = run_with(&runs, "D");
+    assert(a && b && c && d);
+    assert((d->x - c->x) - (b->x - a->x) == 40);
+    runs_free(&runs);
+    d_page_destroy(page);
+}
+
 static void test_supports_and_layers(void)
 {
     const char *html =
@@ -342,6 +361,27 @@ static void test_sticky_static_offset(void)
     d_page_destroy(page);
 }
 
+static void test_sticky_scroll_paint(void)
+{
+    const char *html =
+        "<!doctype html><style>html,body{margin:0}"
+        ".wrap{height:300px;background:#ffffff}"
+        ".sticky{position:sticky;top:0;height:40px;background:#ff0000}"
+        ".body{height:300px;background:#0000ff}</style>"
+        "<div class='wrap'><div class='sticky'>Sticky</div><div class='body'>Body</div></div>";
+    DPage *page = d_page_create(html, 200, 100, DISTILL_TEST_FONT_DIR);
+    assert(page && d_page_paint(page, 50));
+    DRenderPixels pixels;
+    assert(d_page_pixels(page, &pixels) && pixels.data && pixels.stride >= pixels.width * 4);
+    const unsigned char *row = (const unsigned char *)pixels.data + (size_t)10 * (size_t)pixels.stride;
+    uint32_t color = ((const uint32_t *)row)[10];
+    assert(((color >> 16) & 0xff) > 200 && ((color >> 8) & 0xff) < 60);
+    const unsigned char *body_row = (const unsigned char *)pixels.data + (size_t)60 * (size_t)pixels.stride;
+    uint32_t body_color = ((const uint32_t *)body_row)[10];
+    assert(((body_color >> 16) & 0xff) < 60 && (body_color & 0xff) > 200);
+    d_page_destroy(page);
+}
+
 static void test_stacking_order_paint(void)
 {
     const char *html =
@@ -373,7 +413,9 @@ int main(void)
     test_grid_areas_and_spans();
     test_table_spans();
     test_supports_and_layers();
+    test_font_spacing();
     test_sticky_static_offset();
+    test_sticky_scroll_paint();
     test_stacking_order_paint();
     puts("layout phase6: ok");
     return 0;
