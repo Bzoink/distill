@@ -1,0 +1,15 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Persistent page</title>
+<main>
+  <h1>Persistent page</h1>
+  <p id="items">Product A</p>
+  <button id="load">More items</button>
+</main>
+<script>
+  document.getElementById("load").onclick = () => {
+    if (document.getElementById("product-b")) return;
+    document.getElementById("items").insertAdjacentHTML("afterend",
+      '<p id="product-b">Product B</p>');
+  };
+</script>

@@ -152,6 +152,7 @@ int d_engine_args_parse(DEngineArgs *args, int argc, const char *const *argv, ch
         else if (d_eq(t[i], "--zoom") && more) r->zoom = (int)strtol(t[++i], NULL, 10);
         else if (d_eq(t[i], "--native-forms")) r->native_forms = true;
         else if (d_eq(t[i], "--progress")) r->progress = true;
+        else if (d_eq(t[i], "--persistent")) r->persistent = true;
         else if (d_eq(t[i], "--https-optional")) r->https_optional = true;
         else if (d_eq(t[i], "--request-method") && more) r->request_method = t[++i];
         else if (d_eq(t[i], "--request-data") && more) request_data = t[++i];
@@ -190,6 +191,9 @@ int d_engine_args_parse(DEngineArgs *args, int argc, const char *const *argv, ch
         (r->browse_template_path && (!r->template_path || r->dump_dom || r->extract ||
                                      r->render_path || r->viewer_path || r->cells_path ||
                                      r->markdown_path || r->fetch_media_path)) ||
+        (r->persistent && (!r->template_path || r->dump_dom || r->extract ||
+                           r->render_path || r->viewer_path || r->cells_path ||
+                           r->markdown_path || r->fetch_media_path)) ||
         (r->save_media_path && !r->viewer_path) || r->media_index < 0 ||
         (r->fetch_media_path && (r->dump_dom || r->extract || r->render_path || r->template_path || r->viewer_path)) ||
         r->render_width <= 0 || r->render_height < 0 ||
@@ -241,6 +245,8 @@ void d_engine_args_usage(FILE *out, const char *program)
         "                        served content type, and a non-image is refused.\n");
     fprintf(out, "  --zoom PERCENT        reader type size, 50 to 300, default 100. The column and the\n"
         "                        gutters scale with it; the surface width caps both.\n");
+    fprintf(out, "  --persistent          keep the page runtime alive and read SNAPSHOT, CLICK,\n"
+        "                        INPUT, CHANGE or CLOSE commands from stdin.\n");
     fprintf(out, "  --progress            report \"progress PERCENT PHASE\" on stdout as the run moves\n"
         "                        through fetch, scripts, extract and render. The phases are\n"
         "                        what is measured; the percentage is their weighting. Not\n"

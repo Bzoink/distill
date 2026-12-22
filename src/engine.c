@@ -4824,6 +4824,238 @@ static char *media_resource_document(const MediaResource *resource, const char *
     return dbuf_take(&out);
 }
 
+#ifdef DISTILL_READER
+static char *persistent_quote(const char *text)
+{
+    DBuffer out;
+    dbuf_init(&out);
+    dbuf_puts(&out, "\"");
+    for (const unsigned char *p = (const unsigned char *)(text ? text : ""); *p; ++p) {
+        switch (*p) {
+        case '"': dbuf_puts(&out, "\\\""); break;
+        case '\\': dbuf_puts(&out, "\\\\"); break;
+        case '\n': dbuf_puts(&out, "\\n"); break;
+        case '\r': dbuf_puts(&out, "\\r"); break;
+        case '\t': dbuf_puts(&out, "\\t"); break;
+        default:
+            if (*p < 0x20) dbuf_printf(&out, "\\u%04x", *p);
+            else dbuf_append(&out, (const char *)p, 1);
+            break;
+        }
+    }
+    dbuf_puts(&out, "\"");
+    return dbuf_take(&out);
+}
+
+static void persistent_reply_ok(int generation, const char *actions)
+{
+    printf("{\"ok\":true,\"generation\":%d,\"actions\":%s}\n",
+           generation, actions ? actions : "[]");
+    fflush(stdout);
+}
+
+static void persistent_reply_error(const char *message)
+{
+    char *quoted = persistent_quote(message ? message : "action failed");
+    printf("{\"ok\":false,\"error\":%s}\n", quoted);
+    fflush(stdout);
+    free(quoted);
+}
+
+static char *persistent_assign_actions(Engine *engine)
+{
+    const char *source =
+        "(function(){"
+        "if(!globalThis.__distillNextNodeId)globalThis.__distillNextNodeId=1;"
+        "var nodes=document.querySelectorAll('a[href],button,input,select,textarea,[role=button],[onclick]');"
+        "var out=[];"
+        "for(var i=0;i<nodes.length;i++){var n=nodes[i];"
+        "if(n.hasAttribute('hidden')||n.getAttribute('aria-hidden')==='true')continue;"
+        "var id=n.getAttribute('data-distill-node');"
+        "if(!id){id=String(globalThis.__distillNextNodeId++);n.setAttribute('data-distill-node',id);}"
+        "var tag=(n.tagName||'').toLowerCase();"
+        "var text=(n.textContent||n.getAttribute('aria-label')||n.getAttribute('name')||'').trim().replace(/\\s+/g,' ');"
+        "if(text.length>120)text=text.slice(0,120);"
+        "out.push({id:Number(id),tag:tag,type:n.getAttribute('type')||'',text:text});"
+        "}"
+        "return JSON.stringify(out);"
+        "})()";
+    JSValue value = JS_Eval(engine->context, source, strlen(source),
+                            "distill-session-actions.js", JS_EVAL_TYPE_GLOBAL);
+    if (JS_IsException(value)) {
+        note_exception(engine, "session actions");
+        return d_strdup("[]");
+    }
+    char *out = js_string(engine->context, value);
+    JS_FreeValue(engine->context, value);
+    return out;
+}
+
+static bool persistent_dispatch(Engine *engine, const char *kind, long id,
+                                const char *value, char **error)
+{
+    *error = NULL;
+    DBuffer source;
+    dbuf_init(&source);
+    if (d_eq(kind, "CLICK")) {
+        dbuf_printf(&source,
+            "(function(){var n=document.querySelector('[data-distill-node=\"%ld\"]');"
+            "if(!n)return 'missing';"
+            "if(typeof n.click==='function'){n.click();}"
+            "else{n.dispatchEvent(new Event('click',{bubbles:true,cancelable:true}));}"
+            "return 'ok';})()", id);
+    } else if (d_eq(kind, "INPUT") || d_eq(kind, "CHANGE")) {
+        char *quoted = persistent_quote(value ? value : "");
+        dbuf_printf(&source,
+            "(function(){var n=document.querySelector('[data-distill-node=\"%ld\"]');"
+            "if(!n)return 'missing';n.value=%s;n.setAttribute('value',%s);"
+            "if(typeof n.dispatchEvent==='function'){"
+            "n.dispatchEvent(new Event('input',{bubbles:true}));"
+            "n.dispatchEvent(new Event('change',{bubbles:true}));}"
+            "return 'ok';})()", id, quoted, quoted);
+        free(quoted);
+    } else {
+        *error = d_strdup("unsupported action");
+        return false;
+    }
+    char *script = dbuf_take(&source);
+    JSValue result = JS_Eval(engine->context, script, strlen(script),
+                             "distill-session-action.js", JS_EVAL_TYPE_GLOBAL);
+    free(script);
+    if (JS_IsException(result)) {
+        note_exception(engine, "session action");
+        *error = d_strdup("action failed");
+        return false;
+    }
+    char *out = js_string(engine->context, result);
+    JS_FreeValue(engine->context, result);
+    bool ok = d_eq(out, "ok");
+    if (!ok) *error = d_strdup(d_eq(out, "missing") ? "stale target" : "action failed");
+    free(out);
+    return ok;
+}
+
+static void persistent_settle(Engine *engine)
+{
+    engine->started = clock_ms();
+    engine->cap_hit = false;
+    JS_SetInterruptHandler(engine->runtime, interrupt_handler, engine);
+    engine->in_script_phase = true;
+    settle(engine);
+    JS_SetInterruptHandler(engine->runtime, NULL, NULL);
+    engine->in_script_phase = false;
+    execute_jobs(engine);
+}
+
+static char *persistent_extract(Engine *engine, const char *initial_html)
+{
+    char *serialized = serialize_document(engine);
+    char *settled_json = run_extraction(engine, serialized, !engine->external_search);
+    char *initial_json = NULL;
+    ExtractionCandidate candidate = score_extraction(engine, settled_json);
+    if (!engine->external_search && (!candidate.useful || candidate.error_like))
+        initial_json = run_extraction(engine, initial_html, true);
+    char *selected = select_extraction(engine, initial_json, settled_json, false);
+    free(settled_json);
+    free(initial_json);
+    free(serialized);
+    return selected;
+}
+
+static bool persistent_write_templates(Engine *engine, const char *json,
+                                       const char *template_path,
+                                       const char *browse_template_path,
+                                       const char *theme, bool native_forms,
+                                       int zoom, bool browse)
+{
+    char *template = reader_template(engine, json, theme, native_forms, zoom, browse);
+    bool ok = template && *template && write_file_bytes(template_path, template, strlen(template));
+    free(template);
+    if (ok && browse_template_path) {
+        char *browse_html = reader_template(engine, json, theme, native_forms, zoom, true);
+        ok = browse_html && *browse_html &&
+             write_file_bytes(browse_template_path, browse_html, strlen(browse_html));
+        free(browse_html);
+    }
+    return ok;
+}
+
+static bool persistent_refresh(Engine *engine, const char *initial_html,
+                               const char *template_path, const char *browse_template_path,
+                               const char *theme, bool native_forms, int zoom, bool browse,
+                               int generation)
+{
+    char *json = persistent_extract(engine, initial_html);
+    bool ok = json && *json && persistent_write_templates(engine, json, template_path,
+                                                          browse_template_path, theme,
+                                                          native_forms, zoom, browse);
+    free(json);
+    if (!ok) {
+        persistent_reply_error("unable to refresh page");
+        return false;
+    }
+    char *actions = persistent_assign_actions(engine);
+    persistent_reply_ok(generation, actions);
+    free(actions);
+    return true;
+}
+
+static void persistent_session(Engine *engine, const char *initial_html,
+                               const char *template_path, const char *browse_template_path,
+                               const char *theme, bool native_forms, int zoom, bool browse)
+{
+    int generation = 0;
+    char *actions = persistent_assign_actions(engine);
+    persistent_reply_ok(generation, actions);
+    free(actions);
+    char line[4096];
+    while (fgets(line, sizeof(line), stdin)) {
+        line[strcspn(line, "\r\n")] = '\0';
+        char *save = NULL;
+        char *command = strtok_r(line, " \t", &save);
+        if (!command) continue;
+        if (d_eq(command, "CLOSE")) {
+            printf("{\"ok\":true,\"event\":\"closed\"}\n");
+            fflush(stdout);
+            break;
+        }
+        if (d_eq(command, "SNAPSHOT")) {
+            persistent_refresh(engine, initial_html, template_path, browse_template_path,
+                               theme, native_forms, zoom, browse, generation);
+            continue;
+        }
+        if (!d_eq(command, "CLICK") && !d_eq(command, "INPUT") && !d_eq(command, "CHANGE")) {
+            persistent_reply_error("unsupported command");
+            continue;
+        }
+        char *generation_text = strtok_r(NULL, " \t", &save);
+        char *id_text = strtok_r(NULL, " \t", &save);
+        if (!generation_text || !id_text) {
+            persistent_reply_error("missing target");
+            continue;
+        }
+        long expected_generation = strtol(generation_text, NULL, 10);
+        long target = strtol(id_text, NULL, 10);
+        if (expected_generation != generation) {
+            persistent_reply_error("stale generation");
+            continue;
+        }
+        const char *value = save ? save : "";
+        while (*value == ' ' || *value == '\t') ++value;
+        char *error = NULL;
+        if (!persistent_dispatch(engine, command, target, value, &error)) {
+            persistent_reply_error(error ? error : "action failed");
+            free(error);
+            continue;
+        }
+        persistent_settle(engine);
+        ++generation;
+        persistent_refresh(engine, initial_html, template_path, browse_template_path,
+                           theme, native_forms, zoom, browse, generation);
+    }
+}
+#endif
+
 static int run_page(const DEngineRequest *request)
 {
     const char *input = request->url;
@@ -4858,7 +5090,7 @@ static int run_page(const DEngineRequest *request)
     }
 #endif
     engine.cap_ms = cap_ms;
-    engine.progress = progress;
+    engine.progress = progress && !request->persistent;
     engine.memory_limit = memory_mb * 1024u * 1024u;
     engine.max_scripts = max_scripts;
     engine.max_fetches = max_fetches;
@@ -5313,6 +5545,15 @@ static int run_page(const DEngineRequest *request)
     report_progress(&engine, 100, "done");
     note("%s scripts=%llu cap_hit=%s\n", viewer_path ? "phase2-viewer" : (render_path ? "phase2" : (extract ? "phase1" : "phase0")),
             (unsigned long long)engine.scripts_run, engine.cap_hit ? "true" : "false");
+#ifdef DISTILL_READER
+    if (request->persistent && (result == 0 || result == 4)) {
+        free(selected_json); selected_json = NULL;
+        free(initial_json); initial_json = NULL;
+        free(serialized); serialized = NULL;
+        persistent_session(&engine, initial_html, template_path, browse_template_path,
+                           theme, native_forms, zoom, browse);
+    }
+#endif
     free(selected_json);
     free(initial_json);
     free(initial_html);

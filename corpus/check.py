@@ -501,6 +501,66 @@ def dump_arm_b(engine, url, cap_ms, timeout_s):
     return r.stdout, None
 
 
+def check_persistent(engine, port, cap_ms, timeout_s):
+    """The persistent engine keeps the page alive, refreshes templates and
+    rejects stale generation or target IDs without re-navigating."""
+    failures = []
+    scratch = tempfile.mkdtemp(prefix="distill-persistent-")
+    template = os.path.join(scratch, "reader.html")
+    browse = os.path.join(scratch, "browse.html")
+    url = f"http://127.0.0.1:{port}/63-persistent.html"
+    commands = ("CLICK 0 1\n"
+                "CLICK 1 1\n"
+                "SNAPSHOT\n"
+                "CLICK 0 1\n"
+                "CLICK 2 999\n"
+                "CLOSE\n")
+    cmd = [engine, "--url", url, "--template", template, "--browse-template", browse,
+           "--persistent", "--script-cap-ms", str(cap_ms)]
+    try:
+        r = subprocess.run(cmd, input=commands, capture_output=True, text=True,
+                           timeout=timeout_s)
+        if r.returncode != 0:
+            failures.append(f"persistent engine exited {r.returncode}: {r.stderr.strip()[:200]}")
+        lines = [line for line in r.stdout.splitlines() if line.strip()]
+        replies = []
+        for line in lines:
+            try:
+                replies.append(json.loads(line))
+            except json.JSONDecodeError:
+                failures.append(f"persistent engine wrote a non-JSON line: {line[:120]}")
+        if len(replies) != 7:
+            failures.append(f"expected 7 session replies, got {len(replies)}")
+        else:
+            if not replies[0].get("ok") or replies[0].get("generation") != 0:
+                failures.append(f"ready reply was not generation 0: {replies[0]}")
+            if not replies[1].get("ok") or replies[1].get("generation") != 1:
+                failures.append(f"first click did not advance to generation 1: {replies[1]}")
+            if not replies[2].get("ok") or replies[2].get("generation") != 2:
+                failures.append(f"second click did not advance to generation 2: {replies[2]}")
+            if not replies[3].get("ok") or replies[3].get("generation") != 2:
+                failures.append(f"snapshot changed generation: {replies[3]}")
+            if replies[4].get("ok") or replies[4].get("error") != "stale generation":
+                failures.append(f"stale generation was accepted: {replies[4]}")
+            if replies[5].get("ok") or replies[5].get("error") != "stale target":
+                failures.append(f"stale target was accepted: {replies[5]}")
+            if not replies[6].get("ok") or replies[6].get("event") != "closed":
+                failures.append(f"close reply was not acknowledged: {replies[6]}")
+        for path, label in ((template, "reader"), (browse, "browse")):
+            try:
+                html = open(path, encoding="utf-8").read()
+            except OSError:
+                failures.append(f"{label} template was not written")
+                continue
+            if "Product B" not in html:
+                failures.append(f"{label} template did not receive the live DOM update")
+    except subprocess.TimeoutExpired:
+        failures.append(f"persistent engine timed out after {timeout_s}s")
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+    return failures
+
+
 def check_transport(engine, port, cap_ms, timeout_s):
     """A host that serves no TLS at all.
 
@@ -1499,6 +1559,17 @@ def main():
             if problems:
                 total_failed += len(problems)
                 gates_failed.append("transport")
+                print(f"  {label}  {RED}fail{RESET}")
+                for problem in problems:
+                    print(f"    {RED}{problem}{RESET}")
+            else:
+                print(f"  {label}  {GREEN}pass{RESET}\n")
+            problems = check_persistent(engine, port,
+                                        manifest.get("settle_cap_ms", 5000), args.timeout)
+            label = "persistent Live page session"
+            if problems:
+                total_failed += len(problems)
+                gates_failed.append("persistent")
                 print(f"  {label}  {RED}fail{RESET}")
                 for problem in problems:
                     print(f"    {RED}{problem}{RESET}")

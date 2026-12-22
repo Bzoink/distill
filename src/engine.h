@@ -58,6 +58,7 @@ typedef struct {
     bool search_json;
     bool https_optional;
     bool progress;                  /* report progress and location */
+    bool persistent;                /* keep the runtime alive for session commands */
 
     /* Limits. Every one is explicit, and exceeding one is a refusal that
        names it. */
