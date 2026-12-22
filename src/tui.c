@@ -663,9 +663,11 @@ static void nav_service(void)
         set_status("%s", d_nav_action_error(&tui.nav));
         return;
     }
-    if (outcome == D_NAV_SESSION_ENDED) {
+    if (outcome == D_NAV_SESSION_ENDED || outcome == D_NAV_TIMED_OUT) {
         restore_action_view = false;
-        set_status("The page session ended; showing a snapshot");
+        set_status(outcome == D_NAV_TIMED_OUT
+                       ? "The action timed out; showing a snapshot"
+                       : "The page session ended; showing a snapshot");
         d_nav_cleanup(&tui.nav);
         return;
     }
@@ -2181,6 +2183,22 @@ static void handle(const struct tb_event *event)
         if (tui.has_page) relayout(&tui.page);
         if (tui.find_query && *tui.find_query) find_rebuild(tui.find_query);
         tui.viewer.drawn = false;
+        if (d_nav_is_live(&tui.nav) && !tui.nav.action_pending) {
+            restore_action_view = true;
+            restore_action_scroll = tui.page.scroll;
+            restore_action_focus = tui.has_page && tui.page.focus >= 0 &&
+                                   (size_t)tui.page.focus < tui.page.focus_count;
+            if (restore_action_focus) {
+                restore_action_kind = tui.page.focusables[tui.page.focus].kind;
+                restore_action_index = tui.page.focusables[tui.page.focus].index;
+            }
+            char *error = NULL;
+            if (!d_nav_resize(&tui.nav, tui.width * tui.cell_width,
+                              tui.height * tui.cell_height, &error)) {
+                restore_action_view = false;
+                free(error);
+            }
+        }
         return;
     }
     if (event->type == TB_EVENT_MOUSE) { mouse(event); return; }
@@ -2272,10 +2290,11 @@ int main(int argc, char **argv)
         MediaAudioState state;
         media_audio_snapshot(&state);
         int timeout = state.phase == MEDIA_AUDIO_PLAYING ? 250 : tui.external_count ? 1000 : -1;
+        if (tui.nav.action_pending && (timeout < 0 || timeout > 250)) timeout = 250;
         if (d_poll(items, count, timeout) < 0) break;
         bool nav_ready = false;
         for (size_t i = 0; i < nav_count; ++i) nav_ready |= items[nav_first + i].ready;
-        if (nav_ready) nav_service();
+        if (nav_ready || tui.nav.action_pending) nav_service();
         if (transfer >= 0 && items[transfer].ready) transfer_service();
         if (items[0].ready || items[1].ready) {
             /* A terminal sends Alt+key as Escape and the key in one write, and

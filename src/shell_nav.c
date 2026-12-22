@@ -3,6 +3,7 @@
 #include "shell_nav.h"
 
 #include "address.h"
+#include "dclock.h"
 #include "dfs.h"
 #include "engine_request.h"
 #include "form_submit.h"
@@ -211,6 +212,7 @@ static void consume_reply(DShellNav *nav, const char *line)
     }
     if (!nav->action_pending) return;
     nav->action_pending = false;
+    nav->action_started = 0;
     if (ok) {
         nav->generation = (int)json_field_long(line, "generation", nav->generation);
         nav->focus = json_field_long(line, "focus", nav->focus);
@@ -310,6 +312,13 @@ DNavOutcome d_nav_service(DShellNav *nav)
     if (nav->action_rejected) {
         nav->action_rejected = false;
         return D_NAV_ACTION_REJECTED;
+    }
+    if (nav->action_pending && nav->action_started &&
+        d_clock_ms() - nav->action_started > 15000) {
+        nav->action_pending = false;
+        nav->action_started = 0;
+        snprintf(nav->action_error, sizeof(nav->action_error), "action timed out");
+        return D_NAV_TIMED_OUT;
     }
     if (pipes_open && !d_proc_poll_exit(nav->engine, NULL)) return D_NAV_RUNNING;
     if (nav->action_pending) {
@@ -427,6 +436,38 @@ bool d_nav_action(DShellNav *nav, const char *kind, long node, const char *value
         }
     }
     nav->action_pending = true;
+    nav->action_started = d_clock_ms();
+    nav->action_updated = false;
+    nav->action_rejected = false;
+    nav->action_error[0] = '\0';
+    return true;
+}
+
+bool d_nav_resize(DShellNav *nav, int width, int height, char **error)
+{
+    *error = NULL;
+    if (!d_nav_is_live(nav)) {
+        *error = d_strdup("This page is a snapshot; reload to interact");
+        return false;
+    }
+    if (nav->action_pending) {
+        *error = d_strdup("An action is already running");
+        return false;
+    }
+    if (width <= 0 || height <= 0) {
+        *error = d_strdup("Invalid viewport size");
+        return false;
+    }
+    char line[128];
+    int length = snprintf(line, sizeof(line), "RESIZE %d %d %d\n",
+                          nav->generation, width, height);
+    if (length <= 0 || (size_t)length >= sizeof(line) ||
+        !d_proc_write(nav->engine, line, (size_t)length)) {
+        *error = d_strdup("The page session has ended");
+        return false;
+    }
+    nav->action_pending = true;
+    nav->action_started = d_clock_ms();
     nav->action_updated = false;
     nav->action_rejected = false;
     nav->action_error[0] = '\0';

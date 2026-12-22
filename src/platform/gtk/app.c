@@ -285,6 +285,9 @@ struct App {
     char *viewer_failure;
     double reader_scroll_y;
     guint restore_scroll_source;
+    guint engine_resize_source;
+    int viewport_width, viewport_height;
+    int viewport_sent_width, viewport_sent_height;
     guint load_serial;
     /* Media. The transport is an adapter over the audio core; the transfer is
        the one download mechanism both media actions share. */
@@ -1438,6 +1441,70 @@ static int visible_scroll_y(const App *app)
 /* The engine paints into its own pixels (render.h); GTK draws with Cairo, so
    the shell wraps those pixels in a Cairo surface of its own. The pixels are
    the document's: the wrapper is released before the document goes. */
+static void remember_action_view(App *app)
+{
+    app->restore_action_view = true;
+    app->reader_scroll_y = visible_scroll_y(app);
+    app->restore_action_focus = false;
+    GtkWidget *focus = gtk_window_get_focus(GTK_WINDOW(app->window));
+    for (size_t i = 0; focus && i < app->control_count; ++i) {
+        if (app->controls[i].widget == focus && app->controls[i].box.node[0]) {
+            g_strlcpy(app->restore_action_node, app->controls[i].box.node,
+                      sizeof app->restore_action_node);
+            g_strlcpy(app->restore_action_kind, app->controls[i].box.action_kind,
+                      sizeof app->restore_action_kind);
+            app->restore_action_focus = true;
+            break;
+        }
+    }
+}
+
+static void cancel_engine_resize(App *app)
+{
+    if (!app || !app->engine_resize_source) return;
+    g_source_remove(app->engine_resize_source);
+    app->engine_resize_source = 0;
+}
+
+static gboolean engine_resize_timeout(gpointer opaque)
+{
+    App *app = opaque;
+    if (!app || app->closing || !app->session || !d_nav_is_live(app->session)) {
+        app->engine_resize_source = 0;
+        return G_SOURCE_REMOVE;
+    }
+    if (app->session->action_pending) return G_SOURCE_CONTINUE;
+    app->engine_resize_source = 0;
+    if (app->viewport_width <= 0 || app->viewport_height <= 0 ||
+        (app->viewport_width == app->viewport_sent_width &&
+         app->viewport_height == app->viewport_sent_height)) return G_SOURCE_REMOVE;
+    remember_action_view(app);
+    char *error = NULL;
+    if (d_nav_resize(app->session, app->viewport_width, app->viewport_height, &error)) {
+        app->viewport_sent_width = app->viewport_width;
+        app->viewport_sent_height = app->viewport_height;
+    } else {
+        app->restore_action_view = false;
+    }
+    free(error);
+    return G_SOURCE_REMOVE;
+}
+
+static gboolean window_size_allocate(GtkWidget *widget, GdkRectangle *allocation, gpointer opaque)
+{
+    (void)widget;
+    App *app = opaque;
+    if (allocation->width == app->viewport_width && allocation->height == app->viewport_height)
+        return FALSE;
+    app->viewport_width = allocation->width;
+    app->viewport_height = allocation->height;
+    if (!app->closing && app->session && d_nav_is_live(app->session)) {
+        cancel_engine_resize(app);
+        app->engine_resize_source = g_timeout_add(RELAYOUT_SETTLE_MS, engine_resize_timeout, app);
+    }
+    return FALSE;
+}
+
 static void release_surface(App *app)
 {
     if (app->surface) cairo_surface_destroy(app->surface);
@@ -2751,20 +2818,7 @@ static void form_submit(App *app, const FormControl *submit_control)
         }
         long node = strtol(submit_control->box.node, NULL, 10);
         if (node <= 0) { set_status(app, "Invalid action target"); return; }
-        app->restore_action_view = true;
-        app->reader_scroll_y = visible_scroll_y(app);
-        app->restore_action_focus = false;
-        GtkWidget *focus = gtk_window_get_focus(GTK_WINDOW(app->window));
-        for (size_t i = 0; focus && i < app->control_count; ++i) {
-            if (app->controls[i].widget == focus && app->controls[i].box.node[0]) {
-                g_strlcpy(app->restore_action_node, app->controls[i].box.node,
-                          sizeof app->restore_action_node);
-                g_strlcpy(app->restore_action_kind, app->controls[i].box.action_kind,
-                          sizeof app->restore_action_kind);
-                app->restore_action_focus = true;
-                break;
-            }
-        }
+        remember_action_view(app);
         char *error = NULL;
         if (!d_nav_action(app->session, submit_control->box.action_kind, node, NULL, &error)) {
             app->restore_action_view = false;
@@ -2978,9 +3032,11 @@ static gboolean session_tick(gpointer opaque)
         set_status(app, d_nav_action_error(app->session));
         return G_SOURCE_CONTINUE;
     }
-    if (outcome == D_NAV_SESSION_ENDED) {
+    if (outcome == D_NAV_SESSION_ENDED || outcome == D_NAV_TIMED_OUT) {
         app->restore_action_view = false;
-        set_status(app, "The page session ended; showing a snapshot");
+        set_status(app, outcome == D_NAV_TIMED_OUT
+                           ? "The action timed out; showing a snapshot"
+                           : "The page session ended; showing a snapshot");
         app->session_source = 0;
         app_end_session(app);
         return G_SOURCE_REMOVE;
@@ -3059,6 +3115,14 @@ static void load_done(GObject *source_object, GAsyncResult *result, gpointer opa
                     : "Ready");
     app->session = loaded->session;
     loaded->session = NULL;
+    if (app->session) {
+        GtkAllocation allocation;
+        gtk_widget_get_allocation(app->window, &allocation);
+        app->viewport_width = allocation.width;
+        app->viewport_height = allocation.height;
+        app->viewport_sent_width = allocation.width;
+        app->viewport_sent_height = allocation.height;
+    }
     if (app->session && !app->session_source) {
         app->session_source = g_timeout_add(50, session_tick, app);
     }
@@ -3580,6 +3644,7 @@ static void app_destroy(GtkWidget *widget, gpointer opaque)
     if (app->transport_tick_id) { g_source_remove(app->transport_tick_id); app->transport_tick_id = 0; }
     media_release(app);
     cancel_reader_scroll_restore(app);
+    cancel_engine_resize(app);
     cancel_relayout(app);
     stop_load_feedback(app);
     app_end_session(app);
@@ -3649,6 +3714,7 @@ static void app_activate(GtkApplication *application, gpointer opaque)
     gtk_window_set_title(GTK_WINDOW(app->window), "Distill");
     g_signal_connect(app->window, "destroy", G_CALLBACK(app_destroy), app);
     g_signal_connect(app->window, "key-press-event", G_CALLBACK(window_key_press), app);
+    g_signal_connect(app->window, "size-allocate", G_CALLBACK(window_size_allocate), app);
 
     GtkWidget *root = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
     gtk_container_add(GTK_CONTAINER(app->window), root);

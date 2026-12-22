@@ -38,6 +38,7 @@ typedef struct {
     bool action_pending;
     bool action_updated;
     bool action_rejected;
+    uint64_t action_started;
     int generation;
     long focus;
     char *default_action;
@@ -64,6 +65,7 @@ typedef enum {
     D_NAV_UPDATED,             /* a live action succeeded; templates were rewritten */
     D_NAV_ACTION_REJECTED,     /* a live action was refused; the page is unchanged */
     D_NAV_SESSION_ENDED,       /* the live engine exited; the page is a snapshot */
+    D_NAV_TIMED_OUT,           /* an action exceeded the shell's wait; the page is a snapshot */
 } DNavOutcome;
 
 /* Start the engine on `url`. A request body (which may hold a password) goes
@@ -104,6 +106,10 @@ bool d_nav_is_loading(const DShellNav *nav);
    flight. */
 bool d_nav_action(DShellNav *nav, const char *kind, long node, const char *value,
                   char **error);
+
+/* Tell the live page its viewport changed. The reply arrives later as
+   D_NAV_UPDATED (or D_NAV_ACTION_REJECTED). */
+bool d_nav_resize(DShellNav *nav, int width, int height, char **error);
 
 /* The generation after the last accepted action, and why the last action was
    rejected. */

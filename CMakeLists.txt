@@ -307,7 +307,8 @@ if(NOT WIN32)
     add_executable(distill-shell-session-test tests/shell_session_test.c)
     target_link_libraries(distill-shell-session-test PRIVATE distill-shell)
     target_compile_definitions(distill-shell-session-test PRIVATE
-        DISTILL_SESSION_FIXTURE="${CMAKE_SOURCE_DIR}/corpus/local/63-persistent.html")
+        DISTILL_SESSION_FIXTURE="${CMAKE_SOURCE_DIR}/corpus/local/63-persistent.html"
+        DISTILL_SESSION_RESIZE_FIXTURE="${CMAKE_SOURCE_DIR}/corpus/local/68-responsive-resize.html")
     add_dependencies(distill-shell-session-test distill)
     distill_enable_assertions(distill-shell-session-test)
     add_test(NAME distill-shell-session

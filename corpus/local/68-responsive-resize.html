@@ -1,0 +1,18 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Responsive resize</title>
+<style>
+  @media (max-width: 700px) { #out { color: red; } }
+</style>
+<main>
+  <h1>Responsive resize</h1>
+  <p id="out">pending</p>
+</main>
+<script>
+  function update() {
+    var small = window.innerWidth <= 700;
+    document.getElementById('out').textContent = small ? 'VIEWPORT-SMALL' : 'VIEWPORT-LARGE';
+  }
+  update();
+  window.addEventListener('resize', update);
+</script>

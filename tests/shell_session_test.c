@@ -157,5 +157,37 @@ int main(int argc, char **argv)
     assert(remove(browse) == 0);
     free(reader);
     free(browse);
+
+    /* A viewport resize reaches the live page, runs its resize handlers and
+       refreshes the template with the new responsive state. */
+    snprintf(url, sizeof url, "file://%s", DISTILL_SESSION_RESIZE_FIXTURE);
+    DShellNav resized = {0};
+    assert(d_nav_start(&resized, &options, url, NULL, NULL, false, D_NAV_NEW, &error));
+    assert(wait_outcome(&resized) == D_NAV_LOADED);
+    reader = d_nav_take_template(&resized);
+    browse = d_nav_take_browse_template(&resized);
+    assert(reader && browse);
+    html = read_all(reader);
+    assert(html && strstr(html, "VIEWPORT-LARGE") != NULL);
+    free(html);
+    assert(d_nav_resize(&resized, 600, 500, &error));
+    assert(wait_outcome(&resized) == D_NAV_UPDATED);
+    assert(d_nav_generation(&resized) == 1);
+    html = read_all(reader);
+    assert(html && strstr(html, "VIEWPORT-SMALL") != NULL);
+    free(html);
+    assert(d_nav_resize(&resized, 900, 500, &error));
+    assert(wait_outcome(&resized) == D_NAV_UPDATED);
+    assert(d_nav_generation(&resized) == 2);
+    html = read_all(reader);
+    assert(html && strstr(html, "VIEWPORT-LARGE") != NULL);
+    free(html);
+    assert(d_proc_write(resized.engine, "CLOSE\n", 6));
+    assert(wait_outcome(&resized) == D_NAV_SESSION_ENDED);
+    d_nav_cleanup(&resized);
+    assert(remove(reader) == 0);
+    assert(remove(browse) == 0);
+    free(reader);
+    free(browse);
     return 0;
 }

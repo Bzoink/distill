@@ -617,17 +617,22 @@ def check_storage_persistence(engine, port, cap_ms, timeout_s):
     failures = []
     scratch = tempfile.mkdtemp(prefix="distill-storage-")
     storage = os.path.join(scratch, "storage.json")
-    url = f"http://127.0.0.1:{port}/66-storage-persist.html"
+    first = f"http://127.0.0.1:{port}/66-storage-persist.html"
+    other = f"http://localhost:{port}/66-storage-persist.html"
     try:
-        for expected in ("STORAGE-FIRST", "STORAGE-RETURN:1"):
+        for label, url, expected in (
+                ("first", first, "STORAGE-FIRST"),
+                ("other-origin", other, "STORAGE-FIRST"),
+                ("second", first, "STORAGE-RETURN:1"),
+                ("other-origin-again", other, "STORAGE-RETURN:1")):
             cmd = [engine, "--url", url, "--dump-dom", "--storage-file", storage,
                    "--script-cap-ms", str(cap_ms)]
             r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s)
             if r.returncode != 0:
-                failures.append(f"storage run exited {r.returncode}: {r.stderr.strip()[:200]}")
+                failures.append(f"storage {label} exited {r.returncode}: {r.stderr.strip()[:200]}")
                 continue
             if expected not in r.stdout:
-                failures.append(f"storage run did not contain {expected}")
+                failures.append(f"storage {label} did not contain {expected}")
     except subprocess.TimeoutExpired:
         failures.append(f"storage persistence timed out after {timeout_s}s")
     finally:

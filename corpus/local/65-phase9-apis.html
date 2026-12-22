@@ -5,7 +5,7 @@
   #hidden { display: none; }
   .invisible { visibility: hidden; }
   #tall { height: 300px; }
-  #specific { color: red; }
+  #specific { color: red !important; }
   .specific { color: blue; }
   @media (max-width: 900px) { #responsive { display: none; } }
 </style>
@@ -21,7 +21,8 @@
   <p id="event">pending</p>
   <p class="invisible">invisible</p>
   <div class="invisible"><span id="invisible-child">child</span></div>
-  <div id="specific" class="specific"></div>
+  <div id="specific" class="specific" style="color: green"></div>
+  <div style="color: purple"><span id="inherited-color">inherited</span></div>
   <div id="hidden">hidden</div>
   <div id="tall"></div>
   <div id="responsive">responsive</div>
@@ -51,8 +52,9 @@
     const styleVisible = getComputedStyle(visible).width;
     const inheritedInvisible = getComputedStyle(document.getElementById('invisible-child')).visibility;
     const specificColor = getComputedStyle(document.getElementById('specific')).color;
+    const inheritedColor = getComputedStyle(document.getElementById('inherited-color')).color;
     results.style = styleHidden === 'none' && styleInvisible === 'hidden' && styleVisible === '120px' &&
-      inheritedInvisible === 'hidden' && specificColor === 'red';
+      inheritedInvisible === 'hidden' && specificColor === 'red' && inheritedColor === 'purple';
     document.getElementById('style').textContent = results.style
       ? 'STYLE-OK'
       : 'STYLE-FAIL ' + styleHidden + '/' + styleInvisible + '/' + styleVisible;
@@ -65,11 +67,15 @@
     stage.appendChild(child);
     child.setAttribute('data-x', '1');
     child.setAttribute('data-x', '2');
+    child.classList.add('marked');
+    child.style.color = 'red';
     stage.removeChild(child);
     const syncRecords = mo.takeRecords();
-    results.mutation = syncRecords.length >= 3 &&
+    results.mutation = syncRecords.length >= 5 &&
       syncRecords.some(r => r.type === 'childList' && r.addedNodes.length === 1) &&
-      syncRecords.some(r => r.type === 'attributes' && r.attributeName === 'data-x' && r.oldValue === '1');
+      syncRecords.some(r => r.type === 'attributes' && r.attributeName === 'data-x' && r.oldValue === '1') &&
+      syncRecords.some(r => r.type === 'attributes' && r.attributeName === 'class') &&
+      syncRecords.some(r => r.type === 'attributes' && r.attributeName === 'style');
     document.getElementById('observer').textContent = results.mutation
       ? 'MUTATION-OK (' + syncRecords.length + ')'
       : 'MUTATION-FAIL (' + syncRecords.length + ')';
@@ -85,7 +91,14 @@
     const afterForward = location.search === '?phase9=2' && history.state && history.state.n === 2 && popstates === 2;
     history.go(-2);
     const afterGo = location.search === '' && history.state === null && popstates === 3;
-    results.history = afterPush && afterBack && afterForward && afterGo;
+    window.scrollTo(0, 0);
+    history.pushState({n: 3}, '', '?scroll=3');
+    window.scrollTo(0, 240);
+    history.back();
+    const scrollBack = window.scrollY === 0 && location.search === '' && history.state === null;
+    history.forward();
+    const scrollForward = window.scrollY === 240 && location.search === '?scroll=3' && history.state && history.state.n === 3;
+    results.history = afterPush && afterBack && afterForward && afterGo && scrollBack && scrollForward;
     document.getElementById('history').textContent = results.history
       ? 'HISTORY-OK'
       : 'HISTORY-FAIL ' + JSON.stringify({afterPush, afterBack, afterForward, afterGo, search: location.search, state: history.state, popstates});
@@ -132,8 +145,10 @@
     bubbleChild.addEventListener('click', function () { bubble.push('child'); });
     document.addEventListener('click', function () { bubble.push('document'); });
     window.addEventListener('click', function () { bubble.push('window'); });
+    window.addEventListener('click', function () { bubble.push('window-capture'); }, true);
+    document.addEventListener('click', function () { bubble.push('document-capture'); }, true);
     bubbleChild.dispatchEvent(new Event('click', {bubbles: true, cancelable: true}));
-    const propagated = bubble.join(',') === 'child,parent,document,window';
+    const propagated = bubble.join(',') === 'window-capture,document-capture,child,parent,document,window';
     document.getElementById('event').textContent = propagated ? 'EVENT-OK' : 'EVENT-FAIL ' + bubble.join(',');
     document.getElementById('out').textContent = 'PHASE9-OK';
   })();

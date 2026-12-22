@@ -759,9 +759,11 @@ static void nav_service(void)
         set_status("%s", d_nav_action_error(&fb.nav));
         return;
     }
-    if (outcome == D_NAV_SESSION_ENDED) {
+    if (outcome == D_NAV_SESSION_ENDED || outcome == D_NAV_TIMED_OUT) {
         restore_action_view = false;
-        set_status("The page session ended; showing a snapshot");
+        set_status(outcome == D_NAV_TIMED_OUT
+                       ? "The action timed out; showing a snapshot"
+                       : "The page session ended; showing a snapshot");
         d_nav_cleanup(&fb.nav);
         return;
     }
@@ -3478,6 +3480,21 @@ static void resized(void)
     if (fb.has_page) layout_page(&fb.page);
     fb.viewer.layer_valid = false;
     fb.dirty = fb.page_dirty = true;
+    if (d_nav_is_live(&fb.nav) && !fb.nav.action_pending) {
+        restore_action_view = true;
+        restore_action_scroll = fb.page.scroll;
+        restore_action_focus = fb.has_page && fb.page.focus >= 0 &&
+                               (size_t)fb.page.focus < fb.page.focus_count;
+        if (restore_action_focus) {
+            restore_action_kind = fb.page.focusables[fb.page.focus].kind;
+            restore_action_index = fb.page.focusables[fb.page.focus].index;
+        }
+        char *error = NULL;
+        if (!d_nav_resize(&fb.nav, fb.mode.width, fb.mode.height, &error)) {
+            restore_action_view = false;
+            free(error);
+        }
+    }
 }
 
 static void handle(const DEvent *event)
@@ -3679,10 +3696,11 @@ int main(int argc, char **argv)
             if (fb.external_count && (timeout < 0 || timeout > 1000)) timeout = 1000;
             if (page_selection_scroll_delta() && (timeout < 0 || timeout > SELECTION_SCROLL_MS))
                 timeout = SELECTION_SCROLL_MS;
+            if (fb.nav.action_pending && (timeout < 0 || timeout > 250)) timeout = 250;
             if (d_poll(items, count, timeout) < 0) break;
             bool nav_ready = false;
             for (size_t i = nav_first; i < nav_last; ++i) nav_ready |= items[i].ready;
-            if (nav_ready) nav_service();
+            if (nav_ready || fb.nav.action_pending) nav_service();
             if (transfer >= 0 && items[transfer].ready) transfer_service();
             DEvent event;
             while (!fb.quit && d_display_next_event(fb.display, &event)) handle(&event);
