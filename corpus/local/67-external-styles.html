@@ -1,0 +1,24 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>External stylesheet visibility</title>
+<link rel="stylesheet" href="67-external.css">
+<main>
+  <h1>External stylesheet visibility</h1>
+  <p id="external-style">pending</p>
+  <p id="external-child-probe">pending</p>
+  <div id="external-hidden"><span id="external-child">EXTERNAL-CSS-LEAK</span></div>
+  <p class="external-quiet">QUIET-EXTERNAL-LEAK</p>
+  <div id="external-styled"></div>
+  <div id="external-responsive">responsive</div>
+</main>
+<script>
+  const styled = document.getElementById('external-styled').getBoundingClientRect();
+  const child = document.getElementById('external-child').getBoundingClientRect();
+  const styleOk = getComputedStyle(document.getElementById('external-hidden')).display === 'none' &&
+    getComputedStyle(document.querySelector('.external-quiet')).visibility === 'hidden' &&
+    styled.width === 211 && styled.height === 77 && child.width === 0 && child.height === 0;
+  document.getElementById('external-style').textContent = styleOk ? 'EXTERNAL-STYLE-OK' : 'EXTERNAL-STYLE-FAIL';
+  window.resizeTo(400, 600);
+  const responsive = getComputedStyle(document.getElementById('external-responsive')).display === 'none';
+  document.getElementById('external-child-probe').textContent = responsive ? 'EXTERNAL-MEDIA-OK' : 'EXTERNAL-MEDIA-FAIL';
+</script>

@@ -2364,7 +2364,7 @@ static const char *const HOST_JS[] = {
 "        const result = __distillElementDispatch.call(this, event);",
 "        if (event && event.bubbles !== false) {",
 "          __dispatchEvent('document', event);",
-"          __dispatchEvent('window', event);",
+"          if (!event.__stopped && !event.__immediateStopped) __dispatchEvent('window', event);",
 "        }",
 "        return result && !event.defaultPrevented;",
 "      },",
@@ -2557,6 +2557,11 @@ static const char *const HOST_JS[] = {
 "};",
 "__setWindow('history', history);",
 "__distillHistoryEntries.push({state: null, title: document.title || '', url: location.href});",
+"try {",
+"  location.assign = function(url) { __distillSetLocation(url); };",
+"  location.replace = function(url) { __distillSetLocation(url); };",
+"  location.reload = function() {};",
+"} catch (error) {}",
 "globalThis.__resolveURL = function(value, baseValue) { const raw = String(value || ''); const fallback = (document.querySelector('base') && document.querySelector('base').getAttribute('href')) || location.href; const base = String(baseValue || fallback); const schemeAt = base.indexOf('://'); const baseOrigin = schemeAt < 0 ? '' : base.slice(0, schemeAt + 3) + base.slice(schemeAt + 3).split(/[/?#]/)[0]; if (/^[a-z]+:/i.test(raw)) return raw; if (raw.startsWith('//')) return (location.protocol || 'https:') + raw; if (raw.startsWith('/')) return baseOrigin + raw; const basePathEnd = base.search(/[?#]/); const basePath = basePathEnd < 0 ? base : base.slice(0, basePathEnd); const prefix = basePath.endsWith('/') ? basePath : basePath.slice(0, basePath.lastIndexOf('/') + 1); const pieces = (prefix + raw).split('/'); const clean = []; for (const piece of pieces) { if (!piece || piece === '.') continue; if (piece === '..') clean.pop(); else clean.push(piece); } return baseOrigin + '/' + clean.join('/'); };",
 "globalThis.URLSearchParams = class { constructor(value='') { this.__pairs=[]; const source=String(value).replace(/^\\?/, ''); for (const part of source ? source.split('&') : []) { const at=part.indexOf('='); const key=decodeURIComponent((at < 0 ? part : part.slice(0, at)).replace(/\\+/g, ' ')); const val=decodeURIComponent((at < 0 ? '' : part.slice(at + 1)).replace(/\\+/g, ' ')); this.__pairs.push([key, val]); } } append(key, value) { this.__pairs.push([String(key), String(value)]); } set(key, value) { this.delete(key); this.append(key, value); } get(key) { const item=this.__pairs.find(pair => pair[0] === String(key)); return item ? item[1] : null; } getAll(key) { return this.__pairs.filter(pair => pair[0] === String(key)).map(pair => pair[1]); } has(key) { return this.__pairs.some(pair => pair[0] === String(key)); } delete(key) { this.__pairs=this.__pairs.filter(pair => pair[0] !== String(key)); } forEach(callback, thisArg) { this.__pairs.forEach(pair => callback.call(thisArg, pair[1], pair[0], this)); } entries() { return this.__pairs[Symbol.iterator](); } keys() { return this.__pairs.map(pair => pair[0])[Symbol.iterator](); } values() { return this.__pairs.map(pair => pair[1])[Symbol.iterator](); } toString() { return this.__pairs.map(pair => encodeURIComponent(pair[0]) + '=' + encodeURIComponent(pair[1])).join('&'); } [Symbol.iterator]() { return this.entries(); } };",
 "globalThis.Headers = class { constructor(init) { this.__items=Object.create(null); if (init) { if (typeof init.forEach === 'function') init.forEach((v,k) => this.append(k,v)); else if (Array.isArray(init)) init.forEach(pair => this.append(pair[0], pair[1])); else Object.keys(init).forEach(k => this.append(k, init[k])); } } append(name,value) { const key=String(name).toLowerCase(); this.__items[key]=this.__items[key] ? this.__items[key]+', '+String(value) : String(value); } set(name,value) { this.__items[String(name).toLowerCase()]=String(value); } get(name) { const value=this.__items[String(name).toLowerCase()]; return value === undefined ? null : value; } has(name) { return Object.prototype.hasOwnProperty.call(this.__items, String(name).toLowerCase()); } delete(name) { delete this.__items[String(name).toLowerCase()]; } forEach(callback,thisArg) { Object.keys(this.__items).forEach(k => callback.call(thisArg,this.__items[k],k,this)); } entries() { return Object.keys(this.__items).map(k => [k,this.__items[k]]); } keys() { return Object.keys(this.__items); } values() { return Object.keys(this.__items).map(k => this.__items[k]); } [Symbol.iterator]() { return this.entries()[Symbol.iterator](); } }; __setWindow('Headers', Headers);",
@@ -2577,6 +2582,14 @@ static const char *const HOST_JS[] = {
 "  if (__distillStyleCache.doc === document && __distillStyleCache.signature === signature)",
 "    return __distillStyleCache.rules;",
 "  const rules = [];",
+"  const specificity = function(selector) {",
+"    const text = String(selector || '');",
+"    const ids = (text.match(/#[A-Za-z0-9_-]+/g) || []).length;",
+"    const classes = (text.match(/\\.[A-Za-z0-9_-]+|\\[[^\\]]+\\]|:(?!:)[A-Za-z-]+/g) || []).length;",
+"    const cleaned = text.replace(/#[A-Za-z0-9_-]+|\\.[A-Za-z0-9_-]+|\\[[^\\]]+\\]|::?[A-Za-z-]+(\\([^)]*\\))?/g, ' ');",
+"    const tags = (cleaned.match(/[A-Za-z][A-Za-z0-9_-]*/g) || []).length;",
+"    return ids * 10000 + classes * 100 + tags;",
+"  };",
 "  const addDeclarations = function(selectorText, declarations) {",
 "    const selectors = String(selectorText || '').split(',').map(part => part.trim()).filter(Boolean);",
 "    if (!selectors.length) return;",
@@ -2589,7 +2602,7 @@ static const char *const HOST_JS[] = {
 "      value = value.replace(/\\s*!important\\s*$/i, '');",
 "      if (name && value) props[name] = value;",
 "    }",
-"    for (const selector of selectors) rules.push({selector, props});",
+"    for (const selector of selectors) rules.push({selector, props, specificity: specificity(selector), order: rules.length});",
 "  };",
 "  const parse = function(css) {",
 "    css = String(css || '').replace(/\\/\\*[\\s\\S]*?\\*\\//g, '');",
@@ -2634,6 +2647,7 @@ static const char *const HOST_JS[] = {
 "  for (const style of styles) parse(style.textContent || '');",
 "  __distillStyleCache.doc = document;",
 "  __distillStyleCache.signature = signature;",
+"  rules.sort((left, right) => left.specificity - right.specificity || left.order - right.order);",
 "  __distillStyleCache.rules = rules;",
 "  return rules;",
 "};",
@@ -2665,12 +2679,15 @@ static const char *const HOST_JS[] = {
 "  const tag = String((node && node.tagName) || '').toLowerCase();",
 "  props.display = __distillDefaultDisplay(node);",
 "  props.visibility = 'visible';",
+"  let ownVisibility = false;",
 "  for (const rule of __distillStyleRules()) {",
 "    if (!__distillMatchesSelector(node, rule.selector)) continue;",
-"    for (const name of Object.keys(rule.props)) props[name] = rule.props[name];",
+"    for (const name of Object.keys(rule.props)) { props[name] = rule.props[name]; if (name === 'visibility') ownVisibility = true; }",
 "  }",
 "  const inline = __distillInlineStyle(node);",
-"  for (const name of Object.keys(inline)) props[name] = inline[name];",
+"  for (const name of Object.keys(inline)) { props[name] = inline[name]; if (name === 'visibility') ownVisibility = true; }",
+"  if (!ownVisibility && node && node.parentNode && node.parentNode.nodeType === 1)",
+"    props.visibility = __distillComputed(node.parentNode).visibility;",
 "  if (node && node.hasAttribute && node.hasAttribute('hidden')) props.display = 'none';",
 "  if (!props['font-size']) {",
 "    if (tag === 'h1') props['font-size'] = '32px';",
@@ -2836,6 +2853,10 @@ static const char *const HOST_JS[] = {
 "  const viewport = __distillViewport;",
 "  if (!node) return {x: 0, y: 0, left: 0, top: 0, width: 0, height: 0, right: 0, bottom: 0};",
 "  if (node === document || node === window) return {x: 0, y: 0, left: 0, top: 0, width: viewport.width, height: viewport.height, right: viewport.width, bottom: viewport.height};",
+"  for (let current = node; current && current.nodeType === 1; current = current.parentNode) {",
+"    if (current === document.documentElement) break;",
+"    if (__distillComputed(current).display === 'none') return {x: 0, y: 0, left: 0, top: 0, width: 0, height: 0, right: 0, bottom: 0};",
+"  }",
 "  const boxes = __distillLayout();",
 "  let box = boxes.get(node);",
 "  if (!box) {",
@@ -5726,6 +5747,88 @@ static bool set_document_base(Engine *engine)
    rather than from a served content type the page controls. Keeping this in
    step with media_is_playable in the extractor is the point: a card offers
    Play only for these, and the fetch refuses anything else. */
+static bool load_external_stylesheets(Engine *engine)
+{
+    const char *source =
+        "(function(){var out=[];var links=document.querySelectorAll('link');"
+        "for(var i=0;i<links.length;i++){var link=links[i];"
+        "var rel=String(link.getAttribute('rel')||'').toLowerCase();"
+        "if(!/(^|\\s)stylesheet(\\s|$)/.test(rel))continue;"
+        "if(link.hasAttribute('disabled'))continue;"
+        "var href=link.getAttribute('href')||'';if(!href)continue;"
+        "var media=link.getAttribute('media')||'';"
+        "out.push(String(href).replace(/[\\x1e\\x1f]/g,'')+'\\x1f'+String(media).replace(/[\\x1e\\x1f]/g,''));}"
+        "return out.join('\\x1e');})()";
+    JSValue value = JS_Eval(engine->context, source, strlen(source),
+                            "distill-stylesheets.js", JS_EVAL_TYPE_GLOBAL);
+    if (JS_IsException(value)) {
+        JS_FreeValue(engine->context, JS_GetException(engine->context));
+        return false;
+    }
+    char *list = js_string(engine->context, value);
+    JS_FreeValue(engine->context, value);
+    int loaded = 0;
+    for (char *cursor = list; cursor && *cursor && loaded < 16; ) {
+        char *record = strchr(cursor, '\x1e');
+        if (record) *record = '\0';
+        char *separator = strchr(cursor, '\x1f');
+        char *href = separator ? d_strndup(cursor, (size_t)(separator - cursor)) : d_strdup(cursor);
+        char *media = separator ? d_strdup(separator + 1) : d_strdup("");
+        cursor = record ? record + 1 : NULL;
+        const char *base = engine->base_url && *engine->base_url ? engine->base_url : engine->source_url;
+        char *url = resolve_url(base, href);
+        free(href);
+        if (!url || (!is_http_url(url) && !d_starts(url, "file://"))) {
+            free(url);
+            free(media);
+            continue;
+        }
+        DBuffer css;
+        long status = 0;
+        char *effective = NULL;
+        bool ok = fetch_sync(engine, url, &css, &status, &effective);
+        free(effective);
+        free(url);
+        if (!ok || status < 200 || status >= 300 || !css.length) {
+            dbuf_free(&css);
+            free(media);
+            continue;
+        }
+        if (css.length > 512 * 1024) css.length = 512 * 1024;
+        DBuffer wrapped;
+        dbuf_init(&wrapped);
+        if (media && *media && !d_ieq(media, "all")) {
+            dbuf_puts(&wrapped, "@media ");
+            dbuf_puts(&wrapped, media);
+            dbuf_puts(&wrapped, "{");
+            dbuf_append(&wrapped, css.data ? css.data : "", css.length);
+            dbuf_puts(&wrapped, "}");
+        } else {
+            dbuf_append(&wrapped, css.data ? css.data : "", css.length);
+        }
+        dbuf_free(&css);
+        free(media);
+        JS_SetPropertyStr(engine->context, engine->global, "__distillLoadedCss",
+                          js_strn(engine->context, wrapped.data ? wrapped.data : "", wrapped.length));
+        dbuf_free(&wrapped);
+        const char *inject =
+            "(function(){var css=globalThis.__distillLoadedCss||'';if(!css)return;"
+            "var style=document.createElement('style');style.setAttribute('data-distill-external','');"
+            "style.textContent=css;var head=document.head||document.documentElement||document;"
+            "if(head)head.appendChild(style);})()";
+        JSValue injected = JS_Eval(engine->context, inject, strlen(inject),
+                                   "distill-external-css.js", JS_EVAL_TYPE_GLOBAL);
+        if (JS_IsException(injected))
+            JS_FreeValue(engine->context, JS_GetException(engine->context));
+        else
+            JS_FreeValue(engine->context, injected);
+        JS_SetPropertyStr(engine->context, engine->global, "__distillLoadedCss", JS_UNDEFINED);
+        ++loaded;
+    }
+    free(list);
+    return true;
+}
+
 static const char *audio_format_name(const unsigned char *data, size_t length)
 {
     if (!data || length < 12) return "";
@@ -6444,6 +6547,11 @@ static int run_page(const DEngineRequest *request)
     if (d_measure_enabled()) run_stats.rss_runtime_kib = d_measure_peak_rss_kib();
     phase_started = clock_ms();
     set_document_base(&engine);
+    if (!engine.challenge) {
+        engine.in_script_phase = true;
+        load_external_stylesheets(&engine);
+        engine.in_script_phase = false;
+    }
     bool needs_extraction = viewer_path || render_path || template_path || markdown_path ||
                             cells_path || extract;
     char *initial_json = NULL;

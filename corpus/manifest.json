@@ -1903,6 +1903,19 @@
       "assertions": [
         {"stage": "dom", "selector": "#out", "expect": "STORAGE-FIRST"}
       ]
+    },
+    {
+      "id": "67-external-styles",
+      "path": "67-external-styles.html",
+      "gate": true,
+      "plan_section": "Browser API compatibility",
+      "exercises": ["external-stylesheet", "getComputedStyle", "hidden-descendant-geometry", "responsive-css"],
+      "why": "External stylesheets are fetched before scripts and injected as style rules, so visibility, geometry and responsive media rules apply to the page and its extraction.",
+      "assertions": [
+        {"stage": "dom", "selector": "#external-style", "expect": "EXTERNAL-STYLE-OK"},
+        {"stage": "dom", "selector": "#external-child-probe", "expect": "EXTERNAL-MEDIA-OK"},
+        {"stage": "extract", "expect_absent": ["EXTERNAL-CSS-LEAK", "QUIET-EXTERNAL-LEAK"]}
+      ]
     }
   ],
   "live": [

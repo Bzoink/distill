@@ -1,0 +1,4 @@
+#external-hidden { display: none; }
+.external-quiet { visibility: hidden; }
+#external-styled { width: 211px; height: 77px; }
+@media (max-width: 500px) { #external-responsive { display: none; } }
