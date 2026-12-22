@@ -284,6 +284,12 @@ def run(binary, base, defect=None):
     s = r.state(0)
     check(s.get("url", "").endswith("/09-article.html") and s.get("title") == "A careful reader",
           "location.href performs a real navigation", s)
+    block_env = dict(env, DISTILL_WINDOW_OPEN_POLICY="block")
+    r = Run(binary, f"{base}/69-nav-open.html", ["wait", "sleep 200", "STATE", "quit"], block_env, scratch)
+    s = r.state(0)
+    check(s.get("title") == "Popup navigation" and "Popup blocked" in (s.get("status") or ""),
+          "blocking window.open reports the popup without navigating", s)
+
     r = fb(f"{base}/09-article.html", ["wait", "send o", f"send {base}/69-history-back.html\\r",
                                        "wait", "STATE", "quit"])
     s = r.state(0)

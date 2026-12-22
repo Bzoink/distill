@@ -331,15 +331,17 @@ These are not required to close the original plan, but are useful next steps.
 
 ### Navigation and documents
 
-7. **Cross-origin iframe policy**
-   - Same-origin frames are merged into extraction and cross-origin frames are
-     skipped. Define a bounded policy for sandboxed or external frames, or at
-     least surface their URLs as external references.
+7. **Implemented: Cross-origin iframe policy**
+   - Same-origin frames are merged into extraction with depth, count and size
+     limits. Sandboxed and cross-origin frames are never fetched or merged;
+     HTTP(S) frame URLs are surfaced as external-reference links with their
+     title and URL.
 
-8. **`window.open` policy**
-   - Currently opens in the same window and returns `null`.
-   - A configurable policy could use the system browser, block with a clear
-     message, or provide a minimal popup/window abstraction.
+8. **Implemented: `window.open` policy**
+   - `--window-open-policy` (or `DISTILL_WINDOW_OPEN_POLICY`) selects
+     `same-window` (default), `external` (system handler), or `block`.
+   - Blocked popups and external hand-offs keep the current page; TUI,
+     framebuffer and GTK shells report the outcome or open the external URL.
 
 ### Robustness and shell polish
 
@@ -360,6 +362,6 @@ These are not required to close the original plan, but are useful next steps.
 
 ### Recommended next order
 
-1. Cross-origin iframe policy and `window.open` policy.
+1. HTTP authentication beyond main documents.
 2. Full stacking-context trees and advanced font features.
-3. HTTP authentication beyond main documents.
+3. Cookie/profile UX and additional automated coverage.

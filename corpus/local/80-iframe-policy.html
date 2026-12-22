@@ -1,0 +1,12 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Iframe policy</title>
+<main>
+  <h1>Frames the article may merge</h1>
+  <p id="content">IFRAME-POLICY-MAIN</p>
+  <p>Same-origin frames are merged, while sandboxed and cross-origin frames
+  become external references without being fetched or executed.</p>
+  <iframe src="/iframe-child.html" title="Merged frame"></iframe>
+  <iframe src="/iframe-script.html" sandbox title="Sandboxed frame"></iframe>
+  <iframe src="https://cross-origin.invalid/secret.html" title="External frame"></iframe>
+</main>

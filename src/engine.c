@@ -194,6 +194,7 @@ struct Engine {
     int navigation_history_steps;
     const char *auth_user;
     const char *auth_password;
+    const char *window_open_policy;
     size_t request_data_length;
     char *www_authenticate;
     uint64_t started;
@@ -873,6 +874,15 @@ static JSValue navigate_callback(JSContext *ctx, JSValueConst this_val,
         free(kind);
         free(url);
         return JS_UNDEFINED;
+    }
+    if (d_eq(kind, "open")) {
+        if (engine->window_open_policy && d_ieq(engine->window_open_policy, "external")) {
+            free(kind);
+            kind = d_strdup("external");
+        } else if (engine->window_open_policy && d_ieq(engine->window_open_policy, "block")) {
+            free(kind);
+            kind = d_strdup("block");
+        }
     }
     free(engine->navigation_url);
     free(engine->navigation_kind);
@@ -7194,7 +7204,9 @@ static void iframe_helpers(Engine *engine)
         "    try { url = __resolveURL(src, location.href); } catch (e) { continue; }"
         "    const id = 'd' + (next++);"
         "    try { node.setAttribute('data-distill-iframe-id', id); } catch (e) {}"
-        "    out.push({id: id, url: String(url)});"
+        "    out.push({id: id, url: String(url),"
+        "      sandbox: !!(node.hasAttribute && node.hasAttribute('sandbox')),"
+        "      title: String((node.getAttribute && node.getAttribute('title')) || '')});"
         "  }"
         "  return out;"
         "};"
@@ -7206,6 +7218,23 @@ static void iframe_helpers(Engine *engine)
         "    box.className = 'distill-iframe-content';"
         "    box.setAttribute('data-distill-iframe-src', '');"
         "    box.innerHTML = html;"
+        "    if (node.parentNode) node.parentNode.insertBefore(box, node.nextSibling);"
+        "    else if (document.body) document.body.appendChild(box);"
+        "    node.setAttribute('data-distill-iframe-done', '1');"
+        "    return true;"
+        "  } catch (e) { return false; }"
+        "};"
+        "globalThis.__distillIframeExternal = function(id, url, title) {"
+        "  const node = document.querySelector('iframe[data-distill-iframe-id=\"' + id + '\"]');"
+        "  if (!node) return false;"
+        "  try {"
+        "    const box = document.createElement('div');"
+        "    box.className = 'distill-iframe-external';"
+        "    box.setAttribute('data-distill-iframe-external', String(url));"
+        "    const link = document.createElement('a');"
+        "    link.setAttribute('href', String(url));"
+        "    link.textContent = 'External frame: ' + (title ? String(title) + ' - ' : '') + String(url);"
+        "    box.appendChild(link);"
         "    if (node.parentNode) node.parentNode.insertBefore(box, node.nextSibling);"
         "    else if (document.body) document.body.appendChild(box);"
         "    node.setAttribute('data-distill-iframe-done', '1');"
@@ -7236,6 +7265,20 @@ static void iframe_call(Engine *engine, const char *name, const char *id, const 
     JS_FreeValue(engine->context, fn);
 }
 
+static void iframe_call_external(Engine *engine, const char *id, const char *url,
+                                 const char *title)
+{
+    JSValue fn = JS_GetPropertyStr(engine->context, engine->global, "__distillIframeExternal");
+    if (!JS_IsFunction(engine->context, fn)) { JS_FreeValue(engine->context, fn); return; }
+    JSValue args[3] = {js_str(engine->context, id), js_str(engine->context, url),
+                       js_str(engine->context, title ? title : "")};
+    JSValue result = JS_Call(engine->context, fn, JS_UNDEFINED, 3, args);
+    if (JS_IsException(result)) note_exception(engine, "__distillIframeExternal");
+    JS_FreeValue(engine->context, result);
+    for (int i = 0; i < 3; ++i) JS_FreeValue(engine->context, args[i]);
+    JS_FreeValue(engine->context, fn);
+}
+
 static void merge_same_origin_iframes(Engine *engine)
 {
     if (!engine || !engine->context || !engine->source_url) return;
@@ -7259,14 +7302,27 @@ static void merge_same_origin_iframes(Engine *engine)
             JSValue item = JS_GetPropertyUint32(engine->context, found, (uint32_t)i);
             JSValue id_value = JS_GetPropertyStr(engine->context, item, "id");
             JSValue url_value = JS_GetPropertyStr(engine->context, item, "url");
+            JSValue title_value = JS_GetPropertyStr(engine->context, item, "title");
+            JSValue sandbox_value = JS_GetPropertyStr(engine->context, item, "sandbox");
             char *id = js_string(engine->context, id_value);
             char *url = js_string(engine->context, url_value);
+            char *title = js_string(engine->context, title_value);
+            bool sandbox = JS_ToBool(engine->context, sandbox_value) > 0;
             JS_FreeValue(engine->context, id_value);
             JS_FreeValue(engine->context, url_value);
+            JS_FreeValue(engine->context, title_value);
+            JS_FreeValue(engine->context, sandbox_value);
             JS_FreeValue(engine->context, item);
-            if (!*id || !*url || !same_origin_url(url, engine->source_url)) {
+            if (!*id || !*url) {
                 if (*id) iframe_call(engine, "__distillIframeDone", id, NULL);
-                free(id); free(url);
+                free(id); free(url); free(title);
+                continue;
+            }
+            bool same_origin = same_origin_url(url, engine->source_url);
+            if (sandbox || !same_origin) {
+                if (is_http_url(url)) iframe_call_external(engine, id, url, title);
+                else iframe_call(engine, "__distillIframeDone", id, NULL);
+                free(id); free(url); free(title);
                 continue;
             }
             DBuffer body;
@@ -7276,8 +7332,19 @@ static void merge_same_origin_iframes(Engine *engine)
             bool ok = fetch_sync_request(engine, url, &body, &status, &effective,
                                          NULL, NULL, NULL, NULL, NULL, NULL);
             bool same = !effective || !*effective || same_origin_url(effective, engine->source_url);
+            char *external_url = !same && effective && *effective ? d_strdup(effective) : NULL;
             free(effective);
-            if (ok && same && status >= 200 && status < 400 &&
+            if (!same) {
+                if (external_url && is_http_url(external_url))
+                    iframe_call_external(engine, id, external_url, title);
+                else
+                    iframe_call(engine, "__distillIframeDone", id, NULL);
+                free(external_url);
+                dbuf_free(&body);
+                free(id); free(url); free(title);
+                continue;
+            }
+            if (ok && status >= 200 && status < 400 &&
                 body.length <= DISTILL_IFRAME_BYTES &&
                 total + body.length <= DISTILL_IFRAME_TOTAL_BYTES) {
                 size_t fragment_length = 0;
@@ -7311,6 +7378,7 @@ static void merge_same_origin_iframes(Engine *engine)
             dbuf_free(&body);
             free(id);
             free(url);
+            free(title);
         }
         JS_FreeValue(engine->context, found);
         if (!any) break;
@@ -7542,6 +7610,7 @@ static int run_page(const DEngineRequest *request)
     engine.storage_file = request->storage_file;
     engine.auth_user = request->auth_user;
     engine.auth_password = request->auth_password;
+    engine.window_open_policy = request->window_open_policy;
     engine.request_data_length = request->request_data_length;
     engine.progress = progress;
     engine.memory_limit = memory_mb * 1024u * 1024u;

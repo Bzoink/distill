@@ -766,6 +766,8 @@ static void restore_after_action(void)
     scroll_to(restore_action_scroll);
 }
 
+static void open_external(const char *uri);
+
 static void nav_service(void)
 {
     if (!fb.nav.active) return;
@@ -812,6 +814,23 @@ static void nav_service(void)
     if (outcome == D_NAV_NAVIGATE) {
         char *next = d_strdup(d_nav_navigation_url(&fb.nav));
         DNavKind kind = d_nav_navigation_kind(&fb.nav);
+        DNavNavigationPolicy policy = d_nav_navigation_policy(&fb.nav);
+        if (policy == D_NAV_POLICY_BLOCK) {
+            char *message = d_cat2("Popup blocked: ", next ? next : "window.open");
+            free(next);
+            nav_service();
+            set_status("%s", message);
+            free(message);
+            return;
+        }
+        if (policy == D_NAV_POLICY_EXTERNAL) {
+            bool allowed = next && d_external_uri_allowed(next);
+            nav_service();
+            if (allowed) open_external(next);
+            else set_status("Popup blocked: not an address that can be opened externally");
+            free(next);
+            return;
+        }
         d_nav_cancel(&fb.nav);
         restore_action_view = false;
         if (next && d_page_uri_allowed(next))

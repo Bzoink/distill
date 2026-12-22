@@ -2025,6 +2025,22 @@
       ]
     },
     {
+      "id": "80-iframe-policy",
+      "path": "80-iframe-policy.html",
+      "gate": true,
+      "plan_section": "Navigation and documents",
+      "exercises": ["same-origin-iframe", "sandboxed-iframe", "cross-origin-iframe"],
+      "why": "Same-origin frames are merged, but sandboxed frames are never fetched or merged, and cross-origin frames become external references instead of silently disappearing or leaking content.",
+      "assertions": [
+        {"stage": "dom", "selector": "#content", "expect": "IFRAME-POLICY-MAIN"},
+        {"stage": "extract", "path": "readability.textContent", "expect": "IFRAME-CHILD-TEXT"},
+        {"stage": "extract", "path": "readability.textContent", "expect_absent": ["IFRAME-SCRIPT-TEXT", "CROSS-ORIGIN-SECRET"]},
+        {"stage": "extract", "path": "readability.textContent", "expect": "External frame: Sandboxed frame"},
+        {"stage": "extract", "path": "readability.textContent", "expect": "External frame: External frame"},
+        {"stage": "extract", "path": "readability.textContent", "expect": "https://cross-origin.invalid/secret.html"}
+      ]
+    },
+    {
       "id": "78-css-inline-import",
       "path": "78-css-inline-import.html",
       "gate": true,

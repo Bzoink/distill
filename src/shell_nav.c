@@ -282,6 +282,9 @@ static void consume_lines(DShellNav *nav)
                 *space = '\0';
                 nav->navigation_kind = (d_eq(kind, "replace") || d_eq(kind, "reload"))
                                            ? D_NAV_RELOAD : D_NAV_NEW;
+                nav->navigation_policy = d_eq(kind, "external") ? D_NAV_POLICY_EXTERNAL :
+                                         d_eq(kind, "block") ? D_NAV_POLICY_BLOCK :
+                                         D_NAV_POLICY_SAME;
                 free(nav->navigation_url);
                 nav->navigation_url = d_strdup(space + 1);
                 nav->navigation_pending = true;
@@ -417,6 +420,11 @@ const char *d_nav_navigation_url(const DShellNav *nav)
 DNavKind d_nav_navigation_kind(const DShellNav *nav)
 {
     return nav ? nav->navigation_kind : D_NAV_NEW;
+}
+
+DNavNavigationPolicy d_nav_navigation_policy(const DShellNav *nav)
+{
+    return nav ? nav->navigation_policy : D_NAV_POLICY_SAME;
 }
 
 const char *d_nav_auth_host(const DShellNav *nav)

@@ -182,6 +182,7 @@ int d_engine_args_parse(DEngineArgs *args, int argc, const char *const *argv, ch
         else if (d_eq(t[i], "--auth-user") && more) r->auth_user = t[++i];
         else if (d_eq(t[i], "--auth-password") && more) auth_password = t[++i];
         else if (d_eq(t[i], "--auth-password-file") && more) auth_password_file = t[++i];
+        else if (d_eq(t[i], "--window-open-policy") && more) r->window_open_policy = t[++i];
         else if (d_eq(t[i], "--action") && more) r->action_kind = t[++i];
         else if (d_eq(t[i], "--node-id") && more) r->action_node = strtol(t[++i], NULL, 10);
         else if (d_eq(t[i], "--search-auth-header") && more) r->search_auth_header = t[++i];
@@ -203,6 +204,17 @@ int d_engine_args_parse(DEngineArgs *args, int argc, const char *const *argv, ch
     }
     free(tokens.items);
     if (args->help || args->version) return 0;
+    if (!r->window_open_policy || !*r->window_open_policy) {
+        const char *environment = getenv("DISTILL_WINDOW_OPEN_POLICY");
+        if (environment && *environment) r->window_open_policy = environment;
+    }
+    if (r->window_open_policy && *r->window_open_policy &&
+        !d_ieq(r->window_open_policy, "same-window") &&
+        !d_ieq(r->window_open_policy, "external") &&
+        !d_ieq(r->window_open_policy, "block")) {
+        *error = d_strdup("--window-open-policy must be same-window, external or block");
+        return 2;
+    }
     if (request_data && request_data_file) {
         *error = d_strdup("use --request-data or --request-data-file, not both");
         return 2;
@@ -283,7 +295,7 @@ void d_engine_args_free(DEngineArgs *args)
 
 void d_engine_args_usage(FILE *out, const char *program)
 {
-    fprintf(out, "usage: %s --url URL [--dump-dom|--extract|--render FILE|--template FILE|--browse-template FILE|--markdown FILE|--dump-cells FILE|--viewer FILE|--fetch-media FILE] [--browse] [--media-index N] [--save-media FILE] [--width N] [--height N|0] [--font-dir DIR] [--theme warm|night|paper] [--zoom PERCENT] [--native-forms] [--progress] [--https-optional] [--request-method GET|POST] [--request-data DATA|--request-data-file FILE|-] [--request-content-type TYPE] [--auth-user USER] [--auth-password-file FILE] [--session-file FILE] [--storage-file FILE] [--script-cap-ms N] [--memory-limit-mb N] [--max-scripts N] [--max-fetches N] [--js-stack-kib N] [--request FILE|-] [--version]\n", program);
+    fprintf(out, "usage: %s --url URL [--dump-dom|--extract|--render FILE|--template FILE|--browse-template FILE|--markdown FILE|--dump-cells FILE|--viewer FILE|--fetch-media FILE] [--browse] [--media-index N] [--save-media FILE] [--width N] [--height N|0] [--font-dir DIR] [--theme warm|night|paper] [--zoom PERCENT] [--native-forms] [--progress] [--https-optional] [--request-method GET|POST] [--request-data DATA|--request-data-file FILE|-] [--request-content-type TYPE] [--auth-user USER] [--auth-password-file FILE] [--window-open-policy same-window|external|block] [--session-file FILE] [--storage-file FILE] [--script-cap-ms N] [--memory-limit-mb N] [--max-scripts N] [--max-fetches N] [--js-stack-kib N] [--request FILE|-] [--version]\n", program);
     fprintf(out, "  --request FILE        read the options from FILE, or stdin when FILE is \"-\": one per\n"
         "                        line, the name without its dashes and then its value, so a\n"
         "                        request never has to go on the command line.\n");
@@ -318,6 +330,9 @@ void d_engine_args_usage(FILE *out, const char *program)
     fprintf(out, "                        application/x-www-form-urlencoded, text/plain or a\n");
     fprintf(out, "                        multipart/form-data value with its boundary.\n");
     fprintf(out, "  --auth-user USER      HTTP Basic/Digest username. Pair with\n");
+    fprintf(out, "  --window-open-policy POLICY  window.open handling: same-window (default),\n"
+        "                        external (system handler), or block. Also read from\n"
+        "                        DISTILL_WINDOW_OPEN_POLICY.\n");
     fprintf(out, "  --auth-password-file FILE  a private file holding the password, so the\n");
     fprintf(out, "                        secret never appears in argv or diagnostics.\n");
     fprintf(out, "Exit status: 0 content, 2 failure, 3 render failure, 4 a bot challenge,\n"

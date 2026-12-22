@@ -220,6 +220,7 @@ typedef struct {
     char *error;
     char *navigate_url;
     bool navigate_replace;
+    DNavNavigationPolicy navigate_policy;
     char *auth_url;
     char *auth_host;
     char *auth_challenge;
@@ -1072,6 +1073,14 @@ static void load_worker(GTask *task, gpointer source_object, gpointer task_data,
             d_poll(items, count, 100);
             outcome = d_nav_service(nav);
             load_progress_set(request->progress, nav->percent, nav->phase);
+            if (outcome == D_NAV_NAVIGATE &&
+                d_nav_navigation_policy(nav) != D_NAV_POLICY_SAME) {
+                g_free(result->navigate_url);
+                result->navigate_url = g_strdup(d_nav_navigation_url(nav));
+                result->navigate_replace = d_nav_navigation_kind(nav) == D_NAV_RELOAD;
+                result->navigate_policy = d_nav_navigation_policy(nav);
+                outcome = D_NAV_RUNNING;
+            }
             if (outcome != D_NAV_RUNNING) break;
         }
         if (g_cancellable_is_cancelled(cancellable)) {
@@ -1082,6 +1091,7 @@ static void load_worker(GTask *task, gpointer source_object, gpointer task_data,
             result->ok = true;
             result->navigate_url = g_strdup(d_nav_navigation_url(nav));
             result->navigate_replace = d_nav_navigation_kind(nav) == D_NAV_RELOAD;
+            result->navigate_policy = d_nav_navigation_policy(nav);
             d_nav_cancel(nav);
             g_free(nav);
         } else if (outcome == D_NAV_HISTORY) {
@@ -3104,6 +3114,20 @@ static gboolean session_tick(gpointer opaque)
     if (outcome == D_NAV_NAVIGATE) {
         char *next = g_strdup(d_nav_navigation_url(app->session));
         bool replace = d_nav_navigation_kind(app->session) == D_NAV_RELOAD;
+        DNavNavigationPolicy policy = d_nav_navigation_policy(app->session);
+        if (policy == D_NAV_POLICY_BLOCK) {
+            char *message = g_strdup_printf("Popup blocked: %s", next ? next : "window.open");
+            set_status(app, message);
+            g_free(message);
+            g_free(next);
+            return G_SOURCE_CONTINUE;
+        }
+        if (policy == D_NAV_POLICY_EXTERNAL) {
+            if (next && external_uri_allowed(next)) open_external(app, next);
+            else set_status(app, "Popup blocked: not an address that can be opened externally");
+            g_free(next);
+            return G_SOURCE_CONTINUE;
+        }
         app->session_source = 0;
         app_end_session(app);
         if (next && page_uri_allowed(next))
@@ -3220,14 +3244,29 @@ static void load_done(GObject *source_object, GAsyncResult *result, gpointer opa
     if (loaded->navigate_url) {
         char *next = g_strdup(loaded->navigate_url);
         bool replace = loaded->navigate_replace;
-        free_load_result(loaded);
-        if (page_uri_allowed(next))
-            app_navigate(app, next, NULL, NULL, NULL, replace, false);
-        else
-            set_status(app, "Blocked navigation: not an address a page can be loaded from");
+        DNavNavigationPolicy policy = loaded->navigate_policy;
+        if (policy == D_NAV_POLICY_SAME) {
+            free_load_result(loaded);
+            if (page_uri_allowed(next))
+                app_navigate(app, next, NULL, NULL, NULL, replace, false);
+            else
+                set_status(app, "Blocked navigation: not an address a page can be loaded from");
+            g_free(next);
+            app_unref(app);
+            return;
+        }
+        if (policy == D_NAV_POLICY_BLOCK) {
+            char *message = g_strdup_printf("Popup blocked: %s", next ? next : "window.open");
+            set_status(app, message);
+            g_free(message);
+        } else if (next && external_uri_allowed(next)) {
+            open_external(app, next);
+        } else {
+            set_status(app, "Popup blocked: not an address that can be opened externally");
+        }
         g_free(next);
-        app_unref(app);
-        return;
+        g_free(loaded->navigate_url);
+        loaded->navigate_url = NULL;
     }
     if (loaded->auth_url) {
         char *url = g_strdup(loaded->auth_url);

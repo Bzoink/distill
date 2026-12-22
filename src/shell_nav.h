@@ -17,6 +17,7 @@
 #include "dproc.h"
 
 typedef enum { D_NAV_NEW, D_NAV_RELOAD } DNavKind;
+typedef enum { D_NAV_POLICY_SAME, D_NAV_POLICY_EXTERNAL, D_NAV_POLICY_BLOCK } DNavNavigationPolicy;
 
 typedef struct {
     const char *engine;        /* the engine binary */
@@ -61,6 +62,7 @@ typedef struct {
     char *location;            /* where the engine says the page came from */
     char *navigation_url;      /* page-requested navigation, if any */
     DNavKind navigation_kind;
+    DNavNavigationPolicy navigation_policy;
     bool navigation_pending;
     char *auth_host;
     char *auth_challenge;
@@ -105,6 +107,7 @@ DNavOutcome d_nav_service(DShellNav *nav);
 const char *d_nav_final_url(const DShellNav *nav);
 const char *d_nav_navigation_url(const DShellNav *nav);
 DNavKind d_nav_navigation_kind(const DShellNav *nav);
+DNavNavigationPolicy d_nav_navigation_policy(const DShellNav *nav);
 const char *d_nav_auth_host(const DShellNav *nav);
 const char *d_nav_auth_challenge(const DShellNav *nav);
 long d_nav_peak_rss_kib(const DShellNav *nav);

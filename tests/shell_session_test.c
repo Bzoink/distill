@@ -201,6 +201,28 @@ int main(int argc, char **argv)
     assert(strstr(d_nav_navigation_url(&reloading), "69-nav-reload.html") != NULL);
     d_nav_cleanup(&reloading);
 
+    /* window.open follows the configured policy: block and external report
+       the request to the shell without replacing the current page. */
+    snprintf(url, sizeof url, "file://%s", DISTILL_SESSION_OPEN_FIXTURE);
+    assert(d_proc_set_environment("DISTILL_WINDOW_OPEN_POLICY", "block"));
+    DShellNav blocked = {0};
+    assert(d_nav_start(&blocked, &options, url, NULL, NULL, false, D_NAV_NEW, &error));
+    assert(error == NULL);
+    assert(wait_outcome(&blocked) == D_NAV_NAVIGATE);
+    assert(d_nav_navigation_policy(&blocked) == D_NAV_POLICY_BLOCK);
+    assert(strstr(d_nav_navigation_url(&blocked), "09-article.html") != NULL);
+    d_nav_cleanup(&blocked);
+
+    assert(d_proc_set_environment("DISTILL_WINDOW_OPEN_POLICY", "external"));
+    DShellNav external = {0};
+    assert(d_nav_start(&external, &options, url, NULL, NULL, false, D_NAV_NEW, &error));
+    assert(error == NULL);
+    assert(wait_outcome(&external) == D_NAV_NAVIGATE);
+    assert(d_nav_navigation_policy(&external) == D_NAV_POLICY_EXTERNAL);
+    assert(strstr(d_nav_navigation_url(&external), "09-article.html") != NULL);
+    d_nav_cleanup(&external);
+    d_proc_set_environment("DISTILL_WINDOW_OPEN_POLICY", "");
+
     /* history.back() past this document's in-page entries asks the shell to
        move in its document history. */
     snprintf(url, sizeof url, "file://%s", DISTILL_SESSION_HISTORY_FIXTURE);

@@ -50,6 +50,7 @@ typedef struct {
     const char *request_content_type;
     const char *auth_user;
     const char *auth_password;
+    const char *window_open_policy; /* same-window (default), external or block */
     const char *session_file;
     const char *storage_file;       /* persistent localStorage, JSON; NULL in memory only */
     const char *action_kind;        /* one-shot action replay: click, input, ... */

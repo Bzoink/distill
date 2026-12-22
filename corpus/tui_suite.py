@@ -399,6 +399,17 @@ def run(binary, base):
         finally:
             t.close()
 
+    # window.open can be blocked by policy without replacing the page.
+    t = term(f"{base}/69-nav-open.html", env={"DISTILL_WINDOW_OPEN_POLICY": "block"})
+    try:
+        check(t.wait_for("Popup blocked"),
+              "blocking window.open reports the popup without navigating", t.text()[:300])
+        check("A careful reader" not in t.text(),
+              "a blocked popup leaves the current page in place", t.text()[:300])
+        t.quit()
+    finally:
+        t.close()
+
     # Cross-document history: a page calling history.back() reaches the
     # previous page in the shell's history.
     t = term(f"{base}/09-article.html")
