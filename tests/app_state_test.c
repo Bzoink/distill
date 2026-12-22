@@ -14,8 +14,10 @@ int main(void)
     DAppHistory history;
     d_app_history_init(&history);
     assert(!d_app_history_can_back(&history));
-    assert(d_app_history_push(&history, "https://one.test", "one.html", "warm", 100, dispose));
-    assert(d_app_history_push(&history, "https://two.test", "two.html", "night", 150, dispose));
+    assert(d_app_history_push(&history, "https://one.test", "one.html", "one-browse.html",
+                              "warm", 100, false, dispose));
+    assert(d_app_history_push(&history, "https://two.test", "two.html", "two-browse.html",
+                              "night", 150, true, dispose));
     assert(d_app_history_can_back(&history));
     assert(!d_app_history_can_forward(&history));
     assert(d_app_history_back(&history));
@@ -25,11 +27,19 @@ int main(void)
     /* The zoom a page was laid out at travels with it, so going back does not
        claim the old template was rendered at the current size. */
     assert(d_app_history_current(&history)->zoom == 150);
+    assert(d_app_history_current(&history)->browse);
+    assert(strcmp(d_app_page_template_path(d_app_history_current(&history)),
+                  "two-browse.html") == 0);
+    assert(d_app_history_set_browse(&history, false));
+    assert(strcmp(d_app_page_template_path(d_app_history_current(&history)),
+                  "two.html") == 0);
     assert(d_app_history_back(&history));
-    assert(d_app_history_push(&history, "https://three.test", "three.html", "paper", 100, dispose));
+    assert(d_app_history_push(&history, "https://three.test", "three.html", "three-browse.html",
+                              "paper", 100, false, dispose));
     assert(!d_app_history_can_forward(&history));
     assert(strcmp(d_app_history_current(&history)->url, "https://three.test") == 0);
-    assert(d_app_history_replace_current(&history, "https://four.test", "four.html", "warm", 125, dispose));
+    assert(d_app_history_replace_current(&history, "https://four.test", "four.html", "four-browse.html",
+                                         "warm", 125, false, dispose));
     assert(strcmp(d_app_history_current(&history)->url, "https://four.test") == 0);
     assert(d_app_history_current(&history)->zoom == 125);
     d_app_history_clear(&history, dispose);

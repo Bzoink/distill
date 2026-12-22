@@ -551,6 +551,42 @@ static bool show_page_file(const char *url, const char *template_path)
 static void dispose_history_page(DAppPage *page)
 {
     if (page->template_path) d_fs_remove(page->template_path);
+    if (page->browse_template_path) d_fs_remove(page->browse_template_path);
+}
+
+static bool show_history_page(const DAppPage *page)
+{
+    return page && show_page_file(page->url, d_app_page_template_path(page));
+}
+
+static void toggle_mode(void)
+{
+    const DAppPage *page = d_app_history_current(&tui.history);
+    if (!page) return;
+    if (!page->browse_template_path || !*page->browse_template_path) {
+        set_status("This page has no Browse view");
+        return;
+    }
+    int scroll = tui.page.scroll;
+    bool had_focus = tui.page.focus >= 0 && (size_t)tui.page.focus < tui.page.focus_count;
+    Focus kept = had_focus ? tui.page.focusables[tui.page.focus] : (Focus){0};
+    bool next = !page->browse;
+    if (!d_app_history_set_browse(&tui.history, next)) return;
+    page = d_app_history_current(&tui.history);
+    if (show_history_page(page)) {
+        if (had_focus)
+            for (size_t i = 0; i < tui.page.focus_count; ++i)
+                if (tui.page.focusables[i].kind == kept.kind &&
+                    tui.page.focusables[i].index == kept.index) {
+                    tui.page.focus = (int)i;
+                    break;
+                }
+        tui.page.scroll = scroll;
+        clamp_scroll();
+        set_status(next ? "Browse mode" : "Reader mode");
+    } else {
+        set_status("The reader page could not be read");
+    }
 }
 
 static void nav_cancel(void)
@@ -591,12 +627,15 @@ static void nav_service(void)
     if (outcome == D_NAV_LOADED || outcome == D_NAV_CHALLENGE) {
         char *url = d_strdup(d_nav_final_url(&tui.nav));
         char *template_path = d_nav_take_template(&tui.nav);
+        char *browse_template_path = d_nav_take_browse_template(&tui.nav);
+        const DAppPage *previous = d_app_history_current(&tui.history);
+        bool browse = tui.nav.kind == D_NAV_RELOAD && previous && previous->browse;
         bool ok = tui.nav.kind == D_NAV_RELOAD
-            ? d_app_history_replace_current(&tui.history, url, template_path, tui.theme, tui.zoom,
-                                            dispose_history_page)
-            : d_app_history_push(&tui.history, url, template_path, tui.theme, tui.zoom,
-                                 dispose_history_page);
-        if (ok && show_page_file(url, template_path)) {
+            ? d_app_history_replace_current(&tui.history, url, template_path, browse_template_path,
+                                            tui.theme, tui.zoom, browse, dispose_history_page)
+            : d_app_history_push(&tui.history, url, template_path, browse_template_path,
+                                 tui.theme, tui.zoom, false, dispose_history_page);
+        if (ok && show_history_page(d_app_history_current(&tui.history))) {
             if (outcome == D_NAV_CHALLENGE)
                 set_status("This site answered with a bot challenge; Distill shows what it sent and does not solve those");
             else
@@ -605,6 +644,7 @@ static void nav_service(void)
             set_status("The reader page could not be read");
         }
         free(template_path);
+        free(browse_template_path);
         free(url);
     } else {
         char *why = d_nav_failure(&tui.nav);
@@ -618,7 +658,7 @@ static void show_history_current(void)
 {
     const DAppPage *page = d_app_history_current(&tui.history);
     if (!page) return;
-    if (show_page_file(page->url, page->template_path)) set_status("%s", page->url);
+    if (show_history_page(page)) set_status("%s", page->url);
 }
 
 /* ---- things the page asks the shell to do -------------------------------- */
@@ -1457,7 +1497,8 @@ static const HelpGroup help_groups[] = {
                  {"g Home", "top"},
                  {"G End", "bottom"},
                  {"Alt-1\xe2\x80\xa6" "9", "jump to a section"},
-                 {"< > \xe2\x86\x90 \xe2\x86\x92", "scroll a wide table"}}},
+                 {"< > \xe2\x86\x90 \xe2\x86\x92", "scroll a wide table"},
+                 {"m", "Reader / Browse"}}},
     {"Links and fields", {{"Tab", "next link or field"},
                           {"S-Tab", "previous one"},
                           {"Enter", "follow, press, edit"},
@@ -1956,6 +1997,7 @@ static void page_key(const struct tb_event *event)
         break;
     }
     case 'e': search_engine_next(); break;
+    case 'm': toggle_mode(); break;
     case '?': tui.help = true; tui.help_scroll = 0; break;
     case 'q': tui.quit = true; break;
     default: break;

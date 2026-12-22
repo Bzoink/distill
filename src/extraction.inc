@@ -1821,6 +1821,16 @@ typedef struct {
 } BlockInlineRun;
 
 typedef struct {
+    DBuffer *out;
+    bool first;
+    const NodeVec *forms;
+    const NodeVec *tables;
+    const NodeVec *links;
+    const ImageReferences *images;
+    bool article_only_media;
+} SequenceBuild;
+
+typedef struct {
     Engine *engine;
     lxb_dom_node_t *root;
     ImageReferences *images;
@@ -1831,6 +1841,8 @@ typedef struct {
     bool include_main_flag;
     bool images_only;
     size_t chars;
+    SequenceBuild *sequence;
+    size_t block_index;
 } BlockWalk;
 
 static bool block_skip_subtree(const char *tag)
@@ -1881,6 +1893,53 @@ static char *compact_block_run(const char *raw)
     return dbuf_take(&out);
 }
 
+static size_t node_index_in_vec(const NodeVec *nodes, lxb_dom_node_t *node)
+{
+    if (!nodes) return SIZE_MAX;
+    for (size_t i = 0; i < nodes->length; ++i)
+        if (nodes->items[i] == node) return i;
+    return SIZE_MAX;
+}
+
+static size_t sequence_media_index(const SequenceBuild *sequence, lxb_dom_node_t *node)
+{
+    if (!sequence || !sequence->images) return SIZE_MAX;
+    size_t index = 0;
+    for (size_t i = 0; i < sequence->images->length; ++i) {
+        const ImageReference *image = &sequence->images->items[i];
+        if (sequence->article_only_media && !image->in_main) continue;
+        if (image->node == node) return index;
+        ++index;
+    }
+    return SIZE_MAX;
+}
+
+static void sequence_emit(BlockWalk *walk, const char *kind, size_t index,
+                          lxb_dom_node_t *node)
+{
+    if (!walk->sequence) return;
+    SequenceBuild *sequence = walk->sequence;
+    if (!sequence->first) dbuf_puts(sequence->out, ",");
+    sequence->first = false;
+    dbuf_printf(sequence->out, "{\"kind\":\"%s\",\"index\":%zu,\"main\":%s}",
+                kind, index,
+                main_content_holds(walk->main_item, node) ? "true" : "false");
+}
+
+static void sequence_walk_links(BlockWalk *walk, lxb_dom_node_t *node)
+{
+    if (!node || !walk->sequence || !walk->sequence->links) return;
+    if (is_element(node)) {
+        if (hidden_node(walk->root, node)) return;
+        if (node->local_name == LXB_TAG_A) {
+            size_t index = node_index_in_vec(walk->sequence->links, node);
+            if (index != SIZE_MAX) sequence_emit(walk, "link", index, node);
+        }
+    }
+    for (lxb_dom_node_t *child = node->first_child; child; child = child->next)
+        sequence_walk_links(walk, child);
+}
+
 static void block_walk_emit(BlockWalk *walk, const char *type, const char *text,
                             const char *href, lxb_dom_node_t *node)
 {
@@ -1897,6 +1956,10 @@ static void block_walk_emit(BlockWalk *walk, const char *type, const char *text,
     }
     walk->chars += strlen(text);
     free(qt); free(qx); free(qh);
+    if (walk->sequence) {
+        sequence_emit(walk, "block", walk->block_index, node);
+        ++walk->block_index;
+    }
 }
 
 static void block_walk_flush(BlockWalk *walk, BlockInlineRun *run)
@@ -1958,6 +2021,10 @@ static void block_walk_node(BlockWalk *walk, lxb_dom_node_t *node, bool at_item_
     }
     if (hidden_node(walk->root, node)) return;
     if (node->local_name == LXB_TAG_IMG) {
+        if (walk->sequence && walk->sequence->images) {
+            size_t index = sequence_media_index(walk->sequence, node);
+            if (index != SIZE_MAX) sequence_emit(walk, "media", index, node);
+        }
         if (walk->images) {
             block_walk_flush(walk, run);
             append_image_block(walk->out, walk->images, node, &walk->first);
@@ -1966,7 +2033,23 @@ static void block_walk_node(BlockWalk *walk, lxb_dom_node_t *node, bool at_item_
     }
     if (node->local_name == LXB_TAG_FIGCAPTION) return;
     char *tag = node_tag(node);
+    if (walk->sequence && (d_eq(tag, "form") || d_eq(tag, "table"))) {
+        if (d_eq(tag, "form")) {
+            size_t index = node_index_in_vec(walk->sequence->forms, node);
+            if (index != SIZE_MAX) sequence_emit(walk, "form", index, node);
+        } else {
+            size_t index = node_index_in_vec(walk->sequence->tables, node);
+            if (index != SIZE_MAX) sequence_emit(walk, "table", index, node);
+        }
+        sequence_walk_links(walk, node);
+        block_walk_flush(walk, run);
+        free(tag);
+        return;
+    }
     if (block_skip_subtree(tag)) {
+        if (walk->sequence && walk->sequence->links &&
+            (d_eq(tag, "nav") || d_eq(tag, "footer") || d_eq(tag, "aside")))
+            sequence_walk_links(walk, node);
         bool inline_control = d_eq(tag, "input") || d_eq(tag, "textarea") ||
                               d_eq(tag, "select") || d_eq(tag, "option") ||
                               d_eq(tag, "optgroup") || d_eq(tag, "datalist") ||
@@ -1997,7 +2080,8 @@ static void block_walk_node(BlockWalk *walk, lxb_dom_node_t *node, bool at_item_
             free(href);
         }
         free(text);
-        if (walk->images && walk->images->length) {
+        if ((walk->images && walk->images->length) ||
+            (walk->sequence && walk->sequence->images)) {
             BlockWalk images_walk = *walk;
             images_walk.images_only = true;
             BlockInlineRun unused = {0};
@@ -2078,11 +2162,13 @@ static bool main_content_is_a_minority(lxb_dom_node_t *root, const MainContent *
 }
 
 static void append_blocks(Engine *engine, DBuffer *out, lxb_dom_node_t *root,
-                          const MainContent *item, size_t *rejected)
+                          const MainContent *item, size_t *rejected,
+                          SequenceBuild *sequence)
 {
     BlockWalk walk = {
         .engine = engine, .root = root, .rejected = rejected, .out = out,
-        .first = true, .main_item = item, .include_main_flag = true
+        .first = true, .main_item = item, .include_main_flag = true,
+        .sequence = sequence
     };
     BlockInlineRun run = {0};
     dbuf_init(&run.text);
@@ -3199,18 +3285,53 @@ static char *run_extraction(Engine *engine, const char *serialized, bool include
     char *forms = forms_json(engine, content_root, &rejected);
     char *videos = videos_json(engine, content_root, &rejected);
     char *audio = audio_json(engine, content_root, &rejected);
-    char *media = media_json(&images, main_found && item.article_only, main_found);
     char *links = links_json(engine, root, &rejected);
     char *structured = structured_data_json(engine, root);
+
+    NodeVec visible_forms = {0};
+    NodeVec form_nodes = find_selector(content_root, "form");
+    for (size_t i = 0; i < form_nodes.length; ++i)
+        if (!hidden_node(content_root, form_nodes.items[i]))
+            node_vec_push(&visible_forms, form_nodes.items[i]);
+    free(form_nodes.items);
+    NodeVec table_nodes = find_selector(content_root, "table");
+    NodeVec visible_links = {0};
+    NodeVec link_nodes = find_selector(root, "a");
+    for (size_t i = 0; i < link_nodes.length; ++i) {
+        lxb_dom_node_t *node = link_nodes.items[i];
+        if (hidden_node(root, node)) continue;
+        char *raw = attr_value(lxb_dom_interface_element(node), "href");
+        char *url = safe_uri(engine, raw, NULL);
+        free(raw);
+        if (*url) node_vec_push(&visible_links, node);
+        free(url);
+    }
+    free(link_nodes.items);
+
     EmbeddedCandidate embedded = embedded_candidate(engine, root, &rejected);
     char *embedded_sources = embedded_survey_json(engine, root, embedded.matched_locator);
     char *embedded_blocks = embedded_array_take(&embedded.blocks);
     char *embedded_links = embedded_array_take(&embedded.links);
     char *embedded_media = embedded_array_take(&embedded.media);
     char *embedded_navigation = embedded_array_take(&embedded.navigation);
+    DBuffer sequence_buffer;
+    dbuf_init(&sequence_buffer);
+    dbuf_puts(&sequence_buffer, "[");
+    SequenceBuild sequence = {
+        .out = &sequence_buffer, .first = true, .forms = &visible_forms,
+        .tables = &table_nodes, .links = &visible_links, .images = &images,
+        .article_only_media = main_found && item.article_only
+    };
     DBuffer dom_blocks_buffer; dbuf_init(&dom_blocks_buffer);
-    append_blocks(engine, &dom_blocks_buffer, root, main_found ? &item : NULL, &rejected);
+    append_blocks(engine, &dom_blocks_buffer, root, main_found ? &item : NULL, &rejected,
+                  &sequence);
     char *dom_blocks = dbuf_take(&dom_blocks_buffer);
+    dbuf_puts(&sequence_buffer, "]");
+    char *sequence_json = dbuf_take(&sequence_buffer);
+    free(visible_forms.items);
+    free(table_nodes.items);
+    free(visible_links.items);
+    char *media = media_json(&images, main_found && item.article_only, main_found);
     char *blocks = embedded.matched ? merge_json_arrays(engine, dom_blocks, embedded_blocks, "blocks") : d_strdup(dom_blocks);
     if (embedded.matched) {
         char *merged_links = merge_json_arrays(engine, links, embedded_links, "links");
@@ -3236,11 +3357,11 @@ static char *run_extraction(Engine *engine, const char *serialized, bool include
     char *qembedded_adapter = json_quote(embedded.adapter);
     char *qembedded_version = json_quote(embedded.version);
     char *qembedded_title = json_quote(embedded.title);
-    dbuf_printf(&out, ",\"blocks\":%s,\"tables\":%s,\"search_results\":%s,\"forms\":%s,\"videos\":%s,\"audio\":%s,\"media\":%s,\"links\":%s,\"structured_data\":%s,\"embedded_data\":{\"detected\":%s,\"matched\":%s,\"adapter\":%s,\"version\":%s,\"title\":%s,\"unknown_components\":[", blocks, tables, search, forms, videos, audio, media, links, structured, embedded.detected ? "true" : "false", embedded.matched ? "true" : "false", qembedded_adapter, qembedded_version, qembedded_title);
+    dbuf_printf(&out, ",\"sequence\":%s,\"blocks\":%s,\"tables\":%s,\"search_results\":%s,\"forms\":%s,\"videos\":%s,\"audio\":%s,\"media\":%s,\"links\":%s,\"structured_data\":%s,\"embedded_data\":{\"detected\":%s,\"matched\":%s,\"adapter\":%s,\"version\":%s,\"title\":%s,\"unknown_components\":[", sequence_json, blocks, tables, search, forms, videos, audio, media, links, structured, embedded.detected ? "true" : "false", embedded.matched ? "true" : "false", qembedded_adapter, qembedded_version, qembedded_title);
     for (size_t i = 0; i < embedded.unknown.length; ++i) {
         if (i) dbuf_puts(&out, ",");
         char *quoted = json_quote(embedded.unknown.items[i]); dbuf_puts(&out, quoted); free(quoted);
     }
     dbuf_printf(&out, "],\"sources\":%s,\"blocks\":%s,\"links\":%s,\"media\":%s,\"navigation\":%s},\"sanitization\":{\"allowed_schemes\":[\"http\",\"https\",\"mailto\",\"tel\"],\"rejected_uris\":%zu}}", embedded_sources, embedded_blocks, embedded_links, embedded_media, embedded_navigation, rejected);
-    free(qembedded_adapter); free(qembedded_version); free(qembedded_title); free(qurl); free(qbase); free(qtitle); free(page_title); free(qkind); free(qevidence); free(qselected); free(content); free(tables); free(search); free(forms); free(videos); free(audio); free(media); free(links); free(structured); free(blocks); free(dom_blocks); free(embedded_sources); free(embedded_blocks); free(embedded_links); free(embedded_media); free(embedded_navigation); free(shape.kind); free(shape.evidence); free(main_blocks_json); embedded_free(&embedded); free_main_content(&item); free_main_content_profile(&profile); free_readability(&readability); hide_rules_clear(); lxb_html_document_destroy(document); extraction_fast_visibility = previous_fast_visibility; return dbuf_take(&out);
+    free(qembedded_adapter); free(qembedded_version); free(qembedded_title); free(qurl); free(qbase); free(qtitle); free(page_title); free(qkind); free(qevidence); free(qselected); free(content); free(tables); free(search); free(forms); free(videos); free(audio); free(media); free(links); free(structured); free(sequence_json); free(blocks); free(dom_blocks); free(embedded_sources); free(embedded_blocks); free(embedded_links); free(embedded_media); free(embedded_navigation); free(shape.kind); free(shape.evidence); free(main_blocks_json); embedded_free(&embedded); free_main_content(&item); free_main_content_profile(&profile); free_readability(&readability); hide_rules_clear(); lxb_html_document_destroy(document); extraction_fast_visibility = previous_fast_visibility; return dbuf_take(&out);
 }

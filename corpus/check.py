@@ -427,7 +427,7 @@ def render_page(engine, url, output_path, cap_ms, timeout_s, viewer=False, expec
         return None, f"renderer output unavailable: {exc}"
 
 
-def dump_markdown(engine, url, cap_ms, timeout_s):
+def dump_markdown(engine, url, cap_ms, timeout_s, browse=False):
     """The reader page exported as Markdown.
 
     The export is a conversion of the reader template, so this is the stage
@@ -437,6 +437,8 @@ def dump_markdown(engine, url, cap_ms, timeout_s):
     with tempfile.NamedTemporaryFile(suffix=".md", delete=False) as fh:
         path = fh.name
     cmd = [engine, "--url", url, "--markdown", path, "--script-cap-ms", str(cap_ms)]
+    if browse:
+        cmd.append("--browse")
     try:
         r = run_engine(cmd, timeout_s)
         if r.returncode != 0:
@@ -454,7 +456,7 @@ def dump_markdown(engine, url, cap_ms, timeout_s):
             pass
 
 
-def dump_template(engine, url, cap_ms, timeout_s):
+def dump_template(engine, url, cap_ms, timeout_s, browse=False):
     """The reader HTML the shell lays out.
 
     Extraction assertions cannot see this stage, and neither can the render
@@ -466,6 +468,8 @@ def dump_template(engine, url, cap_ms, timeout_s):
     with tempfile.NamedTemporaryFile(suffix=".html", delete=False) as fh:
         path = fh.name
     cmd = [engine, "--url", url, "--template", path, "--script-cap-ms", str(cap_ms)]
+    if browse:
+        cmd.append("--browse")
     try:
         r = run_engine(cmd, timeout_s)
         if r.returncode != 0:
@@ -874,7 +878,7 @@ def extraction_text(extraction, path=None):
     return json.dumps(value, ensure_ascii=False, sort_keys=True), True
 
 
-def dump_cells(engine, url, columns, cap_ms, timeout_s):
+def dump_cells(engine, url, columns, cap_ms, timeout_s, browse=False):
     """The reader page laid out in character cells, as the terminal shows it.
 
     Produced by the same pure renderer the terminal front end draws with, with
@@ -885,6 +889,8 @@ def dump_cells(engine, url, columns, cap_ms, timeout_s):
         path = fh.name
     cmd = [engine, "--url", url, "--dump-cells", path, "--columns", str(columns),
            "--script-cap-ms", str(cap_ms)]
+    if browse:
+        cmd.append("--browse")
     try:
         r = run_engine(cmd, timeout_s)
         if r.returncode != 0:
@@ -1021,34 +1027,38 @@ def check_substrings(a, text, label):
 
 
 def check_page(page, html=None, baseline=False, extraction=None, template=None,
-               markdown=None, cells=None):
+               browse_template=None, markdown=None, browse_markdown=None,
+               cells=None, browse_cells=None):
     """(results, n_failed) for DOM, extraction or reader-template assertions."""
     results, failed = [], 0
     for a in page["assertions"]:
         stage = a.get("stage")
-        if stage == "cells":
+        if stage in ("cells", "browse-cells"):
+            source = cells if stage == "cells" else browse_cells
             for columns in cell_columns(a):
-                text = cells.get(columns) if cells else None
+                text = source.get(columns) if source else None
                 if text is None:
-                    results.append(("pending", f"cells@{columns}-stage, use --extract", ""))
+                    results.append(("pending", f"{stage}@{columns}-stage, use --extract", ""))
                     continue
-                more, bad = check_substrings(a, text, f"cells@{columns}")
+                more, bad = check_substrings(a, text, f"{stage}@{columns}")
                 results.extend(more)
                 failed += bad
             continue
-        if stage == "markdown":
-            if markdown is None:
-                results.append(("pending", "markdown-stage, use --extract", ""))
+        if stage in ("markdown", "browse-markdown"):
+            source = markdown if stage == "markdown" else browse_markdown
+            if source is None:
+                results.append(("pending", f"{stage}-stage, use --extract", ""))
                 continue
-            more, bad = check_substrings(a, markdown, "markdown")
+            more, bad = check_substrings(a, source, stage)
             results.extend(more)
             failed += bad
             continue
-        if stage == "template":
-            if template is None:
-                results.append(("pending", "template-stage, use --extract", ""))
+        if stage in ("template", "browse-template"):
+            source = template if stage == "template" else browse_template
+            if source is None:
+                results.append(("pending", f"{stage}-stage, use --extract", ""))
                 continue
-            more, bad = check_substrings(a, template, "template")
+            more, bad = check_substrings(a, source, stage)
             results.extend(more)
             failed += bad
             continue
@@ -1303,8 +1313,11 @@ def main():
             url = f"http://127.0.0.1:{port}/{page['path']}"
             t0 = time.time()
             template = None
+            browse_template = None
             markdown = None
+            browse_markdown = None
             cells = None
+            browse_cells = None
             session_path = None
             session_error = None
             if page.get("session"):
@@ -1344,9 +1357,19 @@ def main():
                         engine, url, manifest.get("settle_cap_ms", 5000), args.timeout)
                     if template_error and not err:
                         err = template_error
+                if any(a.get("stage") == "browse-template" for a in page["assertions"]):
+                    browse_template, template_error = dump_template(
+                        engine, url, manifest.get("settle_cap_ms", 5000), args.timeout, browse=True)
+                    if template_error and not err:
+                        err = template_error
                 if any(a.get("stage") == "markdown" for a in page["assertions"]):
                     markdown, markdown_error = dump_markdown(
                         engine, url, manifest.get("settle_cap_ms", 5000), args.timeout)
+                    if markdown_error and not err:
+                        err = markdown_error
+                if any(a.get("stage") == "browse-markdown" for a in page["assertions"]):
+                    browse_markdown, markdown_error = dump_markdown(
+                        engine, url, manifest.get("settle_cap_ms", 5000), args.timeout, browse=True)
                     if markdown_error and not err:
                         err = markdown_error
                 widths = sorted({c for a in page["assertions"] if a.get("stage") == "cells"
@@ -1356,6 +1379,17 @@ def main():
                     for columns in widths:
                         cells[columns], cells_error = dump_cells(
                             engine, url, columns, manifest.get("settle_cap_ms", 5000), args.timeout)
+                        if cells_error and not err:
+                            err = cells_error
+                browse_widths = sorted({c for a in page["assertions"]
+                                        if a.get("stage") == "browse-cells"
+                                        for c in cell_columns(a)})
+                if browse_widths:
+                    browse_cells = {}
+                    for columns in browse_widths:
+                        browse_cells[columns], cells_error = dump_cells(
+                            engine, url, columns, manifest.get("settle_cap_ms", 5000),
+                            args.timeout, browse=True)
                         if cells_error and not err:
                             err = cells_error
             elif args.baseline:
@@ -1410,9 +1444,15 @@ def main():
 
             results, failed = check_page(page, html, baseline=args.baseline,
                                          extraction=extraction, template=template,
-                                         markdown=markdown, cells=cells)
+                                         browse_template=browse_template,
+                                         markdown=markdown, browse_markdown=browse_markdown,
+                                         cells=cells, browse_cells=browse_cells)
             if cells:
                 fit_results, fit_failed = check_cells_fit(cells)
+                results.extend(fit_results)
+                failed += fit_failed
+            if browse_cells:
+                fit_results, fit_failed = check_cells_fit(browse_cells)
                 results.extend(fit_results)
                 failed += fit_failed
             if args.extract:

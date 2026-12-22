@@ -24,6 +24,8 @@ typedef struct {
     bool dump_dom;                  /* the settled DOM, to `output` */
     bool extract;                   /* the extraction JSON, to `output` */
     const char *template_path;      /* the reader page */
+    const char *browse_template_path; /* with template_path: write Browse mode too */
+    bool browse;                    /* render template, render, markdown or cells in Browse mode */
     const char *render_path;        /* a PNG of the reader page */
     const char *viewer_path;        /* a PNG of the media viewer */
     const char *markdown_path;      /* the reader page as Markdown */

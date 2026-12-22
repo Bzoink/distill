@@ -132,6 +132,8 @@ int d_engine_args_parse(DEngineArgs *args, int argc, const char *const *argv, ch
         else if (d_eq(t[i], "--extract")) r->extract = true;
         else if (d_eq(t[i], "--render") && more) r->render_path = t[++i];
         else if (d_eq(t[i], "--template") && more) r->template_path = t[++i];
+        else if (d_eq(t[i], "--browse-template") && more) r->browse_template_path = t[++i];
+        else if (d_eq(t[i], "--browse")) r->browse = true;
         else if (d_eq(t[i], "--markdown") && more) r->markdown_path = t[++i];
         else if (d_eq(t[i], "--markdown-from") && more) args->markdown_from = t[++i];
         else if (d_eq(t[i], "--dump-cells") && more) r->cells_path = t[++i];
@@ -185,6 +187,9 @@ int d_engine_args_parse(DEngineArgs *args, int argc, const char *const *argv, ch
     if (!r->url || !*r->url || (r->dump_dom && (r->extract || r->render_path || r->template_path || r->viewer_path)) ||
         (r->extract && (r->render_path || r->template_path || r->viewer_path)) ||
         (r->template_path && r->viewer_path) || (r->render_path && r->viewer_path) ||
+        (r->browse_template_path && (!r->template_path || r->dump_dom || r->extract ||
+                                     r->render_path || r->viewer_path || r->cells_path ||
+                                     r->markdown_path || r->fetch_media_path)) ||
         (r->save_media_path && !r->viewer_path) || r->media_index < 0 ||
         (r->fetch_media_path && (r->dump_dom || r->extract || r->render_path || r->template_path || r->viewer_path)) ||
         r->render_width <= 0 || r->render_height < 0 ||
@@ -221,7 +226,7 @@ void d_engine_args_free(DEngineArgs *args)
 
 void d_engine_args_usage(FILE *out, const char *program)
 {
-    fprintf(out, "usage: %s --url URL [--dump-dom|--extract|--render FILE|--template FILE|--markdown FILE|--dump-cells FILE|--viewer FILE|--fetch-media FILE] [--media-index N] [--save-media FILE] [--width N] [--height N|0] [--font-dir DIR] [--theme warm|night|paper] [--zoom PERCENT] [--native-forms] [--progress] [--https-optional] [--request-method GET|POST] [--request-data DATA|--request-data-file FILE|-] [--session-file FILE] [--script-cap-ms N] [--memory-limit-mb N] [--max-scripts N] [--max-fetches N] [--js-stack-kib N] [--request FILE|-] [--version]\n", program);
+    fprintf(out, "usage: %s --url URL [--dump-dom|--extract|--render FILE|--template FILE|--browse-template FILE|--markdown FILE|--dump-cells FILE|--viewer FILE|--fetch-media FILE] [--browse] [--media-index N] [--save-media FILE] [--width N] [--height N|0] [--font-dir DIR] [--theme warm|night|paper] [--zoom PERCENT] [--native-forms] [--progress] [--https-optional] [--request-method GET|POST] [--request-data DATA|--request-data-file FILE|-] [--session-file FILE] [--script-cap-ms N] [--memory-limit-mb N] [--max-scripts N] [--max-fetches N] [--js-stack-kib N] [--request FILE|-] [--version]\n", program);
     fprintf(out, "  --request FILE        read the options from FILE, or stdin when FILE is \"-\": one per\n"
         "                        line, the name without its dashes and then its value, so a\n"
         "                        request never has to go on the command line.\n");

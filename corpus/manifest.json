@@ -1631,7 +1631,14 @@
         {"stage": "template", "expect_order": ["Product A 99 SEK", "Next page"]},
         {"stage": "template", "expect": "href=\"http://127.0.0.1"},
         {"stage": "cells", "columns": 80, "expect_order": ["Catalogue", "Product A 99 SEK", "Next page"]},
-        {"stage": "markdown", "expect_order": ["Product A 99 SEK", "Next page"]}
+        {"stage": "markdown", "expect_order": ["Product A 99 SEK", "Next page"]},
+        {"stage": "extract", "path": "sequence[0].kind", "expect": "block"},
+        {"stage": "extract", "path": "sequence", "expect_count": [{"text": "\"kind\": \"block\"", "count": 3}]},
+        {"stage": "browse-template", "expect": "Jump to main content"},
+        {"stage": "browse-template", "expect": "distill-section:main"},
+        {"stage": "browse-template", "expect_order": ["Product A 99 SEK", "Next page"]},
+        {"stage": "browse-cells", "columns": 80, "expect_order": ["Jump to main content", "Product A 99 SEK", "Next page"]},
+        {"stage": "browse-markdown", "expect_order": ["Product A 99 SEK", "Next page"]}
       ]
     },
     {
@@ -1649,7 +1656,10 @@
         {"stage": "template", "expect": ">Search</button>"},
         {"stage": "cells", "columns": 80, "expect_order": ["Step 1", "Do this first", "one()", "Step 2", "Do this next", "two()"]},
         {"stage": "cells", "columns": 80, "expect": "[ Search ]"},
-        {"stage": "markdown", "expect_order": ["Step 1", "Do this first", "one()", "Step 2", "Do this next", "two()"]}
+        {"stage": "markdown", "expect_order": ["Step 1", "Do this first", "one()", "Step 2", "Do this next", "two()"]},
+        {"stage": "browse-template", "expect": "Jump to main content"},
+        {"stage": "browse-template", "expect_order": ["Step 1", "Do this first", "one()", "Step 2", "Do this next", "two()", "Search"]},
+        {"stage": "browse-cells", "columns": 80, "expect_order": ["Step 1", "Do this first", "one()", "Step 2", "Do this next", "two()", "[ Search ]"]}
       ]
     },
     {
@@ -1688,6 +1698,25 @@
         {"stage": "extract", "path": "forms[0].fields[2].type", "expect": "submit"},
         {"stage": "template", "expect": "enctype=\"multipart/form-data\""},
         {"stage": "template", "expect": "type=\"file\""}
+      ]
+    },
+    {
+      "id": "54-browse-mixed",
+      "path": "54-browse-mixed.html",
+      "gate": true,
+      "plan_section": "Browse mode, ordered mixed content",
+      "exercises": ["browse-sequence", "browse-navigation", "structured-units", "mode-separation"],
+      "why": "Browse mode follows the extraction sequence: navigation link, text, table, form and image stay in document order, and Reader mode remains its own presentation.",
+      "assertions": [
+        {"stage": "extract", "path": "sequence[0].kind", "expect": "link"},
+        {"stage": "extract", "path": "sequence[3].kind", "expect": "table"},
+        {"stage": "extract", "path": "sequence[5].kind", "expect": "form"},
+        {"stage": "extract", "path": "sequence[6].kind", "expect": "media"},
+        {"stage": "extract", "path": "sequence", "expect_order": ["\"kind\": \"link\"", "\"kind\": \"block\"", "\"kind\": \"table\"", "\"kind\": \"form\"", "\"kind\": \"media\""]},
+        {"stage": "template", "expect_absent": ["Jump to main content"]},
+        {"stage": "browse-template", "expect_order": ["Jump to main content", "Menu", "Before table", "Prices", "Bolt", "Between table and form", "Query", "Search", "A boat", "Boat caption", "After figure", "Next page"]},
+        {"stage": "browse-cells", "columns": 80, "expect_order": ["Jump to main content", "Menu", "Before table", "Prices", "Bolt", "Between table and form", "Query", "[ Search ]", "A boat", "Boat caption", "After figure", "Next page"]},
+        {"stage": "browse-markdown", "expect_order": ["Menu", "Before table", "Prices", "Bolt", "Between table and form", "Query", "After figure", "Next page"]}
       ]
     }
   ],

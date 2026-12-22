@@ -648,6 +648,41 @@ static bool show_page_file(const char *url, const char *template_path)
 static void dispose_history_page(DAppPage *page)
 {
     if (page->template_path) d_fs_remove(page->template_path);
+    if (page->browse_template_path) d_fs_remove(page->browse_template_path);
+}
+
+static bool show_history_page(const DAppPage *page)
+{
+    return page && show_page_file(page->url, d_app_page_template_path(page));
+}
+
+static void toggle_mode(void)
+{
+    const DAppPage *page = d_app_history_current(&fb.history);
+    if (!page) return;
+    if (!page->browse_template_path || !*page->browse_template_path) {
+        set_status("This page has no Browse view");
+        return;
+    }
+    int scroll = fb.page.scroll;
+    bool had_focus = fb.page.focus >= 0 && (size_t)fb.page.focus < fb.page.focus_count;
+    Focus kept = had_focus ? fb.page.focusables[fb.page.focus] : (Focus){0};
+    bool next = !page->browse;
+    if (!d_app_history_set_browse(&fb.history, next)) return;
+    page = d_app_history_current(&fb.history);
+    if (show_history_page(page)) {
+        if (had_focus)
+            for (size_t i = 0; i < fb.page.focus_count; ++i)
+                if (fb.page.focusables[i].kind == kept.kind &&
+                    fb.page.focusables[i].index == kept.index) {
+                    fb.page.focus = (int)i;
+                    break;
+                }
+        scroll_to(scroll);
+        set_status(next ? "Browse mode" : "Reader mode");
+    } else {
+        set_status("The reader page could not be read");
+    }
 }
 
 static void nav_cancel(void)
@@ -690,12 +725,15 @@ static void nav_service(void)
     if (outcome == D_NAV_LOADED || outcome == D_NAV_CHALLENGE) {
         char *url = d_strdup(d_nav_final_url(&fb.nav));
         char *template_path = d_nav_take_template(&fb.nav);
+        char *browse_template_path = d_nav_take_browse_template(&fb.nav);
+        const DAppPage *previous = d_app_history_current(&fb.history);
+        bool browse = fb.nav.kind == D_NAV_RELOAD && previous && previous->browse;
         bool ok = fb.nav.kind == D_NAV_RELOAD
-            ? d_app_history_replace_current(&fb.history, url, template_path, fb.theme, fb.zoom,
-                                            dispose_history_page)
-            : d_app_history_push(&fb.history, url, template_path, fb.theme, fb.zoom,
-                                 dispose_history_page);
-        if (ok && show_page_file(url, template_path)) {
+            ? d_app_history_replace_current(&fb.history, url, template_path, browse_template_path,
+                                            fb.theme, fb.zoom, browse, dispose_history_page)
+            : d_app_history_push(&fb.history, url, template_path, browse_template_path,
+                                 fb.theme, fb.zoom, false, dispose_history_page);
+        if (ok && show_history_page(d_app_history_current(&fb.history))) {
             if (outcome == D_NAV_CHALLENGE)
                 set_status("This site answered with a bot challenge; Distill shows what it sent and does not solve those");
             else
@@ -704,6 +742,7 @@ static void nav_service(void)
             set_status("The reader page could not be read");
         }
         free(template_path);
+        free(browse_template_path);
         free(url);
     } else {
         char *why = d_nav_failure(&fb.nav);
@@ -716,7 +755,7 @@ static void nav_service(void)
 static void show_history_current(void)
 {
     const DAppPage *page = d_app_history_current(&fb.history);
-    if (page && show_page_file(page->url, page->template_path)) set_status("%s", page->url);
+    if (show_history_page(page)) set_status("%s", page->url);
 }
 
 static void go_back(void)
@@ -2413,7 +2452,8 @@ static const HelpGroup help_groups[] = {
                  {"g Home  G End", "top, bottom"},
                  {"Alt-0\xe2\x80\xa6" "6", "top, images, tables, forms\xe2\x80\xa6"},
                  {"+ \xe2\x88\x92 0", "type size"},
-                 {"t", "theme"}}},
+                 {"t", "theme"},
+                 {"m", "Reader / Browse"}}},
     {"Links and fields", {{"Tab  S-Tab", "next, previous"},
                           {"Enter  click", "follow, press"},
                           {"type", "into a focused field"},
@@ -3055,6 +3095,7 @@ static void page_key(const DEvent *event)
     case 'L': go_forward(); break;
     case 'r': reload(); break;
     case 't': cycle_theme(); break;
+    case 'm': toggle_mode(); break;
     case '+': case '=': step_zoom(1); break;
     case '-': step_zoom(-1); break;
     case '0': set_zoom(100); break;

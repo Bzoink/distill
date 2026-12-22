@@ -26,12 +26,21 @@ bool d_nav_start(DShellNav *nav, const DNavOptions *options, const char *url,
     if (nav->active) d_nav_cancel(nav);
     char *template_path = d_fs_private_file(NULL, "distill-template");
     if (!template_path) { *error = d_strdup("Unable to create a temporary file"); return false; }
+    char *browse_template_path = d_fs_private_file(NULL, "distill-browse");
+    if (!browse_template_path) {
+        d_fs_remove(template_path);
+        free(template_path);
+        *error = d_strdup("Unable to create a temporary file");
+        return false;
+    }
     char *body_path = NULL;
     if (body && *body) {
         body_path = write_private_body(body);
         if (!body_path) {
             d_fs_remove(template_path);
             free(template_path);
+            d_fs_remove(browse_template_path);
+            free(browse_template_path);
             *error = d_strdup("Unable to stage the request body");
             return false;
         }
@@ -48,6 +57,7 @@ bool d_nav_start(DShellNav *nav, const DNavOptions *options, const char *url,
         if (!id_end || !query_start) {
             *error = d_strdup("Invalid search request");
             d_fs_remove(template_path); free(template_path);
+            d_fs_remove(browse_template_path); free(browse_template_path);
             if (body_path) { d_fs_remove(body_path); free(body_path); }
             return false;
         }
@@ -61,6 +71,7 @@ bool d_nav_start(DShellNav *nav, const DNavOptions *options, const char *url,
             *error = d_strdup(message);
             free(id); d_search_providers_free(&providers);
             d_fs_remove(template_path); free(template_path);
+            d_fs_remove(browse_template_path); free(browse_template_path);
             if (body_path) { d_fs_remove(body_path); free(body_path); }
             return false;
         }
@@ -88,6 +99,7 @@ bool d_nav_start(DShellNav *nav, const DNavOptions *options, const char *url,
     d_request_file_add(&request, "url", fetch_url);
     free(search_url);
     d_request_file_add(&request, "template", template_path);
+    d_request_file_add(&request, "browse-template", browse_template_path);
     d_request_file_add(&request, "theme", options->theme);
     snprintf(number, sizeof(number), "%d", options->zoom);
     d_request_file_add(&request, "zoom", number);
@@ -113,13 +125,15 @@ bool d_nav_start(DShellNav *nav, const DNavOptions *options, const char *url,
         *error = d_strdup(message);
         free(spawn_error);
         d_fs_remove(template_path); free(template_path);
+        d_fs_remove(browse_template_path); free(browse_template_path);
         if (body_path) { d_fs_remove(body_path); free(body_path); }
         if (request_path) { d_fs_remove(request_path); free(request_path); }
         return false;
     }
     *nav = (DShellNav){.active = true, .engine = engine, .url = d_strdup(url),
-                       .template_path = template_path, .body_path = body_path,
-                       .request_path = request_path, .kind = kind};
+                       .template_path = template_path,
+                       .browse_template_path = browse_template_path,
+                       .body_path = body_path, .request_path = request_path, .kind = kind};
     dbuf_init(&nav->pending);
     dbuf_init(&nav->diagnostics);
     snprintf(nav->phase, sizeof(nav->phase), "fetch");
@@ -195,6 +209,7 @@ DNavOutcome d_nav_service(DShellNav *nav)
     if (code == 0) return D_NAV_LOADED;
     if (code == 4) return D_NAV_CHALLENGE;
     if (nav->template_path) d_fs_remove(nav->template_path);
+    if (nav->browse_template_path) d_fs_remove(nav->browse_template_path);
     return D_NAV_FAILED;
 }
 
@@ -208,6 +223,13 @@ char *d_nav_take_template(DShellNav *nav)
 {
     char *path = nav->template_path;
     nav->template_path = NULL;
+    return path;
+}
+
+char *d_nav_take_browse_template(DShellNav *nav)
+{
+    char *path = nav->browse_template_path;
+    nav->browse_template_path = NULL;
     return path;
 }
 
@@ -238,6 +260,7 @@ void d_nav_cleanup(DShellNav *nav)
     dbuf_free(&nav->diagnostics);
     free(nav->url);
     free(nav->template_path);
+    free(nav->browse_template_path);
     free(nav->location);
     *nav = (DShellNav){0};
 }
@@ -247,5 +270,6 @@ void d_nav_cancel(DShellNav *nav)
     if (!nav->active) return;
     d_proc_terminate(nav->engine);
     if (nav->template_path) d_fs_remove(nav->template_path);
+    if (nav->browse_template_path) d_fs_remove(nav->browse_template_path);
     d_nav_cleanup(nav);
 }

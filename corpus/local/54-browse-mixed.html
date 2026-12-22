@@ -1,0 +1,25 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Browse mixed content</title>
+<nav><a href="/menu">Menu</a></nav>
+<main>
+  <h1>Browse mixed content</h1>
+  <p>Before table</p>
+  <table>
+    <caption>Prices</caption>
+    <tr><th>Item</th><th>Price</th></tr>
+    <tr><td>Bolt</td><td>5 SEK</td></tr>
+  </table>
+  <p>Between table and form</p>
+  <form action="/search" method="get">
+    <label for="q">Query</label>
+    <input id="q" name="q" value="reader">
+    <button type="submit">Search</button>
+  </form>
+  <figure>
+    <img src="images/shore.png" alt="A boat">
+    <figcaption>Boat caption</figcaption>
+  </figure>
+  <p>After figure</p>
+  <a href="/next">Next page</a>
+</main>

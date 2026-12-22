@@ -31,6 +31,7 @@ typedef struct {
     DBuffer diagnostics;       /* standard error, bounded */
     char *url;
     char *template_path;
+    char *browse_template_path;
     char *body_path;
     char *request_path;
     char *location;            /* where the engine says the page came from */
@@ -65,6 +66,9 @@ const char *d_nav_final_url(const DShellNav *nav);
 
 /* The written reader page's path, now the caller's to remove. */
 char *d_nav_take_template(DShellNav *nav);
+
+/* The written Browse mode page's path, now the caller's to remove. */
+char *d_nav_take_browse_template(DShellNav *nav);
 
 /* Why it failed, in the engine's last words. Caller frees. */
 char *d_nav_failure(const DShellNav *nav);

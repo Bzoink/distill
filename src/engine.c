@@ -2856,6 +2856,66 @@ static void append_image_figure(DBuffer *output, const char *url, const char *al
     free(description);
 }
 
+static void append_json_block(Engine *engine, JSValueConst block, DBuffer *output,
+                              bool *have_images)
+{
+    char *type = json_property_string(engine, block, "type");
+    char *text = json_property_string(engine, block, "text");
+    char *href = json_property_string(engine, block, "href");
+    if (d_eq(type, "image")) {
+        if (!*have_images) {
+            append_section_marker(output, "images");
+            *have_images = true;
+        }
+        char *alt = json_property_string(engine, block, "alt");
+        char *caption = json_property_string(engine, block, "caption");
+        append_image_figure(output, href, alt, caption);
+        free(alt); free(caption);
+    } else if (d_eq(type, "h1")) {
+        /* The reader title is already displayed above the block stream. */
+    } else if (d_eq(type, "h2") || d_eq(type, "h3")) {
+        dbuf_printf(output, "<%s>", type);
+        /* A headline that was a link stays one. On a front page this is
+           the whole of the information: the words say what happened, the
+           link is the only way to go and read it. */
+        if (*href) {
+            dbuf_puts(output, "<a href=\"");
+            append_html_escaped(output, href);
+            dbuf_puts(output, "\">");
+        }
+        append_html_escaped(output, text);
+        if (*href) dbuf_puts(output, "</a>");
+        dbuf_printf(output, "</%s>", type);
+    } else if (d_eq(type, "pre")) {
+        dbuf_puts(output, "<pre><code>");
+        append_html_escaped(output, text);
+        dbuf_puts(output, "</code></pre>");
+    } else if (d_eq(type, "li")) {
+        dbuf_puts(output, "<p class=\"reader-list-item\">• ");
+        if (*href) {
+            dbuf_puts(output, "<a href=\"");
+            append_html_escaped(output, href);
+            dbuf_puts(output, "\">");
+        }
+        append_html_escaped(output, text);
+        if (*href) dbuf_puts(output, "</a>");
+        dbuf_puts(output, "</p>");
+    } else if (*text) {
+        dbuf_puts(output, "<p>");
+        if (*href) {
+            dbuf_puts(output, "<a href=\"");
+            append_html_escaped(output, href);
+            dbuf_puts(output, "\">");
+        }
+        append_html_escaped(output, text);
+        if (*href) dbuf_puts(output, "</a>");
+        dbuf_puts(output, "</p>");
+    }
+    free(type);
+    free(text);
+    free(href);
+}
+
 static bool append_json_blocks(Engine *engine, JSValueConst blocks, DBuffer *output,
                                bool skip_main)
 {
@@ -2867,61 +2927,7 @@ static bool append_json_blocks(Engine *engine, JSValueConst blocks, DBuffer *out
             JS_FreeValue(engine->context, block);
             continue;
         }
-        char *type = json_property_string(engine, block, "type");
-        char *text = json_property_string(engine, block, "text");
-        char *href = json_property_string(engine, block, "href");
-        if (d_eq(type, "image")) {
-            if (!have_images) {
-                append_section_marker(output, "images");
-                have_images = true;
-            }
-            char *alt = json_property_string(engine, block, "alt");
-            char *caption = json_property_string(engine, block, "caption");
-            append_image_figure(output, href, alt, caption);
-            free(alt); free(caption);
-        } else if (d_eq(type, "h1")) {
-            /* The reader title is already displayed above the block stream. */
-        } else if (d_eq(type, "h2") || d_eq(type, "h3")) {
-            dbuf_printf(output, "<%s>", type);
-            /* A headline that was a link stays one. On a front page this is
-               the whole of the information: the words say what happened, the
-               link is the only way to go and read it. */
-            if (*href) {
-                dbuf_puts(output, "<a href=\"");
-                append_html_escaped(output, href);
-                dbuf_puts(output, "\">");
-            }
-            append_html_escaped(output, text);
-            if (*href) dbuf_puts(output, "</a>");
-            dbuf_printf(output, "</%s>", type);
-        } else if (d_eq(type, "pre")) {
-            dbuf_puts(output, "<pre><code>");
-            append_html_escaped(output, text);
-            dbuf_puts(output, "</code></pre>");
-        } else if (d_eq(type, "li")) {
-            dbuf_puts(output, "<p class=\"reader-list-item\">• ");
-            if (*href) {
-                dbuf_puts(output, "<a href=\"");
-                append_html_escaped(output, href);
-                dbuf_puts(output, "\">");
-            }
-            append_html_escaped(output, text);
-            if (*href) dbuf_puts(output, "</a>");
-            dbuf_puts(output, "</p>");
-        } else if (*text) {
-            dbuf_puts(output, "<p>");
-            if (*href) {
-                dbuf_puts(output, "<a href=\"");
-                append_html_escaped(output, href);
-                dbuf_puts(output, "\">");
-            }
-            append_html_escaped(output, text);
-            if (*href) dbuf_puts(output, "</a>");
-            dbuf_puts(output, "</p>");
-        }
-        free(type);
-        free(text);
-        free(href);
+        append_json_block(engine, block, output, &have_images);
         JS_FreeValue(engine->context, block);
     }
     return have_images;
@@ -3022,43 +3028,49 @@ static void append_section_marker(DBuffer *output, const char *id)
     dbuf_puts(output, "\"></a>");
 }
 
+static void append_json_table_item(Engine *engine, JSValueConst table, DBuffer *output,
+                                   bool first_table)
+{
+    char *caption = json_property_string(engine, table, "caption");
+    JSValue rows = JS_GetPropertyStr(engine->context, table, "rows");
+    int64_t row_count = json_array_length(engine, rows);
+    if (first_table) append_section_marker(output, "tables");
+    dbuf_puts(output, first_table
+                     ? "<section id=\"tables\" class=\"table-card\">"
+                     : "<section class=\"table-card\">");
+    if (*caption) {
+        dbuf_puts(output, "<h2>");
+        append_html_escaped(output, caption);
+        dbuf_puts(output, "</h2>");
+    }
+    dbuf_puts(output, "<table><tbody>");
+    for (int64_t row_index = 0; row_index < row_count; ++row_index) {
+        JSValue row = JS_GetPropertyUint32(engine->context, rows, (uint32_t)row_index);
+        int64_t cell_count = json_array_length(engine, row);
+        dbuf_puts(output, "<tr>");
+        for (int64_t cell_index = 0; cell_index < cell_count; ++cell_index) {
+            JSValue cell = JS_GetPropertyUint32(engine->context, row, (uint32_t)cell_index);
+            char *text = json_value_string(engine, cell);
+            dbuf_puts(output, row_index == 0 ? "<th>" : "<td>");
+            append_html_escaped(output, text);
+            dbuf_puts(output, row_index == 0 ? "</th>" : "</td>");
+            free(text);
+            JS_FreeValue(engine->context, cell);
+        }
+        dbuf_puts(output, "</tr>");
+        JS_FreeValue(engine->context, row);
+    }
+    dbuf_puts(output, "</tbody></table></section>");
+    free(caption);
+    JS_FreeValue(engine->context, rows);
+}
+
 static void append_json_table(Engine *engine, JSValueConst tables, DBuffer *output)
 {
     int64_t table_count = json_array_length(engine, tables);
     for (int64_t table_index = 0; table_index < table_count; ++table_index) {
         JSValue table = JS_GetPropertyUint32(engine->context, tables, (uint32_t)table_index);
-        char *caption = json_property_string(engine, table, "caption");
-        JSValue rows = JS_GetPropertyStr(engine->context, table, "rows");
-        int64_t row_count = json_array_length(engine, rows);
-        if (table_index == 0) append_section_marker(output, "tables");
-        dbuf_puts(output, table_index == 0
-                         ? "<section id=\"tables\" class=\"table-card\">"
-                         : "<section class=\"table-card\">");
-        if (*caption) {
-            dbuf_puts(output, "<h2>");
-            append_html_escaped(output, caption);
-            dbuf_puts(output, "</h2>");
-        }
-        dbuf_puts(output, "<table><tbody>");
-        for (int64_t row_index = 0; row_index < row_count; ++row_index) {
-            JSValue row = JS_GetPropertyUint32(engine->context, rows, (uint32_t)row_index);
-            int64_t cell_count = json_array_length(engine, row);
-            dbuf_puts(output, "<tr>");
-            for (int64_t cell_index = 0; cell_index < cell_count; ++cell_index) {
-                JSValue cell = JS_GetPropertyUint32(engine->context, row, (uint32_t)cell_index);
-                char *text = json_value_string(engine, cell);
-                dbuf_puts(output, row_index == 0 ? "<th>" : "<td>");
-                append_html_escaped(output, text);
-                dbuf_puts(output, row_index == 0 ? "</th>" : "</td>");
-                free(text);
-                JS_FreeValue(engine->context, cell);
-            }
-            dbuf_puts(output, "</tr>");
-            JS_FreeValue(engine->context, row);
-        }
-        dbuf_puts(output, "</tbody></table></section>");
-        free(caption);
-        JS_FreeValue(engine->context, rows);
+        append_json_table_item(engine, table, output, table_index == 0);
         JS_FreeValue(engine->context, table);
     }
 }
@@ -3125,17 +3137,15 @@ static void append_json_select_options(Engine *engine, JSValueConst options, DBu
     }
 }
 
-static void append_json_forms(Engine *engine, JSValueConst forms, DBuffer *output)
+static void append_json_form_item(Engine *engine, JSValueConst form, int64_t form_index,
+                                  DBuffer *output, bool first_form)
 {
-    int64_t form_count = json_array_length(engine, forms);
-    for (int64_t form_index = 0; form_index < form_count; ++form_index) {
-        JSValue form = JS_GetPropertyUint32(engine->context, forms, (uint32_t)form_index);
         char *action = json_property_string(engine, form, "action");
         char *method = json_property_string(engine, form, "method");
         char *enctype = json_property_string(engine, form, "enctype");
         JSValue fields = JS_GetPropertyStr(engine->context, form, "fields");
-        if (form_index == 0) append_section_marker(output, "forms");
-        dbuf_puts(output, form_index == 0
+        if (first_form) append_section_marker(output, "forms");
+        dbuf_puts(output, first_form
                          ? "<section id=\"forms\" class=\"form-card\"><h2>Form</h2><form"
                          : "<section class=\"form-card\"><h2>Form</h2><form");
         append_json_attr(output, "method", *method ? method : "get");
@@ -3239,6 +3249,14 @@ static void append_json_forms(Engine *engine, JSValueConst forms, DBuffer *outpu
         dbuf_puts(output, "</form></section>");
         free(action); free(method); free(enctype);
         JS_FreeValue(engine->context, fields);
+}
+
+static void append_json_forms(Engine *engine, JSValueConst forms, DBuffer *output)
+{
+    int64_t form_count = json_array_length(engine, forms);
+    for (int64_t form_index = 0; form_index < form_count; ++form_index) {
+        JSValue form = JS_GetPropertyUint32(engine->context, forms, (uint32_t)form_index);
+        append_json_form_item(engine, form, form_index, output, form_index == 0);
         JS_FreeValue(engine->context, form);
     }
 }
@@ -3458,6 +3476,26 @@ static void append_json_media(Engine *engine, JSValueConst media, DBuffer *outpu
     if (opened) dbuf_puts(output, "</section>");
 }
 
+static bool append_json_media_item(Engine *engine, JSValueConst media, int64_t index,
+                                   DBuffer *output, bool mark_section)
+{
+    JSValue item = JS_GetPropertyUint32(engine->context, media, (uint32_t)index);
+    char *kind = json_property_string(engine, item, "kind");
+    bool rendered = false;
+    if (!d_eq(kind, "decorative")) {
+        if (mark_section) append_section_marker(output, "images");
+        char *url = json_property_string(engine, item, "url");
+        char *alt = json_property_string(engine, item, "alt");
+        char *caption = json_property_string(engine, item, "caption");
+        append_image_figure(output, url, alt, caption);
+        free(url); free(alt); free(caption);
+        rendered = true;
+    }
+    free(kind);
+    JS_FreeValue(engine->context, item);
+    return rendered;
+}
+
 static void remove_readable_image(lxb_dom_node_t *image, lxb_dom_node_t *position)
 {
     lxb_dom_node_remove(image);
@@ -3592,6 +3630,23 @@ static void append_json_links(Engine *engine, JSValueConst links, DBuffer *outpu
     dbuf_puts(output, "</section>");
 }
 
+static void append_json_link_item(Engine *engine, JSValueConst links, int64_t index,
+                                  DBuffer *output)
+{
+    JSValue item = JS_GetPropertyUint32(engine->context, links, (uint32_t)index);
+    char *text = json_property_string(engine, item, "text");
+    char *url = json_property_string(engine, item, "url");
+    if (*text || *url) {
+        dbuf_puts(output, "<p class=\"reader-link\"><a");
+        if (*url) append_json_attr(output, "href", url);
+        dbuf_puts(output, ">");
+        append_html_escaped(output, *text ? text : url);
+        dbuf_puts(output, "</a></p>");
+    }
+    free(text); free(url);
+    JS_FreeValue(engine->context, item);
+}
+
 static void append_json_navigation(Engine *engine, JSValueConst navigation,
                                    DBuffer *output)
 {
@@ -3614,6 +3669,67 @@ static void append_json_navigation(Engine *engine, JSValueConst navigation,
         JS_FreeValue(engine->context, item);
     }
     dbuf_puts(output, "</section>");
+}
+
+/* Browse mode renders the extraction's ordered sequence: text blocks,
+   structured units and images in the order the page held them, with the
+   compatibility arrays as the reference tables for each entry. */
+static void append_browse_sequence(Engine *engine, JSValueConst parsed, DBuffer *output)
+{
+    JSValue sequence = JS_GetPropertyStr(engine->context, parsed, "sequence");
+    JSValue blocks = JS_GetPropertyStr(engine->context, parsed, "blocks");
+    JSValue tables = JS_GetPropertyStr(engine->context, parsed, "tables");
+    JSValue forms = JS_GetPropertyStr(engine->context, parsed, "forms");
+    JSValue media = JS_GetPropertyStr(engine->context, parsed, "media");
+    JSValue links = JS_GetPropertyStr(engine->context, parsed, "links");
+    int64_t count = json_array_length(engine, sequence);
+    bool have_images = false, first_table = true, first_form = true;
+    bool first_media = true, first_link = true, main_marker = false;
+    for (int64_t i = 0; i < count; ++i) {
+        JSValue entry = JS_GetPropertyUint32(engine->context, sequence, (uint32_t)i);
+        char *kind = json_property_string(engine, entry, "kind");
+        int64_t index = (int64_t)json_property_number(engine, entry, "index");
+        bool main_entry = json_property_bool(engine, entry, "main");
+        if (main_entry && !main_marker) {
+            append_section_marker(output, "main");
+            main_marker = true;
+        }
+        if (index >= 0) {
+            if (d_eq(kind, "block")) {
+                JSValue block = JS_GetPropertyUint32(engine->context, blocks, (uint32_t)index);
+                append_json_block(engine, block, output, &have_images);
+                JS_FreeValue(engine->context, block);
+            } else if (d_eq(kind, "table")) {
+                JSValue table = JS_GetPropertyUint32(engine->context, tables, (uint32_t)index);
+                append_json_table_item(engine, table, output, first_table);
+                first_table = false;
+                JS_FreeValue(engine->context, table);
+            } else if (d_eq(kind, "form")) {
+                JSValue form = JS_GetPropertyUint32(engine->context, forms, (uint32_t)index);
+                append_json_form_item(engine, form, index, output, first_form);
+                first_form = false;
+                JS_FreeValue(engine->context, form);
+            } else if (d_eq(kind, "media")) {
+                if (append_json_media_item(engine, media, index, output, first_media))
+                    first_media = false;
+            } else if (d_eq(kind, "link")) {
+                if (first_link) {
+                    append_section_marker(output, "links");
+                    first_link = false;
+                }
+                append_json_link_item(engine, links, index, output);
+            }
+        }
+        free(kind);
+        JS_FreeValue(engine->context, entry);
+    }
+    if (!main_marker) append_section_marker(output, "main");
+    JS_FreeValue(engine->context, sequence);
+    JS_FreeValue(engine->context, blocks);
+    JS_FreeValue(engine->context, tables);
+    JS_FreeValue(engine->context, forms);
+    JS_FreeValue(engine->context, media);
+    JS_FreeValue(engine->context, links);
 }
 
 /* The template is laid out at whatever width the surface happens to be -- the
@@ -3658,7 +3774,7 @@ static ReaderMetrics reader_metrics(int zoom)
 }
 
 static char *reader_template(Engine *engine, const char *json, const char *theme,
-                             bool native_forms, int zoom)
+                             bool native_forms, int zoom, bool browse)
 {
     ReaderMetrics metrics = reader_metrics(zoom);
 
@@ -3905,7 +4021,27 @@ static char *reader_template(Engine *engine, const char *json, const char *theme
         dbuf_puts(&output, "<p class=\"eyebrow\" role=\"status\">Main content may be incomplete.</p>");
     free(content_status);
     JS_FreeValue(engine->context, diagnostics);
-    if (engine->external_search) {
+    bool browse_rendered = false;
+    if (browse && !engine->external_search) {
+        JSValue sequence = JS_GetPropertyStr(engine->context, parsed, "sequence");
+        int64_t sequence_count = json_array_length(engine, sequence);
+        JS_FreeValue(engine->context, sequence);
+        if (sequence_count > 0) {
+            dbuf_puts(&output, "<p class=\"eyebrow browse-jump\"><a href=\"distill-section:main\">"
+                               "Jump to main content</a></p>");
+            append_browse_sequence(engine, parsed, &output);
+            if (embedded_mapped && json_array_length(engine, embedded_blocks) > 0) {
+                dbuf_puts(&output, "<section class=\"embedded-content\">");
+                append_json_blocks(engine, embedded_blocks, &output, false);
+                dbuf_puts(&output, "</section>");
+            }
+            append_json_videos(engine, videos, &output);
+            browse_rendered = true;
+        }
+    }
+    if (browse_rendered) {
+        /* The ordered sequence above is the complete Browse view. */
+    } else if (engine->external_search) {
         dbuf_puts(&output, duckduckgo_challenge
             ? "<p>DuckDuckGo requested verification before showing search results.</p><p>"
             : "<p>Google requires a full browser to show results for this search.</p><p>");
@@ -4468,6 +4604,8 @@ static int run_page(const DEngineRequest *request)
     const char *fetch_kind = request->fetch_kind ? request->fetch_kind : "image";
     int render_width = request->render_width, render_height = request->render_height;
     const char *font_dir = request->font_dir, *template_path = request->template_path;
+    const char *browse_template_path = request->browse_template_path;
+    bool browse = request->browse;
     const char *markdown_path = request->markdown_path, *cells_path = request->cells_path;
     int cell_columns = request->cell_columns, cell_rows = request->cell_rows;
     const char *theme = request->theme ? request->theme : "warm";
@@ -4829,8 +4967,14 @@ static int run_page(const DEngineRequest *request)
 #ifdef DISTILL_RENDER
         char *json = selected_json;
         selected_json = NULL;
-        char *template = reader_template(&engine, json, theme, native_forms, zoom);
+        char *template = reader_template(&engine, json, theme, native_forms, zoom, browse);
         bool template_ok = !template_path || write_file_bytes(template_path, template, strlen(template));
+        if (template_ok && browse_template_path) {
+            char *browse_html = reader_template(&engine, json, theme, native_forms, zoom, true);
+            template_ok = *browse_html && write_file_bytes(browse_template_path, browse_html,
+                                                           strlen(browse_html));
+            free(browse_html);
+        }
         /* Height 0 means "as tall as the content". Measure here rather than
            inside the renderer so the caller is told what it actually got: the
            desktop shell sizes its scroll area from this. */
@@ -4861,7 +5005,7 @@ static int run_page(const DEngineRequest *request)
            shows, and a change to the template carries into it untold. */
         char *json = selected_json;
         selected_json = NULL;
-        char *template = reader_template(&engine, json, theme, native_forms, zoom);
+        char *template = reader_template(&engine, json, theme, native_forms, zoom, browse);
         char *markdown = *template ? reader_markdown(template, engine.source_url)
                                    : d_strdup("");
         if (!*markdown || !write_file_bytes(markdown_path, markdown, strlen(markdown))) {
@@ -4880,7 +5024,7 @@ static int run_page(const DEngineRequest *request)
 #ifdef DISTILL_READER
         char *json = selected_json;
         selected_json = NULL;
-        char *template = reader_template(&engine, json, theme, native_forms, zoom);
+        char *template = reader_template(&engine, json, theme, native_forms, zoom, browse);
         if (!*template || !write_cells(template, cell_columns, cell_rows, cells_path)) {
             note("unable to write cells %s\n", cells_path);
             result = 3;
@@ -4896,10 +5040,21 @@ static int run_page(const DEngineRequest *request)
 #ifdef DISTILL_READER
         char *json = selected_json;
         selected_json = NULL;
-        char *template = reader_template(&engine, json, theme, native_forms, zoom);
-        if (!*template || !write_file_bytes(template_path, template, strlen(template))) {
+        char *template = reader_template(&engine, json, theme, native_forms, zoom, browse);
+        bool template_ok = *template && write_file_bytes(template_path, template, strlen(template));
+        if (!template_ok) {
             note("unable to write reader template %s\n", template_path);
             result = 3;
+        }
+        if (template_ok && browse_template_path) {
+            char *browse_html = reader_template(&engine, json, theme, native_forms, zoom, true);
+            bool browse_ok = *browse_html && write_file_bytes(browse_template_path, browse_html,
+                                                              strlen(browse_html));
+            if (!browse_ok) {
+                note("unable to write browse template %s\n", browse_template_path);
+                result = 3;
+            }
+            free(browse_html);
         }
         free(template);
         free(json);

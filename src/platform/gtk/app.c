@@ -208,6 +208,7 @@ typedef struct {
 typedef struct {
     char *url;
     char *template_path;
+    char *browse_template_path;
     char *theme;
     int zoom;
     char *error;
@@ -319,6 +320,8 @@ static void page_dispose(DAppPage *page)
 {
     if (!page) return;
     if (page->template_path && *page->template_path) unlink(page->template_path);
+    if (page->browse_template_path && *page->browse_template_path)
+        unlink(page->browse_template_path);
 }
 
 static void set_status(App *app, const char *message)
@@ -865,8 +868,10 @@ static void free_load_result(LoadResult *result)
 {
     if (!result) return;
     if (result->template_path) unlink(result->template_path);
+    if (result->browse_template_path) unlink(result->browse_template_path);
     g_free(result->url);
     g_free(result->template_path);
+    g_free(result->browse_template_path);
     g_free(result->theme);
     g_free(result->error);
     g_free(result);
@@ -1007,6 +1012,7 @@ static void read_engine_output(int out_fd, int err_fd, LoadProgress *progress,
 }
 
 static bool run_engine(const LoadRequest *request, const char *template_path,
+                       const char *browse_template_path,
                        char **error_message, char **final_url,
                        bool *challenge)
 {
@@ -1019,6 +1025,8 @@ static bool run_engine(const LoadRequest *request, const char *template_path,
     add_arg(arguments, request->url);
     add_arg(arguments, "--template");
     add_arg(arguments, template_path);
+    add_arg(arguments, "--browse-template");
+    add_arg(arguments, browse_template_path);
     add_arg(arguments, "--width");
     char *width = g_strdup_printf("%d", request->width);
     add_arg(arguments, width);
@@ -1119,11 +1127,12 @@ static void load_worker(GTask *task, gpointer source_object, gpointer task_data,
     result->serial = request->serial;
     result->replace_current = request->replace_current;
     result->template_path = temporary_path("distill-template-XXXXXX");
-    if (!result->template_path) {
+    result->browse_template_path = temporary_path("distill-browse-XXXXXX");
+    if (!result->template_path || !result->browse_template_path) {
         result->error = g_strdup("unable to create temporary page files");
     } else {
         char *final_url = NULL;
-        result->ok = run_engine(request, result->template_path,
+        result->ok = run_engine(request, result->template_path, result->browse_template_path,
                                 &result->error, &final_url,
                                 &result->challenge);
         /* Record where the page came from, not where the request was aimed.
@@ -1161,11 +1170,9 @@ static void clear_controls(App *app)
     app->link_count = 0;
 }
 
-static int section_y(const App *app, size_t index)
+static int section_y_for_id(const App *app, const char *id)
 {
-    if (!app || index >= PAGE_SECTION_COUNT || !app->document) return -1;
-    if (index == PAGE_SECTION_TOP) return 0;
-    const char *id = page_sections[index].id;
+    if (!app || !app->document || !id) return -1;
     size_t prefix_length = strlen(SECTION_SCHEME);
     for (size_t i = 0; i < app->link_count; ++i) {
         const char *href = app->link_boxes[i].href;
@@ -1174,6 +1181,13 @@ static int section_y(const App *app, size_t index)
             return app->link_boxes[i].y;
     }
     return -1;
+}
+
+static int section_y(const App *app, size_t index)
+{
+    if (!app || index >= PAGE_SECTION_COUNT || !app->document) return -1;
+    if (index == PAGE_SECTION_TOP) return 0;
+    return section_y_for_id(app, page_sections[index].id);
 }
 
 static void update_section_menu(App *app)
@@ -2130,7 +2144,7 @@ static void leave_viewer(App *app)
     forget_viewer_image(app);
     const DAppPage *page = d_app_history_current(&app->history);
     if (!page) return;
-    char *template = d_read_file(page->template_path, NULL);
+    char *template = d_read_file(d_app_page_template_path(page), NULL);
     build_document(app, template ? template : "");
     free(template);
     collect_page_media(app);
@@ -2163,7 +2177,7 @@ static void relayout_page(App *app)
     double fraction = 0.0;
     if (app->vertical_adjustment && app->page_height > 0)
         fraction = gtk_adjustment_get_value(app->vertical_adjustment) / app->page_height;
-    char *template = d_read_file(page->template_path, NULL);
+    char *template = d_read_file(d_app_page_template_path(page), NULL);
     build_document(app, template ? template : "");
     free(template);
     collect_page_media(app);
@@ -2263,6 +2277,7 @@ static void step_viewer(App *app, int delta)
 
 static void apply_zoom(App *app, int zoom);
 static void step_zoom(App *app, int direction);
+static void toggle_browse_mode(App *app);
 
 static gboolean window_key_press(GtkWidget *widget, GdkEventKey *event, gpointer opaque)
 {
@@ -2310,6 +2325,10 @@ static gboolean window_key_press(GtkWidget *widget, GdkEventKey *event, gpointer
     }
     if (control == GDK_CONTROL_MASK) {
         switch (event->keyval) {
+            case GDK_KEY_m:
+            case GDK_KEY_M:
+                if (!app->viewer_active) toggle_browse_mode(app);
+                return TRUE;
             case GDK_KEY_plus:
             case GDK_KEY_equal:
             case GDK_KEY_KP_Add:
@@ -2412,8 +2431,14 @@ static void open_link(App *app, const char *uri)
     }
     if (strcmp(uri, CLOSE_URI) == 0) { leave_viewer(app); return; }
     if (strncmp(uri, SECTION_SCHEME, strlen(SECTION_SCHEME)) == 0) {
-        int index = section_index_for_id(uri + strlen(SECTION_SCHEME));
+        const char *id = uri + strlen(SECTION_SCHEME);
+        int index = section_index_for_id(id);
         if (index >= 0) jump_to_section(app, (size_t)index);
+        else {
+            int y = section_y_for_id(app, id);
+            if (y >= 0 && app->vertical_adjustment)
+                gtk_adjustment_set_value(app->vertical_adjustment, y);
+        }
         return;
     }
     if (has_scheme(uri, "mailto") || has_scheme(uri, "tel")) {
@@ -2915,7 +2940,7 @@ static void collect_page_media(App *app)
 static void load_surface(App *app, const DAppPage *page)
 {
     cancel_reader_scroll_restore(app);
-    char *template = d_read_file(page->template_path, NULL);
+    char *template = d_read_file(d_app_page_template_path(page), NULL);
     build_document(app, template ? template : "");
     free(template);
     /* Navigating away is another way out of viewer mode, and the downloaded
@@ -2968,15 +2993,19 @@ static void load_done(GObject *source_object, GAsyncResult *result, gpointer opa
         return;
     }
     bool history_ok;
-    if (loaded->replace_current && d_app_history_current(&app->history)) {
+    const DAppPage *previous = d_app_history_current(&app->history);
+    bool browse = loaded->replace_current && previous && previous->browse;
+    if (loaded->replace_current && previous) {
         history_ok = d_app_history_replace_current(&app->history, loaded->url,
                                                     loaded->template_path,
-                                                    loaded->theme, loaded->zoom,
+                                                    loaded->browse_template_path,
+                                                    loaded->theme, loaded->zoom, browse,
                                                     page_dispose);
     } else {
         history_ok = d_app_history_push(&app->history, loaded->url,
                                         loaded->template_path,
-                                        loaded->theme, loaded->zoom, page_dispose);
+                                        loaded->browse_template_path,
+                                        loaded->theme, loaded->zoom, false, page_dispose);
     }
     if (!history_ok) {
         free_load_result(loaded);
@@ -2987,6 +3016,8 @@ static void load_done(GObject *source_object, GAsyncResult *result, gpointer opa
     /* The history owns copies of these names now. */
     g_free(loaded->template_path);
     loaded->template_path = NULL;
+    g_free(loaded->browse_template_path);
+    loaded->browse_template_path = NULL;
     const DAppPage *page = d_app_history_current(&app->history);
     load_surface(app, page);
     gtk_window_set_title(GTK_WINDOW(app->window), page && page->url ? page->url : "Distill");
@@ -3088,6 +3119,27 @@ static void show_history_page(App *app)
     set_status(app, "Ready");
 }
 
+static void toggle_browse_mode(App *app)
+{
+    if (!app || app->loading || app->viewer_active) return;
+    const DAppPage *page = d_app_history_current(&app->history);
+    if (!page) return;
+    if (!page->browse_template_path || !*page->browse_template_path) {
+        set_status(app, "This page has no Browse view");
+        return;
+    }
+    double scroll = app->vertical_adjustment
+                        ? gtk_adjustment_get_value(app->vertical_adjustment) : 0;
+    bool next = !page->browse;
+    if (!d_app_history_set_browse(&app->history, next)) return;
+    page = d_app_history_current(&app->history);
+    load_surface(app, page);
+    app->reader_scroll_y = scroll;
+    schedule_reader_scroll_restore(app);
+    gtk_window_set_title(GTK_WINDOW(app->window), page->url);
+    set_status(app, next ? "Browse mode" : "Reader mode");
+}
+
 static void back_clicked(GtkWidget *widget, gpointer opaque)
 {
     (void)widget;
@@ -3115,7 +3167,8 @@ static void forward_clicked(GtkWidget *widget, gpointer opaque)
 static void export_page(App *app, bool as_markdown)
 {
     const DAppPage *page = d_app_history_current(&app->history);
-    if (!page || !page->template_path) {
+    const char *template_path = d_app_page_template_path(page);
+    if (!page || !*template_path) {
         set_status(app, "There is no page to export yet");
         return;
     }
@@ -3145,7 +3198,7 @@ static void export_page(App *app, bool as_markdown)
     char *message = NULL;
     if (!as_markdown) {
         GError *error = NULL;
-        GFile *from = g_file_new_for_path(page->template_path);
+        GFile *from = g_file_new_for_path(template_path);
         GFile *to = g_file_new_for_path(destination);
         ok = g_file_copy(from, to, G_FILE_COPY_OVERWRITE, NULL, NULL, NULL, &error);
         if (!ok) message = g_strdup_printf("Could not export: %s",
@@ -3158,7 +3211,7 @@ static void export_page(App *app, bool as_markdown)
         GPtrArray *arguments = g_ptr_array_new_with_free_func(g_free);
         add_arg(arguments, engine ? engine : "distill");
         add_arg(arguments, "--markdown-from");
-        add_arg(arguments, page->template_path);
+        add_arg(arguments, template_path);
         add_arg(arguments, "--markdown");
         add_arg(arguments, destination);
         add_arg(arguments, "--url");
@@ -3192,6 +3245,12 @@ static void export_markdown_clicked(GtkWidget *widget, gpointer opaque)
 {
     (void)widget;
     export_page(opaque, true);
+}
+
+static void mode_clicked(GtkWidget *widget, gpointer opaque)
+{
+    (void)widget;
+    toggle_browse_mode(opaque);
 }
 
 static void external_clicked(GtkWidget *widget, gpointer opaque)
@@ -3362,6 +3421,10 @@ static GtkWidget *make_settings_button(App *app)
     GtkWidget *external = gtk_menu_item_new_with_label("Open externally");
     g_signal_connect(external, "activate", G_CALLBACK(external_clicked), app);
     gtk_menu_shell_append(GTK_MENU_SHELL(menu), external);
+
+    GtkWidget *mode_item = gtk_menu_item_new_with_label("Reader / Browse");
+    g_signal_connect(mode_item, "activate", G_CALLBACK(mode_clicked), app);
+    gtk_menu_shell_append(GTK_MENU_SHELL(menu), mode_item);
 
     DSearchProviders search_providers = d_search_providers_load();
     const DSearchProvider *selected_search = d_search_selected(&search_providers);
@@ -4329,8 +4392,8 @@ static int run_state_self_test(void)
 {
     DAppHistory history;
     d_app_history_init(&history);
-    bool ok = d_app_history_push(&history, "one", "one", "warm", 100, NULL) &&
-              d_app_history_push(&history, "two", "two", "night", 125, NULL) &&
+    bool ok = d_app_history_push(&history, "one", "one", "one-browse", "warm", 100, false, NULL) &&
+              d_app_history_push(&history, "two", "two", "two-browse", "night", 125, true, NULL) &&
               d_app_history_back(&history) &&
               d_app_history_current(&history) &&
               strcmp(d_app_history_current(&history)->url, "one") == 0 &&
