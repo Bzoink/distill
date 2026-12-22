@@ -21,6 +21,7 @@
 #include "distill_version.h"
 #include "page.h"
 #include "search.h"
+#include "settings.h"
 
 #include <cairo.h>
 #include <gtk/gtk.h>
@@ -894,10 +895,16 @@ static void add_arg(GPtrArray *arguments, const char *value)
     g_ptr_array_add(arguments, g_strdup(value ? value : ""));
 }
 
-/* One session for the life of the window. Each navigation is a separate
-   engine process, so without a shared cookie file a user who signs in is
-   signed out again by their next click. */
+/* One cookie jar for the life of the window, shared by the live page engines,
+   so a user who signs in is not signed out again by their next click. */
 static char *session_file = NULL;
+static char *storage_file = NULL;
+
+static const char *storage_file_path(void)
+{
+    if (!storage_file) storage_file = d_settings_storage_path();
+    return storage_file;
+}
 
 static const char *session_file_path(void)
 {
@@ -1023,6 +1030,7 @@ static void load_worker(GTask *task, gpointer source_object, gpointer task_data,
         .theme = request->theme,
         .zoom = request->zoom,
         .session_file = session_file_path(),
+        .storage_file = storage_file_path(),
         .width = request->width,
         .native_forms = true,
         .persistent = true,
@@ -4471,5 +4479,7 @@ int main(int argc, char **argv)
     int result = g_application_run(G_APPLICATION(application), 0, NULL);
     g_object_unref(application);
     session_file_discard();
+    g_free(storage_file);
+    storage_file = NULL;
     return result;
 }

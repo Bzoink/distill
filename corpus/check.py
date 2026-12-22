@@ -612,6 +612,29 @@ def check_action_replay(engine, port, cap_ms, timeout_s):
     return failures
 
 
+def check_storage_persistence(engine, port, cap_ms, timeout_s):
+    """localStorage survives a second run when a storage file is supplied."""
+    failures = []
+    scratch = tempfile.mkdtemp(prefix="distill-storage-")
+    storage = os.path.join(scratch, "storage.json")
+    url = f"http://127.0.0.1:{port}/66-storage-persist.html"
+    try:
+        for expected in ("STORAGE-FIRST", "STORAGE-RETURN:1"):
+            cmd = [engine, "--url", url, "--dump-dom", "--storage-file", storage,
+                   "--script-cap-ms", str(cap_ms)]
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s)
+            if r.returncode != 0:
+                failures.append(f"storage run exited {r.returncode}: {r.stderr.strip()[:200]}")
+                continue
+            if expected not in r.stdout:
+                failures.append(f"storage run did not contain {expected}")
+    except subprocess.TimeoutExpired:
+        failures.append(f"storage persistence timed out after {timeout_s}s")
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+    return failures
+
+
 def check_transport(engine, port, cap_ms, timeout_s):
     """A host that serves no TLS at all.
 
@@ -1632,6 +1655,17 @@ def main():
             if problems:
                 total_failed += len(problems)
                 gates_failed.append("action-replay")
+                print(f"  {label}  {RED}fail{RESET}")
+                for problem in problems:
+                    print(f"    {RED}{problem}{RESET}")
+            else:
+                print(f"  {label}  {GREEN}pass{RESET}\n")
+            problems = check_storage_persistence(engine, port,
+                                                 manifest.get("settle_cap_ms", 5000), args.timeout)
+            label = "storage    Local storage persistence"
+            if problems:
+                total_failed += len(problems)
+                gates_failed.append("storage-persistence")
                 print(f"  {label}  {RED}fail{RESET}")
                 for problem in problems:
                     print(f"    {RED}{problem}{RESET}")

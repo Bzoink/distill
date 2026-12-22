@@ -1,0 +1,133 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Phase 9 browser APIs</title>
+<style>
+  #hidden { display: none; }
+  .invisible { visibility: hidden; }
+  #tall { height: 300px; }
+  @media (max-width: 900px) { #responsive { display: none; } }
+</style>
+<main>
+  <h1>Phase 9 browser APIs</h1>
+  <p id="out">pending</p>
+  <p id="geometry">pending</p>
+  <p id="style">pending</p>
+  <p id="observer">pending</p>
+  <p id="history">pending</p>
+  <p id="media">pending</p>
+  <p id="intersection">pending</p>
+  <p id="event">pending</p>
+  <p class="invisible">invisible</p>
+  <div id="hidden">hidden</div>
+  <div id="tall"></div>
+  <div id="responsive">responsive</div>
+  <div id="visible" style="width: 120px; height: 40px">visible</div>
+  <div id="stage"></div>
+  <div id="target" style="height: 20px">target</div>
+  <div style="height: 3000px"></div>
+</main>
+<script>
+  (function () {
+    const results = {};
+    const visible = document.getElementById('visible');
+    const rect = visible.getBoundingClientRect();
+    const hidden = document.getElementById('hidden');
+    const hiddenRect = hidden.getBoundingClientRect();
+    const tall = document.getElementById('tall').getBoundingClientRect();
+    results.geometry = rect.width === 120 && rect.height === 40 &&
+      visible.offsetWidth === 120 && visible.offsetHeight === 40 &&
+      hiddenRect.width === 0 && hiddenRect.height === 0 &&
+      tall.height === 300 && visible.offsetTop > 0;
+    document.getElementById('geometry').textContent = results.geometry
+      ? 'GEOMETRY-OK'
+      : 'GEOMETRY-FAIL ' + JSON.stringify({rect, hiddenRect, tall, offsetTop: visible.offsetTop});
+
+    const styleHidden = getComputedStyle(hidden).display;
+    const styleInvisible = getComputedStyle(document.querySelector('.invisible')).visibility;
+    const styleVisible = getComputedStyle(visible).width;
+    results.style = styleHidden === 'none' && styleInvisible === 'hidden' && styleVisible === '120px';
+    document.getElementById('style').textContent = results.style
+      ? 'STYLE-OK'
+      : 'STYLE-FAIL ' + styleHidden + '/' + styleInvisible + '/' + styleVisible;
+
+    const stage = document.getElementById('stage');
+    const mo = new MutationObserver(function () {});
+    mo.observe(stage, {childList: true, attributes: true, subtree: true, attributeOldValue: true});
+    const child = document.createElement('span');
+    child.textContent = 'x';
+    stage.appendChild(child);
+    child.setAttribute('data-x', '1');
+    child.setAttribute('data-x', '2');
+    stage.removeChild(child);
+    const syncRecords = mo.takeRecords();
+    results.mutation = syncRecords.length >= 3 &&
+      syncRecords.some(r => r.type === 'childList' && r.addedNodes.length === 1) &&
+      syncRecords.some(r => r.type === 'attributes' && r.attributeName === 'data-x' && r.oldValue === '1');
+    document.getElementById('observer').textContent = results.mutation
+      ? 'MUTATION-OK (' + syncRecords.length + ')'
+      : 'MUTATION-FAIL (' + syncRecords.length + ')';
+
+    let popstates = 0;
+    window.addEventListener('popstate', function () { popstates++; });
+    history.pushState({n: 1}, '', '?phase9=1');
+    history.pushState({n: 2}, '', '?phase9=2');
+    const afterPush = location.search === '?phase9=2' && history.length === 3;
+    history.back();
+    const afterBack = location.search === '?phase9=1' && history.state && history.state.n === 1 && popstates === 1;
+    history.forward();
+    const afterForward = location.search === '?phase9=2' && history.state && history.state.n === 2 && popstates === 2;
+    history.go(-2);
+    const afterGo = location.search === '' && history.state === null && popstates === 3;
+    results.history = afterPush && afterBack && afterForward && afterGo;
+    document.getElementById('history').textContent = results.history
+      ? 'HISTORY-OK'
+      : 'HISTORY-FAIL ' + JSON.stringify({afterPush, afterBack, afterForward, afterGo, search: location.search, state: history.state, popstates});
+
+    const mq = matchMedia('(max-width: 900px)');
+    const initialMatches = mq.matches === false;
+    let changes = 0;
+    mq.addEventListener('change', function () { changes++; });
+    window.resizeTo(800, 600);
+    const afterResize = mq.matches === true && window.innerWidth === 800 && window.innerHeight === 600 && changes === 1;
+    const responsiveHidden = getComputedStyle(document.getElementById('responsive')).display === 'none';
+    window.resizeBy(200, 100);
+    const afterResizeBy = mq.matches === false && window.innerWidth === 1000 && window.innerHeight === 700 && changes === 2;
+    results.media = initialMatches && afterResize && afterResizeBy && responsiveHidden;
+    document.getElementById('media').textContent = results.media
+      ? 'MEDIA-OK'
+      : 'MEDIA-FAIL ' + JSON.stringify({initialMatches, afterResize, afterResizeBy, changes, responsiveHidden, innerWidth: window.innerWidth, matches: mq.matches});
+
+    const target = document.getElementById('target');
+    let sawFalse = false, sawTrue = false, initial = false;
+    const io = new IntersectionObserver(function (entries) {
+      for (const entry of entries) {
+        if (entry.isIntersecting) {
+          if (initial) sawTrue = true;
+          initial = true;
+        } else {
+          sawFalse = true;
+        }
+      }
+    });
+    io.observe(target);
+    window.scrollTo(0, 2000);
+    window.scrollTo(0, 0);
+    results.intersection = sawFalse && sawTrue;
+    document.getElementById('intersection').textContent = results.intersection
+      ? 'INTERSECTION-OK'
+      : 'INTERSECTION-FAIL ' + JSON.stringify({sawFalse, sawTrue, initial});
+    const bubble = [];
+    const bubbleParent = document.createElement('div');
+    const bubbleChild = document.createElement('button');
+    bubbleParent.appendChild(bubbleChild);
+    document.getElementById('stage').appendChild(bubbleParent);
+    bubbleParent.addEventListener('click', function () { bubble.push('parent'); });
+    bubbleChild.addEventListener('click', function () { bubble.push('child'); });
+    document.addEventListener('click', function () { bubble.push('document'); });
+    window.addEventListener('click', function () { bubble.push('window'); });
+    bubbleChild.dispatchEvent(new Event('click', {bubbles: true, cancelable: true}));
+    const propagated = bubble.join(',') === 'child,parent,document,window';
+    document.getElementById('event').textContent = propagated ? 'EVENT-OK' : 'EVENT-FAIL ' + bubble.join(',');
+    document.getElementById('out').textContent = 'PHASE9-OK';
+  })();
+</script>

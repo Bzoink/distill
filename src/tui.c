@@ -123,6 +123,7 @@ typedef struct {
     int zoom;
     char *engine;
     char *session_file;
+    char *storage_file;
     int search_cycle;
 
     DShellNav nav;
@@ -606,7 +607,8 @@ static void start_navigation(const char *url, const char *method, const char *bo
                              bool https_guessed, DNavKind kind)
 {
     DNavOptions options = {.engine = tui.engine, .theme = tui.theme, .zoom = tui.zoom,
-                           .session_file = tui.session_file, .persistent = true};
+                           .session_file = tui.session_file, .storage_file = tui.storage_file,
+                           .persistent = true};
     char *error = NULL;
     if (!d_nav_start(&tui.nav, &options, url, method, body, https_guessed, kind, &error)) {
         set_status("%s", error);
@@ -2235,6 +2237,7 @@ int main(int argc, char **argv)
     d_proc_set_environment("TMPDIR", run_directory);
     tui.session_file = private_temp("distill-session");
     if (tui.session_file) snprintf(session_path, sizeof(session_path), "%s", tui.session_file);
+    tui.storage_file = d_settings_storage_path();
     if (!terminal_open()) { free(start); return 1; }
 
     if (url_argument) {
@@ -2300,6 +2303,7 @@ int main(int argc, char **argv)
     page_free_state(&tui.page);
     d_app_history_clear(&tui.history, dispose_history_page);
     if (tui.session_file) { d_fs_remove(tui.session_file); free(tui.session_file); }
+    free(tui.storage_file);
     session_path[0] = '\0';
     /* Empty by now if nothing leaked; a failure here is a leak to find. */
     if (!d_fs_remove_directory(run_directory))

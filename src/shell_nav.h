@@ -23,6 +23,7 @@ typedef struct {
     const char *theme;
     int zoom;
     const char *session_file;  /* NULL for none */
+    const char *storage_file;  /* persistent localStorage, NULL for memory only */
     int width;                 /* 0 to leave the engine's default */
     bool native_forms;         /* the shell draws form controls itself */
     bool persistent;           /* keep the engine alive for live actions */

@@ -185,6 +185,7 @@ static struct {
     int zoom;
     char *engine;
     char *session_file;
+    char *storage_file;
     DShellNav nav;
 
     PromptKind prompt;
@@ -702,8 +703,8 @@ static void start_navigation(const char *url, const char *method, const char *bo
                              bool https_guessed, DNavKind kind)
 {
     DNavOptions options = {.engine = fb.engine, .theme = fb.theme, .zoom = fb.zoom,
-                           .session_file = fb.session_file, .width = fb.mode.width,
-                           .native_forms = true, .persistent = true};
+                           .session_file = fb.session_file, .storage_file = fb.storage_file,
+                           .width = fb.mode.width, .native_forms = true, .persistent = true};
     char *error = NULL;
     if (!d_nav_start(&fb.nav, &options, url, method, body, https_guessed, kind, &error)) {
         set_status("%s", error);
@@ -3627,6 +3628,7 @@ int main(int argc, char **argv)
     d_proc_set_environment("TMPDIR", run_directory);
     fb.session_file = d_fs_private_file(NULL, "distill-session");
     if (fb.session_file) snprintf(session_path, sizeof(session_path), "%s", fb.session_file);
+    fb.storage_file = d_settings_storage_path();
     /* Where the platform cannot catch a crash, the shell still runs; it just
        cannot put the console back after one. */
     d_proc_on_fatal_signal(emergency_restore);
@@ -3710,6 +3712,7 @@ int main(int argc, char **argv)
     if (fb.screen) d_render_destroy(fb.screen);
     d_app_history_clear(&fb.history, dispose_history_page);
     if (fb.session_file) { d_fs_remove(fb.session_file); free(fb.session_file); }
+    free(fb.storage_file);
     session_path[0] = '\0';
     if (!d_fs_remove_directory(run_directory))
         fprintf(stderr, "distill-fb: %s was not empty on exit\n", run_directory);

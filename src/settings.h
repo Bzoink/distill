@@ -37,4 +37,8 @@ bool d_settings_save(const DSettings *settings);
    Caller frees. */
 char *d_settings_default_path(void);
 
+/* The sibling storage.json holding persistent localStorage; the directory is
+   created when possible. Caller frees. */
+char *d_settings_storage_path(void);
+
 #endif

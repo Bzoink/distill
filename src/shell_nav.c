@@ -114,6 +114,7 @@ bool d_nav_start(DShellNav *nav, const DNavOptions *options, const char *url,
     if (method && *method) d_request_file_add(&request, "request-method", method);
     if (body_path) d_request_file_add(&request, "request-data-file", body_path);
     if (options->session_file) d_request_file_add(&request, "session-file", options->session_file);
+    if (options->storage_file) d_request_file_add(&request, "storage-file", options->storage_file);
     d_request_file_add(&request, "script-cap-ms", "5000");
     char *request_path = d_request_file_write(&request);
     const char *argv[] = {options->engine, "--request", request_path, NULL};

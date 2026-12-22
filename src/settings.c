@@ -23,6 +23,18 @@ char *d_settings_default_path(void)
     return d_cat2(home && *home ? home : ".", "/.config/distill/settings.ini");
 }
 
+char *d_settings_storage_path(void)
+{
+    char *settings = d_settings_default_path();
+    char *slash = strrchr(settings, '/');
+    if (!slash) return d_cat2(settings, ".storage.json");
+    *slash = '\0';
+    if (*settings) d_fs_make_directories(settings);
+    char *path = d_cat2(settings, "/storage.json");
+    free(settings);
+    return path;
+}
+
 static void push_line(DSettings *settings, size_t at, char *line)
 {
     d_vec_reserve((void **)&settings->lines, &settings->capacity, settings->count,

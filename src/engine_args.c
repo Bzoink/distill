@@ -167,6 +167,7 @@ int d_engine_args_parse(DEngineArgs *args, int argc, const char *const *argv, ch
         else if (d_eq(t[i], "--search-snippet-field") && more) r->search_snippet_field = t[++i];
         else if (d_eq(t[i], "--search-json")) r->search_json = true;
         else if (d_eq(t[i], "--session-file") && more) r->session_file = t[++i];
+        else if (d_eq(t[i], "--storage-file") && more) r->storage_file = t[++i];
         else if (d_eq(t[i], "--script-cap-ms") && more) r->cap_ms = strtoull(t[++i], NULL, 10);
         else if (d_eq(t[i], "--memory-limit-mb") && more) r->memory_mb = strtoull(t[++i], NULL, 10);
         else if (d_eq(t[i], "--max-scripts") && more) r->max_scripts = strtoull(t[++i], NULL, 10);
@@ -232,7 +233,7 @@ void d_engine_args_free(DEngineArgs *args)
 
 void d_engine_args_usage(FILE *out, const char *program)
 {
-    fprintf(out, "usage: %s --url URL [--dump-dom|--extract|--render FILE|--template FILE|--browse-template FILE|--markdown FILE|--dump-cells FILE|--viewer FILE|--fetch-media FILE] [--browse] [--media-index N] [--save-media FILE] [--width N] [--height N|0] [--font-dir DIR] [--theme warm|night|paper] [--zoom PERCENT] [--native-forms] [--progress] [--https-optional] [--request-method GET|POST] [--request-data DATA|--request-data-file FILE|-] [--session-file FILE] [--script-cap-ms N] [--memory-limit-mb N] [--max-scripts N] [--max-fetches N] [--js-stack-kib N] [--request FILE|-] [--version]\n", program);
+    fprintf(out, "usage: %s --url URL [--dump-dom|--extract|--render FILE|--template FILE|--browse-template FILE|--markdown FILE|--dump-cells FILE|--viewer FILE|--fetch-media FILE] [--browse] [--media-index N] [--save-media FILE] [--width N] [--height N|0] [--font-dir DIR] [--theme warm|night|paper] [--zoom PERCENT] [--native-forms] [--progress] [--https-optional] [--request-method GET|POST] [--request-data DATA|--request-data-file FILE|-] [--session-file FILE] [--storage-file FILE] [--script-cap-ms N] [--memory-limit-mb N] [--max-scripts N] [--max-fetches N] [--js-stack-kib N] [--request FILE|-] [--version]\n", program);
     fprintf(out, "  --request FILE        read the options from FILE, or stdin when FILE is \"-\": one per\n"
         "                        line, the name without its dashes and then its value, so a\n"
         "                        request never has to go on the command line.\n");
@@ -258,6 +259,7 @@ void d_engine_args_usage(FILE *out, const char *program)
         "  --js-stack-kib N      how deep JavaScript may recurse, in KiB of native stack;\n"
         "                        default: the stack limit less 1 MiB.\n");
     fprintf(out, "  --session-file FILE   keep cookies across runs, so a login survives the next navigation.\n");
+    fprintf(out, "  --storage-file FILE   keep localStorage across runs in this private JSON file.\n");
     fprintf(out, "                        Created mode 600 and refused if others can read it.\n");
     fprintf(out, "  --request-data-file F read the POST body from a file, or from stdin when F is \"-\".\n");
     fprintf(out, "                        Prefer this for credentials: --request-data puts them in argv,\n");

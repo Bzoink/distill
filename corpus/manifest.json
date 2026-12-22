@@ -1874,6 +1874,35 @@
         {"stage": "dom", "selector": "#out", "expect": "\"historyState\":2"},
         {"stage": "dom", "selector": "#out", "expect": "\"historySearch\":\"?page=2\""}
       ]
+    },
+    {
+      "id": "65-phase9-apis",
+      "path": "65-phase9-apis.html",
+      "gate": true,
+      "plan_section": "Browser API compatibility",
+      "exercises": ["element-geometry", "getComputedStyle", "MutationObserver", "history-stack", "matchMedia-change", "viewport-resize", "IntersectionObserver-transitions", "event-propagation"],
+      "why": "Geometry and computed styles come from a bounded layout model, mutations deliver real records, history supports back/forward/go, media queries follow viewport changes, and intersection observers report scroll transitions.",
+      "assertions": [
+        {"stage": "dom", "selector": "#geometry", "expect": "GEOMETRY-OK"},
+        {"stage": "dom", "selector": "#style", "expect": "STYLE-OK"},
+        {"stage": "dom", "selector": "#observer", "expect": "MUTATION-OK"},
+        {"stage": "dom", "selector": "#history", "expect": "HISTORY-OK"},
+        {"stage": "dom", "selector": "#media", "expect": "MEDIA-OK"},
+        {"stage": "dom", "selector": "#intersection", "expect": "INTERSECTION-OK"},
+        {"stage": "dom", "selector": "#event", "expect": "EVENT-OK"},
+        {"stage": "dom", "selector": "#out", "expect": "PHASE9-OK"}
+      ]
+    },
+    {
+      "id": "66-storage-persist",
+      "path": "66-storage-persist.html",
+      "gate": true,
+      "plan_section": "Browser API compatibility",
+      "exercises": ["localStorage", "storage-persistence"],
+      "why": "localStorage is readable in the same run and, when a storage file is supplied, survives the next engine run.",
+      "assertions": [
+        {"stage": "dom", "selector": "#out", "expect": "STORAGE-FIRST"}
+      ]
     }
   ],
   "live": [

@@ -1,0 +1,13 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Persistent local storage</title>
+<p id="out">pending</p>
+<script>
+  var previous = localStorage.getItem('distill-persist');
+  if (previous === null) {
+    localStorage.setItem('distill-persist', '1');
+    document.getElementById('out').textContent = 'STORAGE-FIRST';
+  } else {
+    document.getElementById('out').textContent = 'STORAGE-RETURN:' + previous;
+  }
+</script>
