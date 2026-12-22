@@ -1,0 +1,43 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Prismic embedded</title>
+<main><h1>Prismic embedded</h1><p>Server shell paragraph.</p></main>
+<script id="__NEXT_DATA__" type="application/json">
+{
+  "props": {
+    "pageProps": {
+      "path": "/57-prismic-embedded.html",
+      "doc": {
+        "type": "dynamic-page",
+        "lang": "nl-be",
+        "data": {
+          "slices": [
+            {
+              "slice_type": "hero",
+              "variation": "default",
+              "primary": {
+                "title": [{"type": "heading1", "text": "Prismic slice heading", "spans": []}],
+                "description": [{"type": "paragraph", "text": "Prismic slice paragraph.", "spans": [{"start": 0, "end": 6, "type": "hyperlink", "data": {"url": "/prismic-link"}}]}],
+                "image": {"url": "/images/shore.png", "alt": "Prismic image alt"},
+                "duplicate": [{"type": "paragraph", "text": "Duplicate embedded paragraph.", "spans": []}]
+              },
+              "items": []
+            },
+            {
+              "slice_type": "information",
+              "variation": "default",
+              "primary": {
+                "heading": [{"type": "heading2", "text": "Information heading", "spans": []}],
+                "body": [{"type": "paragraph", "text": "Information paragraph.", "spans": []}],
+                "duplicate": [{"type": "paragraph", "text": "Duplicate embedded paragraph.", "spans": []}],
+                "link": {"link_type": "Web", "url": "/info-link", "text": "Info link"}
+              },
+              "items": []
+            }
+          ]
+        }
+      }
+    }
+  }
+}
+</script>

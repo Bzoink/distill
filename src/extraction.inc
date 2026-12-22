@@ -590,7 +590,8 @@ static void embedded_add_media(Engine *engine, EmbeddedCandidate *candidate,
 
 static char *embedded_nested_url(Engine *engine, JSValueConst value)
 {
-    const char *names[] = {"url", "href", "src", "imageUrl", "targetUrl", "selectOptionValue", "path"};
+    const char *names[] = {"url", "href", "src", "imageUrl", "targetUrl", "selectOptionValue",
+                          "path", "filename"};
     char *direct = embedded_property_string(engine, value, names, sizeof(names) / sizeof(*names));
     if (*direct || !JS_IsObject(value)) return direct;
     const char *objects[] = {"url", "link", "target", "image", "asset", "file", "fields"};
@@ -779,17 +780,9 @@ static void embedded_map_region(Engine *engine, EmbeddedCandidate *candidate,
     JS_FreeValue(engine->context, data);
 }
 
-static bool embedded_route_matches(Engine *engine, JSValueConst page_props)
+static bool embedded_path_matches(Engine *engine, const char *wanted_raw)
 {
-    JSValue path_value = embedded_property(engine, page_props, "path");
-    if (!JS_IsString(path_value)) {
-        JS_FreeValue(engine->context, path_value);
-        return true;
-    }
-    char *raw = js_string(engine->context, path_value);
-    char *wanted = d_trim(raw);
-    free(raw);
-    JS_FreeValue(engine->context, path_value);
+    char *wanted = d_trim(wanted_raw ? wanted_raw : "");
     if (!*wanted) { free(wanted); return true; }
     /* A saved response opened as file:// has no HTTP path to compare with
        the route recorded by Next.js. Its canonical URL/base identifies the
@@ -805,6 +798,351 @@ static bool embedded_route_matches(Engine *engine, JSValueConst page_props)
     bool matches = d_eq(wanted, actual);
     free(wanted); free(actual);
     return matches;
+}
+
+static bool embedded_route_matches(Engine *engine, JSValueConst page_props)
+{
+    JSValue path_value = embedded_property(engine, page_props, "path");
+    if (!JS_IsString(path_value)) {
+        JS_FreeValue(engine->context, path_value);
+        return true;
+    }
+    char *raw = js_string(engine->context, path_value);
+    bool matches = embedded_path_matches(engine, raw);
+    free(raw);
+    JS_FreeValue(engine->context, path_value);
+    return matches;
+}
+
+static char *embedded_first_link_in_spans(Engine *engine, JSValueConst item)
+{
+    JSValue spans = embedded_property(engine, item, "spans");
+    char *found = d_strdup("");
+    if (JS_IsArray(spans)) {
+        int64_t count = json_array_length_for_context(engine->context, spans);
+        for (int64_t i = 0; i < count && !*found; ++i) {
+            JSValue span = JS_GetPropertyUint32(engine->context, spans, (uint32_t)i);
+            if (JS_IsObject(span) && !JS_IsArray(span)) {
+                JSValue data = embedded_property(engine, span, "data");
+                if (JS_IsObject(data)) {
+                    const char *names[] = {"url", "href"};
+                    char *direct = embedded_property_string(engine, data, names, 2);
+                    if (*direct) { free(found); found = direct; }
+                    else {
+                        free(direct);
+                        JSValue link = embedded_property(engine, data, "link");
+                        if (JS_IsObject(link)) {
+                            char *nested = embedded_nested_url(engine, link);
+                            if (*nested) { free(found); found = nested; }
+                            else free(nested);
+                        }
+                        JS_FreeValue(engine->context, link);
+                    }
+                }
+                JS_FreeValue(engine->context, data);
+            }
+            JS_FreeValue(engine->context, span);
+        }
+    }
+    JS_FreeValue(engine->context, spans);
+    return found;
+}
+
+static bool prismic_is_rich_text_array(Engine *engine, JSValueConst value)
+{
+    if (!JS_IsArray(value)) return false;
+    if (json_array_length_for_context(engine->context, value) <= 0) return false;
+    JSValue first = JS_GetPropertyUint32(engine->context, value, 0);
+    bool rich = false;
+    if (JS_IsObject(first) && !JS_IsArray(first)) {
+        JSValue type = embedded_property(engine, first, "type");
+        JSValue text = embedded_property(engine, first, "text");
+        rich = JS_IsString(type) && JS_IsString(text);
+        JS_FreeValue(engine->context, type);
+        JS_FreeValue(engine->context, text);
+    }
+    JS_FreeValue(engine->context, first);
+    return rich;
+}
+
+static void prismic_map_rich_text(Engine *engine, EmbeddedCandidate *candidate,
+                                  JSValueConst value, size_t *rejected)
+{
+    int64_t count = json_array_length_for_context(engine->context, value);
+    for (int64_t i = 0; i < count && candidate->nodes < DISTILL_EMBEDDED_NODES; ++i) {
+        JSValue item = JS_GetPropertyUint32(engine->context, value, (uint32_t)i);
+        if (JS_IsObject(item) && !JS_IsArray(item)) {
+            char *type = embedded_property_string(engine, item, (const char *[]){"type"}, 1);
+            char *text = embedded_property_string(engine, item, (const char *[]){"text"}, 1);
+            if (*text) {
+                const char *block = "p";
+                if (d_starts(type, "heading1") || d_starts(type, "heading2")) block = "h2";
+                else if (d_starts(type, "heading")) block = "h3";
+                else if (d_eq(type, "list-item") || d_eq(type, "o-list-item")) block = "li";
+                else if (d_eq(type, "preformatted")) block = "pre";
+                else if (d_eq(type, "quote")) block = "blockquote";
+                char *url = embedded_first_link_in_spans(engine, item);
+                embedded_add_block(engine, candidate, block, text, url, rejected);
+                free(url);
+            }
+            free(type);
+            free(text);
+        }
+        JS_FreeValue(engine->context, item);
+    }
+}
+
+static bool prismic_key_is_metadata(const char *key)
+{
+    static const char *const keys[] = {
+        "type", "slice_type", "variation", "slice_label", "id", "uid", "lang",
+        "link_type", "kind", "version", "alternate_languages", "data", "primary",
+        "items", "slices"
+    };
+    for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); ++i)
+        if (d_eq(key, keys[i])) return true;
+    return false;
+}
+
+static bool prismic_key_is_text(const char *key)
+{
+    return d_contains(key, "title") || d_contains(key, "headline") ||
+           d_contains(key, "heading") || d_contains(key, "description") ||
+           d_contains(key, "text") || d_contains(key, "body") ||
+           d_contains(key, "paragraph") || d_contains(key, "caption") ||
+           d_contains(key, "summary") || d_contains(key, "quote") ||
+           d_contains(key, "label");
+}
+
+static bool prismic_key_is_image(const char *key)
+{
+    return d_contains(key, "image") || d_contains(key, "media") ||
+           d_contains(key, "asset") || d_contains(key, "photo");
+}
+
+static void prismic_map_object_fields(Engine *engine, EmbeddedCandidate *candidate,
+                                      JSValueConst object, size_t *rejected,
+                                      unsigned depth);
+
+static void prismic_map_value(Engine *engine, EmbeddedCandidate *candidate,
+                              JSValueConst value, const char *key,
+                              size_t *rejected, unsigned depth)
+{
+    if (depth > 10 || candidate->nodes >= DISTILL_EMBEDDED_NODES || prismic_key_is_metadata(key))
+        return;
+    if (JS_IsString(value)) {
+        if (!prismic_key_is_text(key)) return;
+        char *text = js_string(engine->context, value);
+        char *clean = d_trim(text);
+        free(text);
+        if (*clean) {
+            const char *block = (d_contains(key, "title") || d_contains(key, "headline") ||
+                                 d_contains(key, "heading")) ? "h2" : "p";
+            embedded_add_block(engine, candidate, block, clean, "", rejected);
+            ++candidate->nodes;
+        }
+        free(clean);
+        return;
+    }
+    if (JS_IsArray(value)) {
+        if (prismic_is_rich_text_array(engine, value)) {
+            prismic_map_rich_text(engine, candidate, value, rejected);
+            return;
+        }
+        int64_t count = json_array_length_for_context(engine->context, value);
+        for (int64_t i = 0; i < count && candidate->nodes < DISTILL_EMBEDDED_NODES; ++i) {
+            JSValue item = JS_GetPropertyUint32(engine->context, value, (uint32_t)i);
+            if (JS_IsObject(item) && !JS_IsArray(item)) {
+                char *item_url = embedded_nested_url(engine, item);
+                char *item_label = embedded_nested_label(engine, item);
+                if (*item_url && *item_label) {
+                    embedded_add_block(engine, candidate, "p", item_label, item_url, rejected);
+                    embedded_add_link(engine, candidate, item_label, item_url, rejected);
+                    ++candidate->nodes;
+                } else {
+                    prismic_map_object_fields(engine, candidate, item, rejected, depth + 1);
+                }
+                free(item_url);
+                free(item_label);
+            }
+            JS_FreeValue(engine->context, item);
+        }
+        return;
+    }
+    if (!JS_IsObject(value)) return;
+    char *url = embedded_nested_url(engine, value);
+    if (*url && prismic_key_is_image(key)) {
+        const char *alt_names[] = {"alt", "altText", "description", "title", "caption"};
+        char *alt = embedded_property_string(engine, value, alt_names,
+                                             sizeof(alt_names) / sizeof(alt_names[0]));
+        embedded_add_media(engine, candidate, url, alt, rejected);
+        free(alt); free(url);
+        ++candidate->nodes;
+        return;
+    }
+    char *label = embedded_nested_label(engine, value);
+    if (*url && *label) {
+        embedded_add_block(engine, candidate, "p", label, url, rejected);
+        embedded_add_link(engine, candidate, label, url, rejected);
+        free(label); free(url);
+        ++candidate->nodes;
+        return;
+    }
+    free(label); free(url);
+    prismic_map_object_fields(engine, candidate, value, rejected, depth + 1);
+}
+
+static void prismic_map_object_fields(Engine *engine, EmbeddedCandidate *candidate,
+                                      JSValueConst object, size_t *rejected,
+                                      unsigned depth)
+{
+    if (!JS_IsObject(object) || JS_IsArray(object) || depth > 10 ||
+        candidate->nodes++ >= DISTILL_EMBEDDED_NODES) return;
+    JSPropertyEnum *properties = NULL;
+    uint32_t count = 0;
+    if (JS_GetOwnPropertyNames(engine->context, &properties, &count, object,
+                               JS_GPN_STRING_MASK | JS_GPN_ENUM_ONLY) < 0) return;
+    for (uint32_t i = 0; i < count && candidate->nodes < DISTILL_EMBEDDED_NODES; ++i) {
+        const char *name = JS_AtomToCString(engine->context, properties[i].atom);
+        JSValue child = JS_GetProperty(engine->context, object, properties[i].atom);
+        if (name) prismic_map_value(engine, candidate, child, name, rejected, depth + 1);
+        JS_FreeValue(engine->context, child);
+        if (name) JS_FreeCString(engine->context, name);
+    }
+    for (uint32_t i = 0; i < count; ++i) JS_FreeAtom(engine->context, properties[i].atom);
+    js_free(engine->context, properties);
+}
+
+static void prismic_map_slice(Engine *engine, EmbeddedCandidate *candidate,
+                              JSValueConst slice, size_t *rejected)
+{
+    if (!JS_IsObject(slice) || JS_IsArray(slice)) return;
+    char *slice_type = embedded_property_string(engine, slice, (const char *[]){"slice_type"}, 1);
+    const char *supported[] = {"hero", "information", "text", "rich_text", "quote",
+                               "image", "gallery", "call_to_action", "cards", "featured", "faq"};
+    bool known = false;
+    for (size_t i = 0; i < sizeof(supported) / sizeof(supported[0]); ++i)
+        if (d_eq(slice_type, supported[i])) { known = true; break; }
+    if (!known) {
+        if (*slice_type) embedded_add_unknown(candidate, slice_type);
+        free(slice_type);
+        return;
+    }
+    free(slice_type);
+    JSValue primary = embedded_property(engine, slice, "primary");
+    if (JS_IsObject(primary) && !JS_IsArray(primary))
+        prismic_map_object_fields(engine, candidate, primary, rejected, 0);
+    JS_FreeValue(engine->context, primary);
+    JSValue items = embedded_property(engine, slice, "items");
+    if (JS_IsArray(items)) {
+        int64_t count = json_array_length_for_context(engine->context, items);
+        for (int64_t i = 0; i < count && candidate->nodes < DISTILL_EMBEDDED_NODES; ++i) {
+            JSValue item = JS_GetPropertyUint32(engine->context, items, (uint32_t)i);
+            if (JS_IsObject(item) && !JS_IsArray(item))
+                prismic_map_object_fields(engine, candidate, item, rejected, 0);
+            JS_FreeValue(engine->context, item);
+        }
+    }
+    JS_FreeValue(engine->context, items);
+}
+
+static bool prismic_adapter(Engine *engine, EmbeddedCandidate *candidate,
+                            JSValueConst page_props, size_t *rejected)
+{
+    JSValue doc = embedded_property(engine, page_props, "doc");
+    if (!JS_IsObject(doc) || JS_IsArray(doc)) {
+        JS_FreeValue(engine->context, doc);
+        return false;
+    }
+    char *type = embedded_property_string(engine, doc, (const char *[]){"type"}, 1);
+    JSValue data = embedded_property(engine, doc, "data");
+    JSValue slices = embedded_property(engine, data, "slices");
+    int64_t count = JS_IsArray(slices) ? json_array_length_for_context(engine->context, slices) : 0;
+    bool ok = *type && count > 0 && embedded_route_matches(engine, page_props);
+    if (!ok) {
+        free(type);
+        JS_FreeValue(engine->context, slices);
+        JS_FreeValue(engine->context, data);
+        JS_FreeValue(engine->context, doc);
+        return false;
+    }
+    candidate->matched = true;
+    free(candidate->adapter); candidate->adapter = d_strdup("prismic-slices");
+    free(candidate->version); candidate->version = d_strdup("1");
+    const char *title_names[] = {"title", "headline", "pageTitle"};
+    char *title = embedded_property_string(engine, data, title_names, 3);
+    if (*title) { free(candidate->title); candidate->title = title; }
+    else free(title);
+    for (int64_t i = 0; i < count && candidate->nodes < DISTILL_EMBEDDED_NODES; ++i) {
+        JSValue slice = JS_GetPropertyUint32(engine->context, slices, (uint32_t)i);
+        prismic_map_slice(engine, candidate, slice, rejected);
+        JS_FreeValue(engine->context, slice);
+    }
+    free(type);
+    JS_FreeValue(engine->context, slices);
+    JS_FreeValue(engine->context, data);
+    JS_FreeValue(engine->context, doc);
+    return true;
+}
+
+static void storyblok_map_value(Engine *engine, EmbeddedCandidate *candidate,
+                                JSValueConst value, size_t *rejected, unsigned depth)
+{
+    if (depth > 10 || candidate->nodes >= DISTILL_EMBEDDED_NODES) return;
+    if (JS_IsArray(value)) {
+        int64_t count = json_array_length_for_context(engine->context, value);
+        for (int64_t i = 0; i < count && candidate->nodes < DISTILL_EMBEDDED_NODES; ++i) {
+            JSValue item = JS_GetPropertyUint32(engine->context, value, (uint32_t)i);
+            storyblok_map_value(engine, candidate, item, rejected, depth + 1);
+            JS_FreeValue(engine->context, item);
+        }
+        return;
+    }
+    if (!JS_IsObject(value)) return;
+    embedded_map_object(engine, candidate, value, "storyblok", rejected, depth);
+    const char *extra[] = {"attrs", "body", "blocks", "content", "items", "columns", "cards"};
+    for (size_t i = 0; i < sizeof(extra) / sizeof(extra[0]); ++i) {
+        JSValue child = embedded_property(engine, value, extra[i]);
+        if (JS_IsArray(child) || (JS_IsObject(child) && !JS_IsString(child)))
+            storyblok_map_value(engine, candidate, child, rejected, depth + 1);
+        JS_FreeValue(engine->context, child);
+    }
+}
+
+static bool storyblok_adapter(Engine *engine, EmbeddedCandidate *candidate,
+                              JSValueConst page_props, size_t *rejected)
+{
+    JSValue story = embedded_property(engine, page_props, "story");
+    if (!JS_IsObject(story) || JS_IsArray(story)) {
+        JS_FreeValue(engine->context, story);
+        return false;
+    }
+    JSValue content = embedded_property(engine, story, "content");
+    JSValue blocks = embedded_property(engine, content, "blocks");
+    int64_t count = JS_IsArray(blocks) ? json_array_length_for_context(engine->context, blocks) : 0;
+    bool ok = count > 0 && embedded_route_matches(engine, page_props);
+    if (!ok) {
+        JS_FreeValue(engine->context, blocks);
+        JS_FreeValue(engine->context, content);
+        JS_FreeValue(engine->context, story);
+        return false;
+    }
+    candidate->matched = true;
+    free(candidate->adapter); candidate->adapter = d_strdup("storyblok-story");
+    free(candidate->version); candidate->version = d_strdup("1");
+    const char *title_names[] = {"name", "title", "headline"};
+    char *title = embedded_property_string(engine, story, title_names, 3);
+    if (*title) { free(candidate->title); candidate->title = title; }
+    else free(title);
+    for (int64_t i = 0; i < count && candidate->nodes < DISTILL_EMBEDDED_NODES; ++i) {
+        JSValue block = JS_GetPropertyUint32(engine->context, blocks, (uint32_t)i);
+        storyblok_map_value(engine, candidate, block, rejected, 0);
+        JS_FreeValue(engine->context, block);
+    }
+    JS_FreeValue(engine->context, blocks);
+    JS_FreeValue(engine->context, content);
+    JS_FreeValue(engine->context, story);
+    return true;
 }
 
 /* The embedded-state survey.
@@ -991,12 +1329,7 @@ static EmbeddedCandidate embedded_candidate(Engine *engine, lxb_dom_node_t *root
         char *body = d_trim(text); free(text);
         if (!*body) { free(body); free(locator); continue; }
         candidate.detected = true;
-        /* This adapter only understands the Folksam pageContent tree. Avoid
-           handing every large application/json blob (for example a Contentful
-           or analytics state snapshot) to QuickJS just to discover that it
-           cannot match the schema. The byte scan is intentionally permissive;
-           the parsed route and shape checks below remain authoritative. */
-        if (!strstr(body, "\"pageProps\"") || !strstr(body, "\"pageContent\"")) {
+        if (!strstr(body, "\"pageProps\"")) {
             free(body);
             free(locator);
             continue;
@@ -1010,31 +1343,44 @@ static EmbeddedCandidate embedded_candidate(Engine *engine, lxb_dom_node_t *root
         }
         JSValue props = embedded_property(engine, parsed, "props");
         JSValue page_props = embedded_property(engine, props, "pageProps");
-        JSValue page_data = embedded_property(engine, page_props, "pageData");
-        JSValue data = embedded_property(engine, page_data, "data");
-        JSValue content = embedded_property(engine, data, "pageContent");
-        if (JS_IsArray(content) && embedded_route_matches(engine, page_props)) {
-            candidate.matched = true;
-            free(candidate.matched_locator); candidate.matched_locator = d_strdup(locator);
-            free(candidate.adapter); candidate.adapter = d_strdup("folksam-page-content");
-            free(candidate.version); candidate.version = d_strdup("1");
-            JSValue meta = embedded_property(engine, page_data, "meta");
-            const char *title_names[] = {"title", "headline", "pageTitle"};
-            free(candidate.title); candidate.title = embedded_property_string(engine, meta, title_names, sizeof(title_names) / sizeof(*title_names));
-            JS_FreeValue(engine->context, meta);
-            int64_t count = json_array_length_for_context(engine->context, content);
-            for (int64_t r = 0; r < count && candidate.nodes < DISTILL_EMBEDDED_NODES; ++r) {
-                JSValue region = JS_GetPropertyUint32(engine->context, content, (uint32_t)r);
-                embedded_map_region(engine, &candidate, region, rejected);
-                JS_FreeValue(engine->context, region);
+        if (JS_IsObject(page_props) && !JS_IsArray(page_props)) {
+            JSValue page_data = embedded_property(engine, page_props, "pageData");
+            JSValue data = embedded_property(engine, page_data, "data");
+            JSValue content = embedded_property(engine, data, "pageContent");
+            if (JS_IsArray(content) && embedded_route_matches(engine, page_props)) {
+                candidate.matched = true;
+                free(candidate.matched_locator); candidate.matched_locator = d_strdup(locator);
+                free(candidate.adapter); candidate.adapter = d_strdup("folksam-page-content");
+                free(candidate.version); candidate.version = d_strdup("1");
+                JSValue meta = embedded_property(engine, page_data, "meta");
+                const char *title_names[] = {"title", "headline", "pageTitle"};
+                free(candidate.title); candidate.title = embedded_property_string(engine, meta, title_names, sizeof(title_names) / sizeof(*title_names));
+                JS_FreeValue(engine->context, meta);
+                int64_t count = json_array_length_for_context(engine->context, content);
+                for (int64_t r = 0; r < count && candidate.nodes < DISTILL_EMBEDDED_NODES; ++r) {
+                    JSValue region = JS_GetPropertyUint32(engine->context, content, (uint32_t)r);
+                    embedded_map_region(engine, &candidate, region, rejected);
+                    JS_FreeValue(engine->context, region);
+                }
+            }
+            JS_FreeValue(engine->context, content);
+            JS_FreeValue(engine->context, data);
+            JS_FreeValue(engine->context, page_data);
+            if (!candidate.matched && prismic_adapter(engine, &candidate, page_props, rejected)) {
+                free(candidate.matched_locator); candidate.matched_locator = d_strdup(locator);
+            }
+            if (!candidate.matched && storyblok_adapter(engine, &candidate, page_props, rejected)) {
+                free(candidate.matched_locator); candidate.matched_locator = d_strdup(locator);
+            }
+            if (candidate.matched) {
+                JSValue menu = embedded_property(engine, page_props, "menuData");
+                if (JS_IsObject(menu)) embedded_map_navigation(engine, &candidate, menu, rejected, 0);
+                JS_FreeValue(engine->context, menu);
             }
         }
-        JSValue menu = embedded_property(engine, page_props, "menuData");
-        if (JS_IsObject(menu)) embedded_map_navigation(engine, &candidate, menu, rejected, 0);
-        JS_FreeValue(engine->context, menu);
-        JS_FreeValue(engine->context, content); JS_FreeValue(engine->context, data);
-        JS_FreeValue(engine->context, page_data); JS_FreeValue(engine->context, page_props);
-        JS_FreeValue(engine->context, props); JS_FreeValue(engine->context, parsed);
+        JS_FreeValue(engine->context, page_props);
+        JS_FreeValue(engine->context, props);
+        JS_FreeValue(engine->context, parsed);
         free(locator);
     }
     free(scripts.items);

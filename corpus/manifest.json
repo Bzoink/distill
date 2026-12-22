@@ -1758,6 +1758,103 @@
         {"stage": "cells", "columns": 80, "expect_order": ["Received 2 paragraphs", "Fetched, not served", "FETCH-BODY-OK"]},
         {"stage": "markdown", "expect_order": ["Fetched, not served", "FETCH-BODY-OK"]}
       ]
+    },
+    {
+      "id": "57-prismic-embedded",
+      "path": "57-prismic-embedded.html",
+      "gate": true,
+      "plan_section": "Embedded-data adapters, Prismic slices",
+      "exercises": ["prismic-slices", "rich-text", "embedded-media", "duplicate-content"],
+      "why": "Prismic slices in __NEXT_DATA__ map in order with rich-text links, images and duplicate suppression; the route check keeps the payload tied to this page.",
+      "assertions": [
+        {"stage": "extract", "path": "embedded_data.matched", "expect": "true"},
+        {"stage": "extract", "path": "embedded_data.adapter", "expect": "prismic-slices"},
+        {"stage": "extract", "path": "embedded_data.sources", "expect": "\"mapped\": true"},
+        {"stage": "extract", "path": "embedded_data.blocks", "expect": "Prismic slice heading"},
+        {"stage": "extract", "path": "embedded_data.blocks", "expect": "Prismic slice paragraph."},
+        {"stage": "extract", "path": "embedded_data.blocks", "expect": "Information paragraph."},
+        {"stage": "extract", "path": "embedded_data.blocks", "expect_count": [{"text": "Duplicate embedded paragraph.", "count": 1}]},
+        {"stage": "extract", "path": "embedded_data.links", "expect": "/info-link"},
+        {"stage": "extract", "path": "embedded_data.media", "expect": "/images/shore.png"},
+        {"stage": "extract", "path": "blocks", "expect_order": ["Server shell paragraph.", "Prismic slice heading", "Prismic slice paragraph.", "Information heading"]},
+        {"stage": "template", "expect_order": ["Prismic slice heading", "Prismic slice paragraph.", "Information paragraph.", "Info link"]}
+      ]
+    },
+    {
+      "id": "58-prismic-wrong-route",
+      "path": "58-prismic-wrong-route.html",
+      "gate": true,
+      "plan_section": "Embedded-data adapters, Prismic wrong route",
+      "exercises": ["prismic-slices", "route-validation"],
+      "why": "A Prismic payload recorded for another route must not be applied to this page.",
+      "assertions": [
+        {"stage": "extract", "path": "embedded_data.matched", "expect": "false"},
+        {"stage": "extract", "path": "embedded_data.sources", "expect": "\"mapped\": false"},
+        {"stage": "extract", "expect_absent": ["WRONG-ROUTE-PRISMIC"]},
+        {"stage": "template", "expect_absent": ["WRONG-ROUTE-PRISMIC"]}
+      ]
+    },
+    {
+      "id": "59-prismic-malformed",
+      "path": "59-prismic-malformed.html",
+      "gate": true,
+      "plan_section": "Embedded-data adapters, Prismic malformed",
+      "exercises": ["prismic-slices", "malformed-json"],
+      "why": "Malformed embedded JSON is reported by the survey and leaves the page untouched.",
+      "assertions": [
+        {"stage": "extract", "path": "embedded_data.matched", "expect": "false"},
+        {"stage": "extract", "path": "embedded_data.sources", "expect": "\"parsed\": false"},
+        {"stage": "extract", "path": "blocks", "expect": "DOM fallback only."},
+        {"stage": "template", "expect": "DOM fallback only."}
+      ]
+    },
+    {
+      "id": "60-storyblok-embedded",
+      "path": "60-storyblok-embedded.html",
+      "gate": true,
+      "plan_section": "Embedded-data adapters, Storyblok story",
+      "exercises": ["storyblok-story", "nested-components", "embedded-media", "duplicate-content"],
+      "why": "A Storyblok story maps its blocks, nested attrs body, image, link and duplicate suppression from __NEXT_DATA__.",
+      "assertions": [
+        {"stage": "extract", "path": "embedded_data.matched", "expect": "true"},
+        {"stage": "extract", "path": "embedded_data.adapter", "expect": "storyblok-story"},
+        {"stage": "extract", "path": "embedded_data.sources", "expect": "\"mapped\": true"},
+        {"stage": "extract", "path": "embedded_data.blocks", "expect": "Storyblok heading"},
+        {"stage": "extract", "path": "embedded_data.blocks", "expect": "Storyblok paragraph."},
+        {"stage": "extract", "path": "embedded_data.blocks", "expect": "Storyblok nested paragraph."},
+        {"stage": "extract", "path": "embedded_data.blocks", "expect_count": [{"text": "Duplicate story paragraph.", "count": 1}]},
+        {"stage": "extract", "path": "embedded_data.links", "expect": "/story-link"},
+        {"stage": "extract", "path": "embedded_data.media", "expect": "/images/shore.png"},
+        {"stage": "template", "expect_order": ["Storyblok heading", "Storyblok paragraph.", "Story link", "Storyblok nested paragraph."]}
+      ]
+    },
+    {
+      "id": "61-storyblok-wrong-route",
+      "path": "61-storyblok-wrong-route.html",
+      "gate": true,
+      "plan_section": "Embedded-data adapters, Storyblok wrong route",
+      "exercises": ["storyblok-story", "route-validation"],
+      "why": "A Storyblok payload recorded for another route must not be applied to this page.",
+      "assertions": [
+        {"stage": "extract", "path": "embedded_data.matched", "expect": "false"},
+        {"stage": "extract", "path": "embedded_data.sources", "expect": "\"mapped\": false"},
+        {"stage": "extract", "expect_absent": ["WRONG-ROUTE-STORYBLOK"]},
+        {"stage": "template", "expect_absent": ["WRONG-ROUTE-STORYBLOK"]}
+      ]
+    },
+    {
+      "id": "62-storyblok-malformed",
+      "path": "62-storyblok-malformed.html",
+      "gate": true,
+      "plan_section": "Embedded-data adapters, Storyblok malformed",
+      "exercises": ["storyblok-story", "malformed-json"],
+      "why": "Malformed embedded JSON is reported by the survey and leaves the page untouched.",
+      "assertions": [
+        {"stage": "extract", "path": "embedded_data.matched", "expect": "false"},
+        {"stage": "extract", "path": "embedded_data.sources", "expect": "\"parsed\": false"},
+        {"stage": "extract", "path": "blocks", "expect": "DOM fallback only."},
+        {"stage": "template", "expect": "DOM fallback only."}
+      ]
     }
   ],
   "live": [

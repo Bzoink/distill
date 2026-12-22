@@ -1,0 +1,37 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Storyblok embedded</title>
+<main><h1>Storyblok embedded</h1><p>Server shell paragraph.</p></main>
+<script id="__NEXT_DATA__" type="application/json">
+{
+  "props": {
+    "pageProps": {
+      "path": "/60-storyblok-embedded.html",
+      "story": {
+        "name": "Storyblok story",
+        "full_slug": "60-storyblok-embedded",
+        "content": {
+          "component": "page",
+          "blocks": [
+            {
+              "component": "layout-page-heading",
+              "headline": "Storyblok heading",
+              "text": "Storyblok paragraph."
+            },
+            {
+              "component": "browser-page-card",
+              "attrs": {
+                "body": [{"type": "paragraph", "text": "Storyblok nested paragraph."}]
+              },
+              "image": {"filename": "/images/shore.png", "alt": "Storyblok image alt"},
+              "link": {"linktype": "url", "url": "/story-link", "text": "Story link"}
+            },
+            {"component": "text", "text": "Duplicate story paragraph."},
+            {"component": "text", "text": "Duplicate story paragraph."}
+          ]
+        }
+      }
+    }
+  }
+}
+</script>
