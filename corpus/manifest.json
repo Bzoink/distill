@@ -1766,6 +1766,7 @@
         {"stage": "browse-template", "expect_absent": ["media-thumbnail-image"]},
         {"stage": "browse-thumbnail-template", "expect_order": ["Jump to main content", "Menu", "Before table", "Prices", "Bolt", "Between table and form", "Query", "Search", "Image", "A boat", "Boat caption", "After figure", "Next page"]},
         {"stage": "browse-thumbnail-template", "expect": "media-thumbnail-image"},
+        {"stage": "browse-thumbnail-template", "expect_order": ["media-thumbnail-image", "<span class=\"media-kind\">Image</span> | ", "A boat", "Boat caption"]},
         {"stage": "browse-thumbnail-template", "expect": "data:image/png;base64,"}
       ]
     },

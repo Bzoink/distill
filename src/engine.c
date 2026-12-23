@@ -4953,22 +4953,7 @@ static void append_image_figure(DBuffer *output, const char *url, const char *al
                            ? d_cat3(alt, " — ", caption)
                            : d_strdup(*alt ? alt : caption);
     dbuf_puts(output, "<figure class=\"media-item\">");
-    if (browse_marker) {
-        dbuf_puts(output, "<p class=\"media-marker\"><span class=\"media-kind\">Image</span> | ");
-    } else {
-        dbuf_puts(output, "<p>");
-    }
     bool openable = is_http_url(url);
-    if (openable) {
-        dbuf_puts(output, "<a class=\"media-open\" href=\"distill-media:");
-        append_html_escaped(output, url);
-        dbuf_puts(output, "\" title=\"");
-        append_html_escaped(output, description);
-        dbuf_puts(output, "\">");
-    }
-    append_html_escaped(output, label);
-    if (openable) dbuf_puts(output, "</a>");
-    dbuf_puts(output, "</p>");
     if (browse_marker && thumbnail_uri && *thumbnail_uri) {
         if (openable) {
             dbuf_puts(output, "<a class=\"media-thumbnail\" href=\"distill-media:");
@@ -4984,6 +4969,21 @@ static void append_image_figure(DBuffer *output, const char *url, const char *al
         dbuf_puts(output, "\">");
         if (openable) dbuf_puts(output, "</a>");
     }
+    if (browse_marker) {
+        dbuf_puts(output, "<p class=\"media-marker\"><span class=\"media-kind\">Image</span> | ");
+    } else {
+        dbuf_puts(output, "<p>");
+    }
+    if (openable) {
+        dbuf_puts(output, "<a class=\"media-open\" href=\"distill-media:");
+        append_html_escaped(output, url);
+        dbuf_puts(output, "\" title=\"");
+        append_html_escaped(output, description);
+        dbuf_puts(output, "\">");
+    }
+    append_html_escaped(output, label);
+    if (openable) dbuf_puts(output, "</a>");
+    dbuf_puts(output, "</p>");
     if (*caption && !d_eq(caption, label)) {
         dbuf_puts(output, "<figcaption>");
         append_html_escaped(output, caption);
