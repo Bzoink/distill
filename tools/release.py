@@ -170,6 +170,10 @@ CORE_RUNTIME_LIBRARIES = frozenset({
 # configuration and loadable modules. Bundling them makes a newer distro's
 # fontconfig configs and GTK modules incompatible with the older libraries.
 SYSTEM_STACK_ROOTS = ("libgtk-3.so.0", "libfontconfig.so.1")
+# Distributions disagree on the libjpeg soname (for example .62 on Debian
+# versus .8 on Arch), so keep the one Distill was built against in the bundle
+# even though desktop libraries also depend on a libjpeg.
+BUNDLED_DESKTOP_PREFIXES = ("libjpeg.so.",)
 
 
 def is_core_runtime_library(name):
@@ -226,7 +230,8 @@ def bundle_linux_libraries(root, outputs):
     clean_environment["LC_ALL"] = "C"
     system_libraries = system_stack_libraries(libraries, clean_environment)
     libraries = {name: path for name, path in libraries.items()
-                 if name not in system_libraries}
+                 if (name not in system_libraries or
+                     name.startswith(BUNDLED_DESKTOP_PREFIXES))}
     libdir = root / "lib"
     libdir.mkdir(exist_ok=True)
     for library, path in sorted(libraries.items()):
@@ -245,7 +250,9 @@ def bundle_linux_libraries(root, outputs):
         if "not found" in libraries_output:
             raise ValueError(f"unresolved bundled runtime libraries for {name}\n{libraries_output}")
         for library, path in parse_linked_libraries(libraries_output).items():
-            if is_core_runtime_library(library) or library in system_libraries:
+            if (is_core_runtime_library(library) or
+                    (library in system_libraries and
+                     not library.startswith(BUNDLED_DESKTOP_PREFIXES))):
                 continue
             try:
                 Path(path).resolve().relative_to(libdir.resolve())
