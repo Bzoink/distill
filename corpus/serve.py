@@ -101,6 +101,96 @@ class CorpusHandler(SimpleHTTPRequestHandler):
                 f"#depth-{depth} {{ height: {10 + depth}px; }}"
             )
             return
+        if route.path == "/auth-subresource":
+            if not self._basic_authorized():
+                self._auth_page(401, "AUTH-REQUIRED-BASIC", 'Basic realm="Distill Basic"')
+                return
+            page = (
+                "<!doctype html><meta charset=\"utf-8\"><title>Auth subresource</title>"
+                "<link rel=\"stylesheet\" href=\"/auth-style.css\">"
+                "<main><p id=\"content\">AUTH-SUBRESOURCE-PENDING</p>"
+                "<div id=\"auth-css\"></div></main>"
+                "<script src=\"/auth-script.js\"></script>"
+                "<script>"
+                "(async () => {"
+                "const fetchData = await (await fetch('/auth-data')).json();"
+                "const xhrData = await new Promise((resolve, reject) => {"
+                "const x = new XMLHttpRequest(); x.open('GET', '/auth-data');"
+                "x.onload = () => { try { resolve(JSON.parse(x.responseText)); } catch (e) { reject(e); } };"
+                "x.onerror = () => reject(new Error('xhr error')); x.send(); });"
+                "const omitted = await fetch('/auth-data', {credentials: 'omit'});"
+                "const cross = await fetch(`http://localhost:${location.port}/auth-data`, {credentials: 'include'});"
+                "const css = document.getElementById('auth-css').getBoundingClientRect();"
+                "const ok = window.authScriptLoaded === true && fetchData.ok === 'auth-data-ok' &&"
+                "xhrData.ok === 'auth-data-ok' && omitted.status === 401 && cross.status === 401 &&"
+                "css.width === 123 && css.height === 45;"
+                "document.getElementById('content').textContent = ok ? 'AUTH-SUBRESOURCE-OK' : 'AUTH-SUBRESOURCE-FAIL';"
+                "})();"
+                "</script>"
+            ).encode("utf-8")
+            self._send_body(200, "text/html; charset=utf-8", page)
+            return
+        if route.path == "/auth-style.css":
+            if not self._basic_authorized():
+                self._send_body(401, "text/css", b"", 'Basic realm="Distill Basic"')
+                return
+            self._send_body(200, "text/css; charset=utf-8",
+                            b"#auth-css { width: 123px; height: 45px; }")
+            return
+        if route.path == "/auth-script.js":
+            if not self._basic_authorized():
+                self._send_body(401, "text/javascript", b"", 'Basic realm="Distill Basic"')
+                return
+            self._send_body(200, "text/javascript; charset=utf-8",
+                            b"window.authScriptLoaded = true;")
+            return
+        if route.path == "/auth-data":
+            if not self._basic_authorized():
+                self._send_body(401, "application/json", b"{\"error\":\"auth\"}",
+                                'Basic realm="Distill Basic"')
+                return
+            self._json({"ok": "auth-data-ok"})
+            return
+        if route.path == "/auth-digest-subresource":
+            if not self._digest_authorized(route.path):
+                self._send_body(401, "text/html; charset=utf-8",
+                                b"<!doctype html><title>Authentication</title><p>AUTH-REQUIRED-DIGEST</p>",
+                                self._digest_challenge())
+                return
+            page = (
+                "<!doctype html><meta charset=\"utf-8\"><title>Digest subresource</title>"
+                "<main><p id=\"content\">AUTH-DIGEST-SUBRESOURCE-PENDING</p></main>"
+                "<script>"
+                "(async () => {"
+                "const response = await fetch('/digest-auth');"
+                "const text = await response.text();"
+                "document.getElementById('content').textContent ="
+                "response.status === 200 && text.includes('AUTH-OK-DIGEST')"
+                "? 'AUTH-DIGEST-SUBRESOURCE-OK' : 'AUTH-DIGEST-SUBRESOURCE-FAIL';"
+                "})();"
+                "</script>"
+            ).encode("utf-8")
+            self._send_body(200, "text/html; charset=utf-8", page)
+            return
+        if route.path == "/auth-probe":
+            page = (
+                "<!doctype html><meta charset=\"utf-8\"><title>Auth probe</title>"
+                "<main><p id=\"content\">AUTH-PROBE-PENDING</p></main>"
+                "<script>"
+                "(async () => {"
+                "try {"
+                "const response = await fetch('/auth-data');"
+                "const data = await response.json();"
+                "document.getElementById('content').textContent ="
+                "data.ok === 'auth-data-ok' ? 'AUTH-PROBE-OK' : 'AUTH-PROBE-FAIL';"
+                "} catch (error) {"
+                "document.getElementById('content').textContent = 'AUTH-PROBE-FAIL';"
+                "}"
+                "})();"
+                "</script>"
+            ).encode("utf-8")
+            self._send_body(200, "text/html; charset=utf-8", page)
+            return
         if route.path == "/basic-auth":
             self._basic_auth()
             return
@@ -413,65 +503,79 @@ class CorpusHandler(SimpleHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _send_body(self, status, content_type, body, challenge=None):
+        self.send_response(status)
+        if challenge:
+            self.send_header("WWW-Authenticate", challenge)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
     def _auth_page(self, status, body, challenge=None):
         title = "Authenticated" if status == 200 else "Authentication"
         page = (
             f"<!doctype html><meta charset=\"utf-8\"><title>{title}</title>"
             f"<main><p id=\"content\">{escape(body)}</p></main>"
         ).encode("utf-8")
-        self.send_response(status)
-        if challenge:
-            self.send_header("WWW-Authenticate", challenge)
-        self.send_header("Content-Type", "text/html; charset=utf-8")
-        self.send_header("Content-Length", str(len(page)))
-        self.send_header("Cache-Control", "no-store")
-        self.end_headers()
-        self.wfile.write(page)
+        self._send_body(status, "text/html; charset=utf-8", page, challenge)
+
+    def _basic_authorized(self):
+        header = self.headers.get("Authorization", "")
+        if not header.startswith("Basic "):
+            return False
+        try:
+            decoded = base64.b64decode(header[6:]).decode("utf-8")
+        except Exception:
+            return False
+        return decoded == f"{AUTH_USER}:{AUTH_PASSWORD}"
 
     def _basic_auth(self):
         challenge = 'Basic realm="Distill Basic"'
-        header = self.headers.get("Authorization", "")
-        if header.startswith("Basic "):
-            try:
-                decoded = base64.b64decode(header[6:]).decode("utf-8")
-            except Exception:
-                decoded = ""
-            if decoded == f"{AUTH_USER}:{AUTH_PASSWORD}":
-                self._auth_page(200, "AUTH-OK-BASIC")
-                return
+        if self._basic_authorized():
+            self._auth_page(200, "AUTH-OK-BASIC")
+            return
         self._auth_page(401, "AUTH-REQUIRED-BASIC", challenge)
 
-    def _digest_auth(self, uri):
-        challenge = (
+    def _digest_challenge(self):
+        return (
             f'Digest realm="{DIGEST_REALM}", nonce="{DIGEST_NONCE}", '
             f'qop="auth", algorithm=MD5, opaque="{DIGEST_OPAQUE}"'
         )
+
+    def _digest_authorized(self, uri):
         header = self.headers.get("Authorization", "")
-        if header.startswith("Digest "):
-            params = {}
-            for match in re.finditer(r'(\w+)=("([^"]*)"|([^,\s]*))', header[7:]):
-                params[match.group(1).lower()] = (
-                    match.group(3) if match.group(3) is not None else match.group(4)
-                )
-            if params.get("username") == AUTH_USER and params.get("uri") == uri:
-                ha1 = hashlib.md5(
-                    f"{AUTH_USER}:{DIGEST_REALM}:{AUTH_PASSWORD}".encode()
-                ).hexdigest()
-                ha2 = hashlib.md5(f"GET:{uri}".encode()).hexdigest()
-                qop = params.get("qop")
-                if qop:
-                    expected = hashlib.md5(
-                        f"{ha1}:{params.get('nonce', '')}:{params.get('nc', '')}:"
-                        f"{params.get('cnonce', '')}:{qop}:{ha2}".encode()
-                    ).hexdigest()
-                else:
-                    expected = hashlib.md5(
-                        f"{ha1}:{params.get('nonce', '')}:{ha2}".encode()
-                    ).hexdigest()
-                if params.get("response", "").lower() == expected:
-                    self._auth_page(200, "AUTH-OK-DIGEST")
-                    return
-        self._auth_page(401, "AUTH-REQUIRED-DIGEST", challenge)
+        if not header.startswith("Digest "):
+            return False
+        params = {}
+        for match in re.finditer(r'(\w+)=("([^"]*)"|([^,\s]*))', header[7:]):
+            params[match.group(1).lower()] = (
+                match.group(3) if match.group(3) is not None else match.group(4)
+            )
+        if params.get("username") != AUTH_USER or params.get("uri") != uri:
+            return False
+        ha1 = hashlib.md5(
+            f"{AUTH_USER}:{DIGEST_REALM}:{AUTH_PASSWORD}".encode()
+        ).hexdigest()
+        ha2 = hashlib.md5(f"GET:{uri}".encode()).hexdigest()
+        qop = params.get("qop")
+        if qop:
+            expected = hashlib.md5(
+                f"{ha1}:{params.get('nonce', '')}:{params.get('nc', '')}:"
+                f"{params.get('cnonce', '')}:{qop}:{ha2}".encode()
+            ).hexdigest()
+        else:
+            expected = hashlib.md5(
+                f"{ha1}:{params.get('nonce', '')}:{ha2}".encode()
+            ).hexdigest()
+        return params.get("response", "").lower() == expected
+
+    def _digest_auth(self, uri):
+        if self._digest_authorized(uri):
+            self._auth_page(200, "AUTH-OK-DIGEST")
+            return
+        self._auth_page(401, "AUTH-REQUIRED-DIGEST", self._digest_challenge())
 
     def _request_contract(self, body):
         payload = {

@@ -973,6 +973,13 @@ def check_http_auth(engine, port, cap_ms, timeout_s):
              "AUTH-OK-DIGEST", None),
             ("digest-auth", ["--auth-user", "distill", "--auth-password-file", bad], 6,
              "auth ", "Digest realm="),
+            ("auth-subresource", ["--auth-user", "distill", "--auth-password-file", good], 0,
+             "AUTH-SUBRESOURCE-OK", None),
+            ("auth-digest-subresource", ["--auth-user", "distill", "--auth-password-file", good], 0,
+             "AUTH-DIGEST-SUBRESOURCE-OK", None),
+            ("auth-probe", [], 6, "auth ", "Basic realm="),
+            ("auth-probe", ["--auth-user", "distill", "--auth-password-file", good], 0,
+             "AUTH-PROBE-OK", None),
         ]
         for route, extra, expected_exit, expected_out, expected_err in cases:
             cmd = [engine, "--url", f"http://127.0.0.1:{port}/{route}", "--dump-dom",

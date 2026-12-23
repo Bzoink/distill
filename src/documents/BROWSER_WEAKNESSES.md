@@ -345,9 +345,14 @@ These are not required to close the original plan, but are useful next steps.
 
 ### Robustness and shell polish
 
-9. **HTTP authentication beyond main documents**
-   - Extend Basic/Digest authentication and credential caching to fetch/XHR
-     and subresources, not only the main document request.
+9. **Implemented: HTTP authentication beyond main documents**
+   - Per-origin Basic/Digest credentials are cached for the run and applied to
+     same-origin fetch/XHR requests and subresources (stylesheets, scripts,
+     frames); `credentials: 'omit'` and cross-origin requests do not receive
+     them.
+   - A same-origin fetch/XHR/subresource 401 challenge without cached
+     credentials is reported to the shell so it can prompt and retry the page;
+     credentials are never logged or placed in argv.
 
 10. **Cookie/profile UX**
     - Add explicit clear-cookies and private-session controls.
@@ -362,6 +367,6 @@ These are not required to close the original plan, but are useful next steps.
 
 ### Recommended next order
 
-1. HTTP authentication beyond main documents.
-2. Full stacking-context trees and advanced font features.
-3. Cookie/profile UX and additional automated coverage.
+1. Full stacking-context trees and advanced font features.
+2. Cookie/profile UX.
+3. Additional automated coverage and fuzzing.

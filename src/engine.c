@@ -114,6 +114,7 @@ typedef struct Request {
     bool credentials_omit;
     bool credentials_same_origin;
     bool omit_referrer;
+    bool sent_auth;
     bool cookies_manual;
     bool store_cookies;
     RedirectMode redirect_mode;
@@ -173,6 +174,12 @@ typedef struct {
     size_t capacity;
 } ValueVec;
 
+typedef struct {
+    char *origin;
+    char *user;
+    char *password;
+} AuthCredential;
+
 struct Engine {
     JSRuntime *runtime;
     JSContext *context;
@@ -197,6 +204,11 @@ struct Engine {
     const char *window_open_policy;
     size_t request_data_length;
     char *www_authenticate;
+    AuthCredential *auth_credentials;
+    size_t auth_credential_count, auth_credential_capacity;
+    char *auth_challenge_host;
+    char *auth_challenge_value;
+    bool auth_challenge_pending;
     uint64_t started;
     uint64_t cap_ms;
     uint64_t memory_limit;
@@ -453,6 +465,71 @@ static char *url_origin(const char *url)
     if (!scheme) return d_strdup("");
     const char *end = strpbrk(scheme + 3, "/?#");
     return d_strndup(url, end ? (size_t)(end - url) : strlen(url));
+}
+
+static void auth_credentials_add(Engine *engine, const char *origin, const char *user,
+                                 const char *password)
+{
+    if (!engine || !origin || !*origin || !user || !password) return;
+    for (size_t i = 0; i < engine->auth_credential_count; ++i) {
+        AuthCredential *entry = &engine->auth_credentials[i];
+        if (!d_ieq(entry->origin, origin)) continue;
+        if (entry->password) memset(entry->password, 0, strlen(entry->password));
+        free(entry->user);
+        free(entry->password);
+        entry->user = d_strdup(user);
+        entry->password = d_strdup(password);
+        return;
+    }
+    d_vec_reserve((void **)&engine->auth_credentials, &engine->auth_credential_capacity,
+                  engine->auth_credential_count, sizeof(*engine->auth_credentials),
+                  engine->auth_credential_count + 1);
+    AuthCredential *entry = &engine->auth_credentials[engine->auth_credential_count++];
+    entry->origin = d_strdup(origin);
+    entry->user = d_strdup(user);
+    entry->password = d_strdup(password);
+}
+
+static const AuthCredential *auth_credential_for(const Engine *engine, const char *url)
+{
+    if (!engine || !url || !is_http_url(url)) return NULL;
+    char *origin = url_origin(url);
+    const AuthCredential *found = NULL;
+    for (size_t i = 0; i < engine->auth_credential_count; ++i)
+        if (d_ieq(engine->auth_credentials[i].origin, origin)) {
+            found = &engine->auth_credentials[i];
+            break;
+        }
+    free(origin);
+    return found;
+}
+
+static void note_auth_challenge(Engine *engine, const char *url, const char *challenge)
+{
+    if (!engine || !challenge || !*challenge || engine->auth_challenge_pending) return;
+    if (!url || !is_http_url(url) || !engine->source_url ||
+        !same_origin_url(url, engine->source_url) || d_eq(url, engine->source_url))
+        return;
+    char *host = url_cookie_domain(url);
+    free(engine->auth_challenge_host);
+    free(engine->auth_challenge_value);
+    engine->auth_challenge_host = host;
+    engine->auth_challenge_value = d_trim(d_strdup(challenge));
+    engine->auth_challenge_pending = true;
+}
+
+static void print_auth_challenge(const char *host, const char *challenge)
+{
+    DBuffer line;
+    dbuf_init(&line);
+    dbuf_printf(&line, "auth %s ", host ? host : "");
+    for (const char *p = challenge ? challenge : ""; *p && line.length < 1024; ++p) {
+        if (*p == '\r' || *p == '\n' || *p == '\t') dbuf_puts(&line, " ");
+        else dbuf_append(&line, p, 1);
+    }
+    printf("%s\n", line.data ? line.data : "auth");
+    fflush(stdout);
+    dbuf_free(&line);
 }
 
 static char *url_path(const char *url)
@@ -1194,12 +1271,14 @@ static bool fetch_sync_request(Engine *engine, const char *url, DBuffer *body,
         curl_easy_setopt(easy, CURLOPT_SHARE, NULL);
         curl_easy_setopt(easy, CURLOPT_COOKIEFILE, NULL);
     }
-    if (engine->auth_user && *engine->auth_user && engine->auth_password &&
-        same_origin_url(url, engine->source_url)) {
+    const AuthCredential *credential = auth_credential_for(engine, url);
+    bool sent_auth = false;
+    if (credential) {
         curl_easy_setopt(easy, CURLOPT_HTTPAUTH,
                          (long)(CURLAUTH_BASIC | CURLAUTH_DIGEST));
-        curl_easy_setopt(easy, CURLOPT_USERNAME, engine->auth_user);
-        curl_easy_setopt(easy, CURLOPT_PASSWORD, engine->auth_password);
+        curl_easy_setopt(easy, CURLOPT_USERNAME, credential->user);
+        curl_easy_setopt(easy, CURLOPT_PASSWORD, credential->password);
+        sent_auth = true;
     }
     bool document_request = d_eq(engine->source_url, url) &&
                             (!request_method || d_ieq(request_method, "GET"));
@@ -1262,6 +1341,8 @@ static bool fetch_sync_request(Engine *engine, const char *url, DBuffer *body,
     }
     const char *cookie_url = effective_url && *effective_url ? *effective_url : url;
     record_cookie_headers(engine, &sync_headers.set_cookies, cookie_url, manual_cookies);
+    if (code == 401 && sync_headers.www_authenticate && !sent_auth)
+        note_auth_challenge(engine, url, sync_headers.www_authenticate);
     header_vec_free(&sync_headers.set_cookies);
     curl_slist_free_all(headers);
     curl_easy_cleanup(easy);
@@ -1522,12 +1603,14 @@ static bool attach_request_handle(Engine *engine, Request *request)
     const char *referer = request->omit_referrer ? NULL : engine->source_url;
     configure_curl_common(engine, request->easy, referer);
     if (request->omit_referrer) curl_easy_setopt(request->easy, CURLOPT_AUTOREFERER, 0L);
-    if (engine->auth_user && *engine->auth_user && engine->auth_password &&
-        same_origin_url(request->url, engine->source_url)) {
+    const AuthCredential *credential = request->credentials_omit ? NULL
+                                           : auth_credential_for(engine, request->url);
+    request->sent_auth = credential != NULL;
+    if (credential) {
         curl_easy_setopt(request->easy, CURLOPT_HTTPAUTH,
                          (long)(CURLAUTH_BASIC | CURLAUTH_DIGEST));
-        curl_easy_setopt(request->easy, CURLOPT_USERNAME, engine->auth_user);
-        curl_easy_setopt(request->easy, CURLOPT_PASSWORD, engine->auth_password);
+        curl_easy_setopt(request->easy, CURLOPT_USERNAME, credential->user);
+        curl_easy_setopt(request->easy, CURLOPT_PASSWORD, credential->password);
     }
     bool suppress_cookies = request->credentials_omit ||
         (request->credentials_same_origin &&
@@ -2426,6 +2509,10 @@ static void observe_json_response(Engine *engine, Request *request)
 
 static void finish_request(Engine *engine, Request *request)
 {
+    if (request->status == 401 && !request->sent_auth && !request->credentials_omit) {
+        const char *challenge = response_header_value(request, "www-authenticate");
+        if (challenge) note_auth_challenge(engine, request->url, challenge);
+    }
     if (request->kind == REQUEST_ASYNC_SCRIPT) {
         if (engine->async_pending > 0) --engine->async_pending;
     } else {
@@ -6368,6 +6455,18 @@ static void engine_cleanup(Engine *engine)
     free(engine->navigation_url);
     free(engine->navigation_kind);
     free(engine->www_authenticate);
+    for (size_t i = 0; i < engine->auth_credential_count; ++i) {
+        free(engine->auth_credentials[i].origin);
+        free(engine->auth_credentials[i].user);
+        if (engine->auth_credentials[i].password) {
+            memset(engine->auth_credentials[i].password, 0,
+                   strlen(engine->auth_credentials[i].password));
+            free(engine->auth_credentials[i].password);
+        }
+    }
+    free(engine->auth_credentials);
+    free(engine->auth_challenge_host);
+    free(engine->auth_challenge_value);
     free(engine->external_search);
     free(engine->source_url); free(engine->base_url);
     *engine = (Engine){0};
@@ -7017,6 +7116,14 @@ static void persistent_reply_ready(int generation, const char *actions, bool cha
 static void persistent_emit_navigation(Engine *engine)
 {
     if (!engine) return;
+    if (engine->auth_challenge_pending) {
+        print_auth_challenge(engine->auth_challenge_host, engine->auth_challenge_value);
+        free(engine->auth_challenge_host);
+        free(engine->auth_challenge_value);
+        engine->auth_challenge_host = NULL;
+        engine->auth_challenge_value = NULL;
+        engine->auth_challenge_pending = false;
+    }
     if (engine->navigation_url) {
         printf("navigate %s %s\n",
                engine->navigation_kind && *engine->navigation_kind ? engine->navigation_kind : "assign",
@@ -7618,6 +7725,11 @@ static int run_page(const DEngineRequest *request)
     engine.max_fetches = max_fetches;
     engine.source_url = absolute_input(input);
     engine.base_url = d_strdup(engine.source_url);
+    if (engine.auth_user && *engine.auth_user && engine.auth_password) {
+        char *origin = url_origin(engine.source_url);
+        auth_credentials_add(&engine, origin, engine.auth_user, engine.auth_password);
+        free(origin);
+    }
     engine.started = clock_ms();
     if (!init_network(&engine, session_file)) {
         note("unable to initialize network state\n");
@@ -7690,16 +7802,7 @@ static int run_page(const DEngineRequest *request)
     }
     if (status == 401 && engine.www_authenticate && *engine.www_authenticate) {
         char *host = url_cookie_domain(engine.source_url);
-        DBuffer line;
-        dbuf_init(&line);
-        dbuf_printf(&line, "auth %s ", host);
-        for (const char *p = engine.www_authenticate; *p && line.length < 1024; ++p) {
-            if (*p == '\r' || *p == '\n' || *p == '\t') dbuf_puts(&line, " ");
-            else dbuf_append(&line, p, 1);
-        }
-        printf("%s\n", line.data ? line.data : "auth");
-        fflush(stdout);
-        dbuf_free(&line);
+        print_auth_challenge(host, engine.www_authenticate);
         free(host);
         dbuf_free(&html);
         free(effective_url);
@@ -7918,6 +8021,15 @@ static int run_page(const DEngineRequest *request)
     if (d_measure_enabled()) run_stats.rss_scripts_kib = d_measure_peak_rss_kib();
     run_stats.scripts_run = engine.scripts_run;
     run_stats.cap_hit = engine.cap_hit;
+    if (engine.auth_challenge_pending) {
+        print_auth_challenge(engine.auth_challenge_host, engine.auth_challenge_value);
+        free(initial_html);
+        engine_cleanup(&engine);
+#ifdef DISTILL_RENDER
+        free(owned_font_dir);
+#endif
+        return D_ENGINE_AUTH_REQUIRED;
+    }
     phase_started = clock_ms();
     report_progress(&engine, PROGRESS_SCRIPTS_END, "extract");
 #ifdef DISTILL_READER

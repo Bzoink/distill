@@ -346,6 +346,17 @@ def run(binary, base):
         t.close()
 
     # HTTP authentication: prompt, mask, retry after a wrong password, cancel.
+    t = term(f"{base}/auth-probe")
+    try:
+        check(t.wait_for("Username:"), "subresource HTTP authentication asks for a username", t.text()[:300])
+        t.send("distill\t")
+        check(t.wait_for("Password:"), "subresource HTTP authentication asks for a password", t.text()[:300])
+        t.send("fixture-auth-password\r")
+        check(t.wait_for("AUTH-PROBE-OK"), "cached HTTP authentication reaches fetch and XHR", t.text()[:300])
+        t.quit()
+    finally:
+        t.close()
+
     t = term(f"{base}/basic-auth")
     try:
         check(t.wait_for("Username:"), "HTTP authentication asks for a username", t.text()[:300])
