@@ -5084,6 +5084,29 @@ static bool append_json_blocks(Engine *engine, JSValueConst blocks, DBuffer *out
    h2/h3 elements like article subheads makes every item pay article-sized
    margins, so identify the dense linked-heading shape before writing the
    template. */
+/* A front page whose cards are links in the structured block stream.
+   Readability can keep the card images and lose the article links around
+   them; when main content was not found, the block stream is the better
+   reading order if it is link-rich. */
+static bool json_blocks_have_article_links(Engine *engine, JSValueConst blocks)
+{
+    int64_t block_count = json_array_length(engine, blocks);
+    int64_t total = 0, linked = 0;
+    for (int64_t i = 0; i < block_count; ++i) {
+        JSValue block = JS_GetPropertyUint32(engine->context, blocks, (uint32_t)i);
+        char *type = json_property_string(engine, block, "type");
+        char *href = json_property_string(engine, block, "href");
+        if (!d_eq(type, "button")) {
+            ++total;
+            if (*href && !d_starts(href, "distill-action:")) ++linked;
+        }
+        free(type);
+        free(href);
+        JS_FreeValue(engine->context, block);
+    }
+    return linked >= 8 && linked * 4 >= total;
+}
+
 static bool json_is_dense_link_index(Engine *engine, JSValueConst blocks)
 {
     int64_t block_count = json_array_length(engine, blocks);
@@ -6317,6 +6340,7 @@ static char *reader_template(Engine *engine, const char *json, const char *theme
         dbuf_puts(&output, "<p class=\"eyebrow\" role=\"status\">Main content may be incomplete.</p>");
     free(content_status);
     JS_FreeValue(engine->context, diagnostics);
+    bool prefer_link_blocks = !main_found && json_blocks_have_article_links(engine, blocks);
     bool browse_rendered = false;
     if (browse && !engine->external_search) {
         JSValue sequence = JS_GetPropertyStr(engine->context, parsed, "sequence");
@@ -6372,7 +6396,7 @@ static char *reader_template(Engine *engine, const char *json, const char *theme
         /* Forms are separate interactive content, not text blocks. Keep them
            available even when the reader selected the whole page as main. */
         append_json_forms(engine, forms, &output);
-    } else if (d_eq(shape_kind, "article") && *content) {
+    } else if (d_eq(shape_kind, "article") && *content && !prefer_link_blocks) {
         append_readable_content(engine, content, media, &output);
         if (embedded_mapped && json_array_length(engine, embedded_blocks) > 0) {
             dbuf_puts(&output, "<section class=\"embedded-content\">");
@@ -6409,7 +6433,7 @@ static char *reader_template(Engine *engine, const char *json, const char *theme
         append_json_results(engine, results, &output);
         append_json_forms(engine, forms, &output);
         append_json_videos(engine, videos, &output);
-        append_json_media(engine, media, &output, true);
+        if (!prefer_link_blocks) append_json_media(engine, media, &output, true);
     }
     if (!browse_rendered && response_matched && !blocks_rendered &&
         json_array_length(engine, response_blocks) > 0) {

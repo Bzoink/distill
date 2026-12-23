@@ -2030,6 +2030,22 @@
       ]
     },
     {
+      "id": "83-link-rich-reader",
+      "path": "83-link-rich-reader.html",
+      "gate": true,
+      "plan_section": "Reader mode, link-rich front page",
+      "exercises": ["link-rich-blocks", "readability-link-loss"],
+      "why": "When Readability returns non-empty content for a front page but drops the article links around its card images, Reader mode must use the link-rich block stream rather than showing only image links.",
+      "assertions": [
+        {"stage": "extract", "path": "shape.kind", "expect": "article"},
+        {"stage": "extract", "path": "main_content.found", "expect": "false"},
+        {"stage": "extract", "path": "blocks[1].href", "expect": "http://example.test/story/1"},
+        {"stage": "template", "expect_order": ["Headline 1 about the harbour", "Description 1", "Headline 2 about the harbour", "Description 2", "Headline 9 about the harbour"]},
+        {"stage": "template", "expect": "href=\"http://example.test/story/9\""},
+        {"stage": "template", "expect_absent": ["distill-media:", "class=\"media-gallery\""]}
+      ]
+    },
+    {
       "id": "82-iframe-limits",
       "path": "82-iframe-limits.html",
       "gate": true,
