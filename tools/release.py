@@ -166,6 +166,10 @@ CORE_RUNTIME_LIBRARIES = frozenset({
     "libanl.so.1", "libBrokenLocale.so.1", "libthread_db.so.1",
     "libmvec.so.1",
 })
+# These belong to the desktop stack and must match the host's own
+# configuration and loadable modules. Bundling them makes a newer distro's
+# fontconfig configs and GTK modules incompatible with the older libraries.
+SYSTEM_STACK_ROOTS = ("libgtk-3.so.0", "libfontconfig.so.1")
 
 
 def is_core_runtime_library(name):
@@ -189,6 +193,25 @@ def parse_linked_libraries(output):
     return libraries
 
 
+def system_stack_libraries(libraries, environment):
+    system = {}
+    pending = [name for name in SYSTEM_STACK_ROOTS if name in libraries]
+    while pending:
+        name = pending.pop()
+        if name in system:
+            continue
+        path = libraries.get(name)
+        if path is None:
+            continue
+        system[name] = path
+        output = subprocess.check_output(["ldd", path], text=True, env=environment)
+        for dependency, dependency_path in parse_linked_libraries(output).items():
+            if dependency not in system:
+                libraries.setdefault(dependency, dependency_path)
+                pending.append(dependency)
+    return system
+
+
 def bundle_linux_libraries(root, outputs):
     libraries = {}
     for name, output in outputs.items():
@@ -198,6 +221,12 @@ def bundle_linux_libraries(root, outputs):
             if library in libraries and libraries[library] != path:
                 raise ValueError(f"{name} resolves {library} to both {libraries[library]} and {path}")
             libraries[library] = path
+    clean_environment = {key: value for key, value in os.environ.items()
+                         if key != "LD_LIBRARY_PATH"}
+    clean_environment["LC_ALL"] = "C"
+    system_libraries = system_stack_libraries(libraries, clean_environment)
+    libraries = {name: path for name, path in libraries.items()
+                 if name not in system_libraries}
     libdir = root / "lib"
     libdir.mkdir(exist_ok=True)
     for library, path in sorted(libraries.items()):
@@ -216,7 +245,7 @@ def bundle_linux_libraries(root, outputs):
         if "not found" in libraries_output:
             raise ValueError(f"unresolved bundled runtime libraries for {name}\n{libraries_output}")
         for library, path in parse_linked_libraries(libraries_output).items():
-            if is_core_runtime_library(library):
+            if is_core_runtime_library(library) or library in system_libraries:
                 continue
             try:
                 Path(path).resolve().relative_to(libdir.resolve())

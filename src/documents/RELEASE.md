@@ -84,14 +84,16 @@ archives contain a `Distill/` directory. Extract it and keep its `bin/` and
 
 - `distill-<version>-linux-x64.tar.gz` contains the command-line tool, GTK
   and terminal readers, framebuffer and X11 readers, and the experimental
-  engine. The script runs CTest before packaging. Non-glibc shared libraries,
-  including libunibreak, FreeType, HarfBuzz, libcurl, GTK 3 and X11, are
+  engine. The script runs CTest before packaging. Non-glibc libraries outside
+  the desktop stack, including libunibreak, libcurl, OpenSSL and WebP, are
   bundled under `Distill/lib` and found through an `$ORIGIN/../lib` RPATH, so
-  the package does not require the corresponding distribution runtime packages.
-  It still needs a compatible glibc and a graphical session for
-  `Distill/bin/distill-gtk`. Install the `bin/`, `lib/` and `share/` contents
-  under a standard prefix such as `~/.local` to register the Distill launcher
-  and icon for your desktop.
+  the package does not require those distribution runtime packages. GTK 3,
+  fontconfig, X11 and the rest of the desktop stack come from the host so they
+  match its configuration, loadable modules and graphics libraries. The
+  package needs a compatible glibc, the host GTK 3/X11 runtime for
+  `Distill/bin/distill-gtk`, and a graphical session. Install the `bin/`,
+  `lib/` and `share/` contents under a standard prefix such as `~/.local` to
+  register the Distill launcher and icon for your desktop.
 - `distill-<version>-raspberry-pi-arm64.tar.gz` contains the same Linux
   readers for 64-bit Raspberry Pi OS (Trixie). Run `Distill/bin/distill-gtk`
   from the desktop or `Distill/bin/distill-tui` from a terminal. On
