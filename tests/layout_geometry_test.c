@@ -89,6 +89,37 @@ static void test_wide_image_is_fitted_to_the_surface(void)
 
 /* An image the renderer cannot read must not be drawn and must not take up
    space as though it had been: a missing file is not a 300px hole. */
+/* Browse-with-thumbnail embeds the preview as a PNG data URI. The layout
+   must decode it like any other image; it is not a remote source. */
+static void test_data_uri_image_is_drawn(void)
+{
+    DImage source = {.width = 30, .height = 20};
+    source.pixels = malloc((size_t)source.width * source.height * sizeof(*source.pixels));
+    assert(source.pixels);
+    for (int i = 0; i < source.width * source.height; ++i) source.pixels[i] = 0xff0000ffu;
+    char *uri = d_image_png_data_uri(&source);
+    assert(uri);
+    d_image_free(&source);
+    const char *output = "/tmp/distill-data-uri-image.png";
+    size_t html_size = strlen(uri) + 512;
+    char *html = malloc(html_size);
+    assert(html);
+    snprintf(html, html_size,
+             "<!doctype html><html><head><style>html,body{margin:0;padding:0;"
+             "background:#ffffff;}img{display:block;}</style></head><body>"
+             "<img src=\"%s\"></body></html>", uri);
+    assert(d_page_render_region_png(html, output, 200, 100, 0, NULL));
+    DImage rendered;
+    assert(d_image_load_file(output, &rendered));
+    assert(rendered.width == 200 && rendered.height == 100);
+    uint32_t pixel = rendered.pixels[(size_t)10 * 200 + 10];
+    assert((pixel & 0xff) > 200 && (pixel >> 16 & 0xff) < 60);
+    d_image_free(&rendered);
+    assert(remove(output) == 0);
+    free(html);
+    free(uri);
+}
+
 static void test_unreadable_image_takes_no_space(void)
 {
     const char *html =
@@ -501,6 +532,7 @@ int main(void)
 
     test_image_is_drawn_where_it_is_laid_out();
     test_wide_image_is_fitted_to_the_surface();
+    test_data_uri_image_is_drawn();
     test_unreadable_image_takes_no_space();
     test_remote_sources_are_refused();
     test_bundled_font_roles_are_available();

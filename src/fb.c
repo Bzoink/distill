@@ -91,11 +91,13 @@ typedef enum {
 
 /* The desktop's two menu buttons and their submenus, in its order. */
 typedef enum {
-    MENU_NONE, MENU_SECTIONS, MENU_SETTINGS, MENU_EXPORT, MENU_THEME, MENU_ZOOM, MENU_START, MENU_SEARCH,
+    MENU_NONE, MENU_SECTIONS, MENU_SETTINGS, MENU_EXPORT, MENU_THEME, MENU_ZOOM, MENU_VIEW_MODE,
+    MENU_THUMBNAIL_SIZE, MENU_START, MENU_SEARCH,
 } MenuId;
 
 typedef enum {
-    ITEM_SUBMENU, ITEM_SECTION, ITEM_OPEN_EXTERNAL, ITEM_EXPORT, ITEM_THEME, ITEM_ZOOM, ITEM_START, ITEM_SEARCH,
+    ITEM_SUBMENU, ITEM_SECTION, ITEM_OPEN_EXTERNAL, ITEM_EXPORT, ITEM_THEME, ITEM_ZOOM,
+    ITEM_VIEW_MODE, ITEM_THUMBNAIL_SIZE, ITEM_START, ITEM_SEARCH,
     ITEM_PRIVATE_SESSION, ITEM_CLEAR_COOKIES,
 } ItemKind;
 
@@ -185,6 +187,9 @@ static struct {
     char *theme;
     DSearchProviders search_providers;
     int zoom;
+    DViewMode view_mode;
+    DThumbnailSize thumbnail_size;
+    bool mode_status_pending;
     char *engine;
     char *session_file;
     char *storage_file;
@@ -661,26 +666,54 @@ static void dispose_history_page(DAppPage *page)
 {
     if (page->template_path) d_fs_remove(page->template_path);
     if (page->browse_template_path) d_fs_remove(page->browse_template_path);
+    if (page->browse_thumbnail_template_path)
+        d_fs_remove(page->browse_thumbnail_template_path);
 }
 
 static bool show_history_page(const DAppPage *page)
 {
-    return page && show_page_file(page->url, d_app_page_template_path(page));
+    if (!page) return false;
+    fb.view_mode = page->view_mode;
+    fb.thumbnail_size = page->thumbnail_size;
+    return show_page_file(page->url, d_app_page_template_path(page));
 }
 
-static void toggle_mode(void)
+static void save_settings(void);
+static void reload(void);
+
+static const char *view_mode_status(DViewMode mode)
+{
+    if (mode == D_VIEW_BROWSE) return "Browse mode";
+    if (mode == D_VIEW_BROWSE_THUMBNAILS) return "Browse with thumbnail";
+    return "Reader mode";
+}
+
+static void set_view_mode(DViewMode next)
 {
     const DAppPage *page = d_app_history_current(&fb.history);
-    if (!page) return;
-    if (!page->browse_template_path || !*page->browse_template_path) {
+    if (!page) {
+        fb.view_mode = next;
+        save_settings();
+        return;
+    }
+    if (next == D_VIEW_BROWSE &&
+        (!page->browse_template_path || !*page->browse_template_path)) {
         set_status("This page has no Browse view");
+        return;
+    }
+    if (next == D_VIEW_BROWSE_THUMBNAILS &&
+        ((!page->browse_thumbnail_template_path || !*page->browse_thumbnail_template_path) ||
+         page->thumbnail_size != fb.thumbnail_size)) {
+        fb.view_mode = next;
+        fb.mode_status_pending = true;
+        save_settings();
+        reload();
         return;
     }
     int scroll = fb.page.scroll;
     bool had_focus = fb.page.focus >= 0 && (size_t)fb.page.focus < fb.page.focus_count;
     Focus kept = had_focus ? fb.page.focusables[fb.page.focus] : (Focus){0};
-    bool next = !page->browse;
-    if (!d_app_history_set_browse(&fb.history, next)) return;
+    if (!d_app_history_set_view_mode(&fb.history, next)) return;
     page = d_app_history_current(&fb.history);
     if (show_history_page(page)) {
         if (had_focus)
@@ -691,10 +724,19 @@ static void toggle_mode(void)
                     break;
                 }
         scroll_to(scroll);
-        set_status(next ? "Browse mode" : "Reader mode");
+        save_settings();
+        set_status("%s", view_mode_status(next));
     } else {
         set_status("The reader page could not be read");
     }
+}
+
+static void toggle_mode(void)
+{
+    DViewMode next = fb.view_mode == D_VIEW_READER ? D_VIEW_BROWSE
+                     : fb.view_mode == D_VIEW_BROWSE ? D_VIEW_BROWSE_THUMBNAILS
+                                                     : D_VIEW_READER;
+    set_view_mode(next);
 }
 
 static void nav_cancel(void)
@@ -716,6 +758,8 @@ static void start_navigation_auth(const char *url, const char *method, const cha
                                   bool https_guessed, DNavKind kind)
 {
     DNavOptions options = {.engine = fb.engine, .theme = fb.theme, .zoom = fb.zoom,
+                           .thumbnail_size = fb.view_mode == D_VIEW_BROWSE_THUMBNAILS
+                                                 ? d_thumbnail_size_name(fb.thumbnail_size) : NULL,
                            .session_file = fb.session_file, .storage_file = fb.storage_file,
                            .request_content_type = content_type,
                            .request_body_length = body_length,
@@ -871,18 +915,28 @@ static void nav_service(void)
         char *url = d_strdup(d_nav_final_url(&fb.nav));
         char *template_path = d_nav_take_template(&fb.nav);
         char *browse_template_path = d_nav_take_browse_template(&fb.nav);
+        char *browse_thumbnail_template_path = d_nav_take_browse_thumbnail_template(&fb.nav);
         const DAppPage *previous = d_app_history_current(&fb.history);
         bool replace = fb.nav.kind == D_NAV_RELOAD && previous;
-        bool browse = replace && previous->browse;
+        DViewMode view_mode = fb.view_mode;
+        if (view_mode == D_VIEW_BROWSE_THUMBNAILS &&
+            (!browse_thumbnail_template_path || !*browse_thumbnail_template_path))
+            view_mode = browse_template_path && *browse_template_path
+                            ? D_VIEW_BROWSE : D_VIEW_READER;
         bool ok = replace
             ? d_app_history_replace_current(&fb.history, url, template_path, browse_template_path,
-                                            fb.theme, fb.zoom, browse, dispose_history_page)
+                                            browse_thumbnail_template_path, fb.theme, fb.zoom,
+                                            view_mode, fb.thumbnail_size, dispose_history_page)
             : d_app_history_push(&fb.history, url, template_path, browse_template_path,
-                                 fb.theme, fb.zoom, false, dispose_history_page);
+                                 browse_thumbnail_template_path, fb.theme, fb.zoom,
+                                 view_mode, fb.thumbnail_size, dispose_history_page);
         bool shown = ok && show_history_page(d_app_history_current(&fb.history));
         if (shown) {
             restore_after_action();
-            if (outcome == D_NAV_CHALLENGE)
+            if (fb.mode_status_pending) {
+                fb.mode_status_pending = false;
+                set_status("%s", view_mode_status(fb.view_mode));
+            } else if (outcome == D_NAV_CHALLENGE)
                 set_status("This site answered with a bot challenge; Distill shows what it sent and does not solve those");
             else
                 set_status("%s", *fb.page.title ? fb.page.title : "Ready");
@@ -892,6 +946,7 @@ static void nav_service(void)
         }
         free(template_path);
         free(browse_template_path);
+        free(browse_thumbnail_template_path);
         free(url);
         if (!shown || outcome == D_NAV_CHALLENGE) d_nav_cleanup(&fb.nav);
         return;
@@ -969,6 +1024,8 @@ static void load_settings(char **start)
     fb.theme = d_strdup(valid_theme(theme) ? theme : "warm");
     int zoom = d_settings_get_int(settings, "browser", "zoom", 100);
     fb.zoom = zoom_index(zoom) >= 0 ? zoom : ZOOM_DEFAULT;
+    fb.view_mode = d_settings_view_mode(settings);
+    fb.thumbnail_size = d_settings_thumbnail_size(settings);
     const char *value = d_settings_get(settings, "browser", "start-page");
     if (!value || !*value || !strcmp(value, "welcome")) *start = welcome_page();
     else if (!strcmp(value, "blank")) *start = NULL;
@@ -982,6 +1039,8 @@ static void save_settings(void)
     DSettings *settings = d_settings_load(NULL);
     d_settings_set(settings, "browser", "theme", fb.theme);
     d_settings_set_int(settings, "browser", "zoom", fb.zoom);
+    d_settings_set_view_mode(settings, fb.view_mode);
+    d_settings_set_thumbnail_size(settings, fb.thumbnail_size);
     if (!d_settings_save(settings)) set_status("Could not save the settings file");
     d_settings_free(settings);
 }
@@ -1064,6 +1123,15 @@ static void step_zoom(int direction)
     if (at < 0) at = 0;
     if (at >= ZOOM_COUNT) at = ZOOM_COUNT - 1;
     set_zoom(zoom_levels[at]);
+}
+
+static void set_thumbnail_size(DThumbnailSize size)
+{
+    if (size == fb.thumbnail_size) return;
+    fb.thumbnail_size = size;
+    save_settings();
+    set_status("Thumbnail size: %s", d_thumbnail_size_label(size));
+    if (fb.view_mode == D_VIEW_BROWSE_THUMBNAILS) reload();
 }
 
 /* What the browser opens with: the page in view, or one of the two fixed
@@ -1806,7 +1874,8 @@ static void activate_focus(void)
 /* The desktop's sections and settings menus, item for item. The keys do
    what they did before; the menus are the way to find them. */
 
-static const char *const menu_names[] = {"", "sections", "settings", "export", "theme", "zoom", "start", "search"};
+static const char *const menu_names[] = {"", "sections", "settings", "export", "theme", "zoom",
+                                         "view mode", "thumbnail size", "start", "search"};
 
 static size_t menu_items(MenuId menu, MenuItem *items)
 {
@@ -1825,6 +1894,9 @@ static size_t menu_items(MenuId menu, MenuItem *items)
         ITEM("Export page", NULL, ITEM_SUBMENU, MENU_EXPORT, true, -1);
         ITEM("Theme", "t", ITEM_SUBMENU, MENU_THEME, true, -1);
         ITEM("Zoom", "+ \xe2\x88\x92", ITEM_SUBMENU, MENU_ZOOM, true, -1);
+        ITEM("View mode", "m", ITEM_SUBMENU, MENU_VIEW_MODE, true, -1);
+        ITEM("Thumbnail size", NULL, ITEM_SUBMENU, MENU_THUMBNAIL_SIZE,
+             fb.view_mode == D_VIEW_BROWSE_THUMBNAILS, -1);
         ITEM("Private session", "p", ITEM_PRIVATE_SESSION, 0, true, fb.private_session ? 1 : 0);
         ITEM("Clear cookies", "C", ITEM_CLEAR_COOKIES, 0, true, -1);
         ITEM("Start page", NULL, ITEM_SUBMENU, MENU_START, true, -1);
@@ -1842,6 +1914,16 @@ static size_t menu_items(MenuId menu, MenuItem *items)
         for (int i = 0; i < ZOOM_COUNT; ++i)
             ITEM(zoom_labels[i], zoom_levels[i] == ZOOM_DEFAULT ? "0" : NULL, ITEM_ZOOM, i, true,
                  zoom_levels[i] == fb.zoom);
+        break;
+    case MENU_VIEW_MODE:
+        for (int mode = D_VIEW_READER; mode <= D_VIEW_BROWSE_THUMBNAILS; ++mode)
+            ITEM(d_view_mode_label((DViewMode)mode), NULL, ITEM_VIEW_MODE, mode, true,
+                 (int)fb.view_mode == mode);
+        break;
+    case MENU_THUMBNAIL_SIZE:
+        for (int size = D_THUMBNAIL_SMALL; size <= D_THUMBNAIL_LARGE; ++size)
+            ITEM(d_thumbnail_size_label((DThumbnailSize)size), NULL, ITEM_THUMBNAIL_SIZE, size,
+                 true, (int)fb.thumbnail_size == size);
         break;
     case MENU_START:
         ITEM("Use the current page", NULL, ITEM_START, 0, page != NULL, -1);
@@ -1923,6 +2005,8 @@ static void menu_run(const MenuItem *item)
     case ITEM_EXPORT: export_page(item->arg == 1); break;
     case ITEM_THEME: set_theme((size_t)item->arg); break;
     case ITEM_ZOOM: set_zoom(zoom_levels[item->arg]); break;
+    case ITEM_VIEW_MODE: set_view_mode((DViewMode)item->arg); break;
+    case ITEM_THUMBNAIL_SIZE: set_thumbnail_size((DThumbnailSize)item->arg); break;
     case ITEM_START: set_start_page(item->arg); break;
     case ITEM_PRIVATE_SESSION: toggle_private_session(); break;
     case ITEM_CLEAR_COOKIES: clear_cookies(); break;
@@ -2713,7 +2797,7 @@ static const HelpGroup help_groups[] = {
                  {"Alt-0\xe2\x80\xa6" "6", "top, images, tables, forms\xe2\x80\xa6"},
                  {"+ \xe2\x88\x92 0", "type size"},
                  {"t", "theme"},
-                 {"m", "Reader / Browse"}}},
+                 {"m", "Reader / Browse / thumbnails"}}},
     {"Links and fields", {{"Tab  S-Tab", "next, previous"},
                           {"Enter  click", "follow, press"},
                           {"type", "into a focused field"},

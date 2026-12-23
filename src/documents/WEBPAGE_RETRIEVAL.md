@@ -214,6 +214,13 @@ Reader mode unless Browse is explicitly requested. A mode switch should preserve
 scroll and focus where the target exists, or return predictably to the top or
 the main-content marker.
 
+The shared setting is **View mode** with **Reader**, **Browse** and **Browse
+with thumbnail**, plus **Thumbnail size** with **Small**, **Medium** and
+**Large**. Browse labels image entries as `Image | alt text`; Browse with
+thumbnail also embeds a fetched, downscaled preview in the template where the
+front end can paint images. The terminal cell layout has no inline images, so
+it keeps Reader and Browse and treats a saved thumbnail mode as Browse.
+
 For forms, preserve owner and document order, honour submitter-specific action
 and method, and carry the encoding through submission. Report unsupported
 encodings and uploads explicitly. The current [form builder](../form_submit.c#L113)

@@ -25,6 +25,8 @@ typedef struct {
     bool extract;                   /* the extraction JSON, to `output` */
     const char *template_path;      /* the reader page */
     const char *browse_template_path; /* with template_path: write Browse mode too */
+    const char *browse_thumbnail_template_path; /* with template_path: Browse with image thumbnails */
+    const char *thumbnail_size;     /* small, medium or large; default medium */
     bool browse;                    /* render template, render, markdown or cells in Browse mode */
     const char *render_path;        /* a PNG of the reader page */
     const char *viewer_path;        /* a PNG of the media viewer */

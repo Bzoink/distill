@@ -1750,7 +1750,7 @@
       "path": "54-browse-mixed.html",
       "gate": true,
       "plan_section": "Browse mode, ordered mixed content",
-      "exercises": ["browse-sequence", "browse-navigation", "structured-units", "mode-separation"],
+      "exercises": ["browse-sequence", "browse-navigation", "structured-units", "mode-separation", "browse-media-marker", "browse-thumbnails"],
       "why": "Browse mode follows the extraction sequence: navigation link, text, table, form and image stay in document order, and Reader mode remains its own presentation.",
       "assertions": [
         {"stage": "extract", "path": "sequence[0].kind", "expect": "link"},
@@ -1761,7 +1761,12 @@
         {"stage": "template", "expect_absent": ["Jump to main content"]},
         {"stage": "browse-template", "expect_order": ["Jump to main content", "Menu", "Before table", "Prices", "Bolt", "Between table and form", "Query", "Search", "A boat", "Boat caption", "After figure", "Next page"]},
         {"stage": "browse-cells", "columns": 80, "expect_order": ["Jump to main content", "Menu", "Before table", "Prices", "Bolt", "Between table and form", "Query", "[ Search ]", "A boat", "Boat caption", "After figure", "Next page"]},
-        {"stage": "browse-markdown", "expect_order": ["Menu", "Before table", "Prices", "Bolt", "Between table and form", "Query", "After figure", "Next page"]}
+        {"stage": "browse-markdown", "expect_order": ["Menu", "Before table", "Prices", "Bolt", "Between table and form", "Query", "After figure", "Next page"]},
+        {"stage": "browse-template", "expect": "<span class=\"media-kind\">Image</span> | "},
+        {"stage": "browse-template", "expect_absent": ["media-thumbnail-image"]},
+        {"stage": "browse-thumbnail-template", "expect_order": ["Jump to main content", "Menu", "Before table", "Prices", "Bolt", "Between table and form", "Query", "Search", "Image", "A boat", "Boat caption", "After figure", "Next page"]},
+        {"stage": "browse-thumbnail-template", "expect": "media-thumbnail-image"},
+        {"stage": "browse-thumbnail-template", "expect": "data:image/png;base64,"}
       ]
     },
     {

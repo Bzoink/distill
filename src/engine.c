@@ -180,6 +180,12 @@ typedef struct {
     char *password;
 } AuthCredential;
 
+typedef struct {
+    char *url;
+    int size;
+    char *uri;
+} ThumbnailCacheEntry;
+
 struct Engine {
     JSRuntime *runtime;
     JSContext *context;
@@ -245,6 +251,8 @@ struct Engine {
     size_t response_count;
     size_t response_capacity;
     size_t response_json_seen;
+    ThumbnailCacheEntry *thumbnail_cache;
+    size_t thumbnail_count, thumbnail_capacity;
 };
 
 static uint64_t clock_ms(void)
@@ -730,6 +738,24 @@ static size_t curl_write(void *ptr, size_t size, size_t count, void *opaque)
     return length;
 }
 
+typedef struct {
+    DBuffer *body;
+    size_t limit;
+    bool exceeded;
+} LimitedBody;
+
+static size_t curl_write_limited(void *ptr, size_t size, size_t count, void *opaque)
+{
+    LimitedBody *limited = opaque;
+    size_t length = size * count;
+    if (limited->body->length + length > limited->limit) {
+        limited->exceeded = true;
+        return 0;
+    }
+    dbuf_append(limited->body, ptr, length);
+    return length;
+}
+
 static long connection_timeout_ms(const Engine *engine)
 {
     uint64_t timeout = engine->cap_ms < 5000 ? engine->cap_ms : 5000;
@@ -1196,7 +1222,8 @@ static bool fetch_sync_request(Engine *engine, const char *url, DBuffer *body,
                                const char *request_method, const char *request_data,
                                const char *request_content_type,
                                CURLcode *transport, const char *extra_header,
-                               const char *extra_value)
+                               const char *extra_value, size_t max_body,
+                               long timeout_limit_ms)
 {
     dbuf_init(body);
     char *path = file_from_url(url);
@@ -1210,6 +1237,11 @@ static bool fetch_sync_request(Engine *engine, const char *url, DBuffer *body,
         char *data = d_read_file(path, &length);
         free(path);
         if (!data) { if (status) *status = 404; return false; }
+        if (max_body && length > max_body) {
+            free(data);
+            if (status) *status = 413;
+            return false;
+        }
         dbuf_append(body, data, length);
         free(data);
         if (status) *status = 200;
@@ -1223,7 +1255,7 @@ static bool fetch_sync_request(Engine *engine, const char *url, DBuffer *body,
        page with a long chain of blocking scripts ran far past it: X settled
        in 13 s against a 5 s cap. Give each what is left, and nothing once it
        is spent. */
-    long timeout_ms = (long)engine->cap_ms;
+    long timeout_ms = timeout_limit_ms > 0 ? timeout_limit_ms : (long)engine->cap_ms;
     if (engine->in_script_phase && engine->cap_ms) {
         uint64_t elapsed = clock_ms() - engine->started;
         if (elapsed >= engine->cap_ms) {
@@ -1262,8 +1294,10 @@ static bool fetch_sync_request(Engine *engine, const char *url, DBuffer *body,
        redirect to a different endpoint or host. */
     curl_easy_setopt(easy, CURLOPT_FOLLOWLOCATION,
                      extra_header && *extra_header ? 0L : 1L);
-    curl_easy_setopt(easy, CURLOPT_WRITEFUNCTION, curl_write);
-    curl_easy_setopt(easy, CURLOPT_WRITEDATA, body);
+    LimitedBody limited = {body, max_body, false};
+    curl_easy_setopt(easy, CURLOPT_WRITEFUNCTION,
+                     max_body ? curl_write_limited : curl_write);
+    curl_easy_setopt(easy, CURLOPT_WRITEDATA, max_body ? (void *)&limited : (void *)body);
     curl_easy_setopt(easy, CURLOPT_HEADERFUNCTION, sync_header_callback);
     curl_easy_setopt(easy, CURLOPT_HEADERDATA, &sync_headers);
     configure_curl_common(engine, easy, engine->source_url == url ? NULL : engine->source_url);
@@ -1332,6 +1366,7 @@ static bool fetch_sync_request(Engine *engine, const char *url, DBuffer *body,
     }
     note_fetch_started(requests_attached(engine) + 1);
     CURLcode result = curl_easy_perform(easy);
+    if (limited.exceeded) result = CURLE_WRITE_ERROR;
     long code = 0;
     curl_easy_getinfo(easy, CURLINFO_RESPONSE_CODE, &code);
     if (effective_url) {
@@ -1356,7 +1391,7 @@ static bool fetch_sync_request(Engine *engine, const char *url, DBuffer *body,
 static bool fetch_sync(Engine *engine, const char *url, DBuffer *body,
                        long *status, char **effective_url)
 {
-    return fetch_sync_request(engine, url, body, status, effective_url, NULL, NULL, NULL, NULL, NULL, NULL);
+    return fetch_sync_request(engine, url, body, status, effective_url, NULL, NULL, NULL, NULL, NULL, NULL, 0, 0);
 }
 
 static void search_html_escape(DBuffer *out, const char *text, bool attribute)
@@ -4821,12 +4856,7 @@ static char *select_extraction(Engine *engine, const char *initial_json,
 #endif
 
 #ifdef DISTILL_READER
-/* The format these bytes are in, or "" for none we recognise; see image.h. */
-extern const char *d_image_format_name(const unsigned char *bytes, size_t length);
-typedef struct { int width; int height; uint32_t *pixels; } DImage;
-extern bool d_image_load_file(const char *path, DImage *out);
-extern void d_image_free(DImage *image);
-extern const char *d_image_last_error(void);
+#include "image.h"
 #endif
 
 /* The reader page: the template every front end renders, the cards in it and
@@ -4915,13 +4945,19 @@ static bool json_block_is_main(Engine *engine, JSValueConst block)
 static void append_section_marker(DBuffer *output, const char *id);
 
 static void append_image_figure(DBuffer *output, const char *url, const char *alt,
-                                 const char *caption)
+                                 const char *caption, bool browse_marker,
+                                 const char *thumbnail_uri)
 {
     const char *label = *alt ? alt : *caption ? caption : "Open image";
     char *description = *alt && *caption && !d_eq(alt, caption)
                            ? d_cat3(alt, " — ", caption)
                            : d_strdup(*alt ? alt : caption);
-    dbuf_puts(output, "<figure class=\"media-item\"><p>");
+    dbuf_puts(output, "<figure class=\"media-item\">");
+    if (browse_marker) {
+        dbuf_puts(output, "<p class=\"media-marker\"><span class=\"media-kind\">Image</span> | ");
+    } else {
+        dbuf_puts(output, "<p>");
+    }
     bool openable = is_http_url(url);
     if (openable) {
         dbuf_puts(output, "<a class=\"media-open\" href=\"distill-media:");
@@ -4933,6 +4969,21 @@ static void append_image_figure(DBuffer *output, const char *url, const char *al
     append_html_escaped(output, label);
     if (openable) dbuf_puts(output, "</a>");
     dbuf_puts(output, "</p>");
+    if (browse_marker && thumbnail_uri && *thumbnail_uri) {
+        if (openable) {
+            dbuf_puts(output, "<a class=\"media-thumbnail\" href=\"distill-media:");
+            append_html_escaped(output, url);
+            dbuf_puts(output, "\" title=\"");
+            append_html_escaped(output, description);
+            dbuf_puts(output, "\">");
+        }
+        dbuf_puts(output, "<img class=\"media-thumbnail-image\" src=\"");
+        append_html_escaped(output, thumbnail_uri);
+        dbuf_puts(output, "\" alt=\"");
+        append_html_escaped(output, label);
+        dbuf_puts(output, "\">");
+        if (openable) dbuf_puts(output, "</a>");
+    }
     if (*caption && !d_eq(caption, label)) {
         dbuf_puts(output, "<figcaption>");
         append_html_escaped(output, caption);
@@ -4955,7 +5006,7 @@ static void append_json_block(Engine *engine, JSValueConst block, DBuffer *outpu
         }
         char *alt = json_property_string(engine, block, "alt");
         char *caption = json_property_string(engine, block, "caption");
-        append_image_figure(output, href, alt, caption);
+        append_image_figure(output, href, alt, caption, false, NULL);
         free(alt); free(caption);
     } else if (d_eq(type, "h1")) {
         /* The reader title is already displayed above the block stream. */
@@ -5563,7 +5614,7 @@ static void append_json_media(Engine *engine, JSValueConst media, DBuffer *outpu
             char *url = json_property_string(engine, item, "url");
             char *alt = json_property_string(engine, item, "alt");
             char *caption = json_property_string(engine, item, "caption");
-            append_image_figure(output, url, alt, caption);
+            append_image_figure(output, url, alt, caption, false, NULL);
             free(url); free(alt); free(caption);
         }
         free(kind);
@@ -5573,7 +5624,8 @@ static void append_json_media(Engine *engine, JSValueConst media, DBuffer *outpu
 }
 
 static bool append_json_media_item(Engine *engine, JSValueConst media, int64_t index,
-                                   DBuffer *output, bool mark_section)
+                                   DBuffer *output, bool mark_section,
+                                   const char *thumbnail_uri)
 {
     JSValue item = JS_GetPropertyUint32(engine->context, media, (uint32_t)index);
     char *kind = json_property_string(engine, item, "kind");
@@ -5583,7 +5635,7 @@ static bool append_json_media_item(Engine *engine, JSValueConst media, int64_t i
         char *url = json_property_string(engine, item, "url");
         char *alt = json_property_string(engine, item, "alt");
         char *caption = json_property_string(engine, item, "caption");
-        append_image_figure(output, url, alt, caption);
+        append_image_figure(output, url, alt, caption, true, thumbnail_uri);
         free(url); free(alt); free(caption);
         rendered = true;
     }
@@ -5770,7 +5822,8 @@ static void append_json_navigation(Engine *engine, JSValueConst navigation,
 /* Browse mode renders the extraction's ordered sequence: text blocks,
    structured units and images in the order the page held them, with the
    compatibility arrays as the reference tables for each entry. */
-static void append_browse_sequence(Engine *engine, JSValueConst parsed, DBuffer *output)
+static void append_browse_sequence(Engine *engine, JSValueConst parsed, DBuffer *output,
+                                   const char *const *thumbnails, size_t thumbnail_count)
 {
     JSValue sequence = JS_GetPropertyStr(engine->context, parsed, "sequence");
     JSValue blocks = JS_GetPropertyStr(engine->context, parsed, "blocks");
@@ -5806,7 +5859,9 @@ static void append_browse_sequence(Engine *engine, JSValueConst parsed, DBuffer 
                 first_form = false;
                 JS_FreeValue(engine->context, form);
             } else if (d_eq(kind, "media")) {
-                if (append_json_media_item(engine, media, index, output, first_media))
+                const char *thumbnail = thumbnails && (size_t)index < thumbnail_count
+                                            ? thumbnails[index] : NULL;
+                if (append_json_media_item(engine, media, index, output, first_media, thumbnail))
                     first_media = false;
             } else if (d_eq(kind, "link")) {
                 if (first_link) {
@@ -5869,8 +5924,141 @@ static ReaderMetrics reader_metrics(int zoom)
     };
 }
 
+#define DISTILL_THUMBNAIL_MAX_IMAGES 16
+#define DISTILL_THUMBNAIL_MAX_BYTES (4u * 1024u * 1024u)
+#define DISTILL_THUMBNAIL_BUDGET_MS 6000u
+#define DISTILL_THUMBNAIL_FETCH_MS 2000L
+
+static int thumbnail_size_index(const char *size)
+{
+    if (size && d_ieq(size, "small")) return 0;
+    if (size && d_ieq(size, "large")) return 2;
+    return 1;
+}
+
+static void thumbnail_dimensions(int size, int *width, int *height)
+{
+    if (size == 0) { *width = 160; *height = 120; }
+    else if (size == 2) { *width = 480; *height = 360; }
+    else { *width = 320; *height = 240; }
+}
+
+static const char *thumbnail_cache_find(const Engine *engine, const char *url, int size)
+{
+    for (size_t i = 0; i < engine->thumbnail_count; ++i)
+        if (engine->thumbnail_cache[i].size == size &&
+            d_eq(engine->thumbnail_cache[i].url, url))
+            return engine->thumbnail_cache[i].uri;
+    return NULL;
+}
+
+static void thumbnail_cache_store(Engine *engine, const char *url, int size, const char *uri)
+{
+    for (size_t i = 0; i < engine->thumbnail_count; ++i) {
+        ThumbnailCacheEntry *entry = &engine->thumbnail_cache[i];
+        if (entry->size == size && d_eq(entry->url, url)) {
+            free(entry->uri);
+            entry->uri = d_strdup(uri);
+            return;
+        }
+    }
+    d_vec_reserve((void **)&engine->thumbnail_cache, &engine->thumbnail_capacity,
+                  engine->thumbnail_count, sizeof(*engine->thumbnail_cache),
+                  engine->thumbnail_count + 1);
+    engine->thumbnail_cache[engine->thumbnail_count++] =
+        (ThumbnailCacheEntry){d_strdup(url), size, d_strdup(uri)};
+}
+
+/* Fetch and downscale content images for Browse with thumbnail. Failures are
+   left empty so the template still shows its marker. The fetch is bounded in
+   count, bytes, per-image time and total time; the bytes decide the format,
+   and the decoder's own dimension and pixel limits guard the allocation. */
+static void build_thumbnail_uris(Engine *engine, const char *json, const char *size_name,
+                                 char ***uris_out, size_t *count_out)
+{
+    *uris_out = NULL;
+    *count_out = 0;
+    JSValue parsed = JS_ParseJSON(engine->context, json, strlen(json),
+                                  "distill-extraction.json");
+    if (JS_IsException(parsed)) {
+        note_exception(engine, "thumbnail JSON");
+        return;
+    }
+    JSValue media = JS_GetPropertyStr(engine->context, parsed, "media");
+    int64_t count = json_array_length(engine, media);
+    if (count <= 0) {
+        JS_FreeValue(engine->context, media);
+        JS_FreeValue(engine->context, parsed);
+        return;
+    }
+    int size = thumbnail_size_index(size_name);
+    int max_width = 0, max_height = 0;
+    thumbnail_dimensions(size, &max_width, &max_height);
+    char **uris = calloc((size_t)count, sizeof(*uris));
+    if (!uris) {
+        JS_FreeValue(engine->context, media);
+        JS_FreeValue(engine->context, parsed);
+        return;
+    }
+    int fetched = 0;
+    uint64_t deadline = clock_ms() + DISTILL_THUMBNAIL_BUDGET_MS;
+    for (int64_t i = 0; i < count && fetched < DISTILL_THUMBNAIL_MAX_IMAGES; ++i) {
+        JSValue item = JS_GetPropertyUint32(engine->context, media, (uint32_t)i);
+        char *kind = json_property_string(engine, item, "kind");
+        char *url = json_property_string(engine, item, "url");
+        if (!d_eq(kind, "decorative") && (is_http_url(url) || d_starts(url, "file://"))) {
+            const char *cached = thumbnail_cache_find(engine, url, size);
+            if (cached) {
+                uris[i] = d_strdup(cached);
+                ++fetched;
+            } else {
+                uint64_t now = clock_ms();
+                if (now < deadline) {
+                    uint64_t remaining = deadline - now;
+                    long timeout = remaining < (uint64_t)DISTILL_THUMBNAIL_FETCH_MS
+                                       ? (long)remaining : DISTILL_THUMBNAIL_FETCH_MS;
+                    DBuffer body;
+                    long status = 0;
+                    char *effective = NULL;
+                    bool ok = fetch_sync_request(engine, url, &body, &status, &effective,
+                                                 NULL, NULL, NULL, NULL, NULL, NULL,
+                                                 DISTILL_THUMBNAIL_MAX_BYTES, timeout);
+                    free(effective);
+                    if (ok && status >= 200 && status < 400 && body.length) {
+                        DImage decoded;
+                        if (d_image_decode((const unsigned char *)body.data, body.length,
+                                           &decoded)) {
+                            DImage resized;
+                            if (d_image_resize(&decoded, max_width, max_height, &resized)) {
+                                char *uri = d_image_png_data_uri(&resized);
+                                d_image_free(&resized);
+                                if (uri) {
+                                    thumbnail_cache_store(engine, url, size, uri);
+                                    uris[i] = d_strdup(uri);
+                                    free(uri);
+                                    ++fetched;
+                                }
+                            }
+                            d_image_free(&decoded);
+                        }
+                    }
+                    dbuf_free(&body);
+                }
+            }
+        }
+        free(kind);
+        free(url);
+        JS_FreeValue(engine->context, item);
+    }
+    JS_FreeValue(engine->context, media);
+    JS_FreeValue(engine->context, parsed);
+    *uris_out = uris;
+    *count_out = (size_t)count;
+}
+
 static char *reader_template(Engine *engine, const char *json, const char *theme,
-                             bool native_forms, int zoom, bool browse)
+                             bool native_forms, int zoom, bool browse,
+                             const char *const *thumbnails, size_t thumbnail_count)
 {
     ReaderMetrics metrics = reader_metrics(zoom);
 
@@ -6077,6 +6265,10 @@ static char *reader_template(Engine *engine, const char *json, const char *theme
         ".eyebrow,.media-url{font-size:.78em;color:var(--muted);}"
         ".section-anchor{display:block;width:1px;height:1px;overflow:hidden;}"
         ".media-item{margin:0 0 .75em;}"
+        ".media-marker{margin:0 0 .35em;}"
+        ".media-kind{font-family:\"Source Sans 3\",sans-serif;font-size:.78em;font-weight:bold;color:var(--muted);}"
+        ".media-thumbnail{display:inline-block;margin:0 0 .5em;}"
+        ".media-thumbnail img{display:block;border:1px solid var(--border);border-radius:3px;}"
         ".reader-list-item{padding-left:1em;}"
         /* The promoted item keeps article spacing even when the page around it
            is a dense index, because it is being read, not scanned. */
@@ -6133,7 +6325,7 @@ static char *reader_template(Engine *engine, const char *json, const char *theme
         if (sequence_count > 0) {
             dbuf_puts(&output, "<p class=\"eyebrow browse-jump\"><a href=\"distill-section:main\">"
                                "Jump to main content</a></p>");
-            append_browse_sequence(engine, parsed, &output);
+            append_browse_sequence(engine, parsed, &output, thumbnails, thumbnail_count);
             if (embedded_mapped && json_array_length(engine, embedded_blocks) > 0) {
                 dbuf_puts(&output, "<section class=\"embedded-content\">");
                 append_json_blocks(engine, embedded_blocks, &output, false);
@@ -6418,6 +6610,38 @@ static bool write_file_bytes(const char *path, const char *data, size_t length)
     return ok;
 }
 
+#ifdef DISTILL_READER
+/* Write the Browse variants: the plain ordered page and, when requested, the
+   one whose image entries carry thumbnails. The thumbnails are fetched here
+   because the engine owns the network, session cookies and image decoder. */
+static bool write_browse_templates(Engine *engine, const char *json, const char *theme,
+                                   bool native_forms, int zoom,
+                                   const char *browse_path, const char *thumb_path,
+                                   const char *thumbnail_size)
+{
+    if (browse_path) {
+        char *html = reader_template(engine, json, theme, native_forms, zoom, true,
+                                     NULL, 0);
+        bool ok = html && *html && write_file_bytes(browse_path, html, strlen(html));
+        free(html);
+        if (!ok) return false;
+    }
+    if (thumb_path) {
+        char **uris = NULL;
+        size_t count = 0;
+        build_thumbnail_uris(engine, json, thumbnail_size, &uris, &count);
+        char *html = reader_template(engine, json, theme, native_forms, zoom, true,
+                                     (const char *const *)uris, count);
+        bool ok = html && *html && write_file_bytes(thumb_path, html, strlen(html));
+        free(html);
+        for (size_t i = 0; i < count; ++i) free(uris ? uris[i] : NULL);
+        free(uris);
+        if (!ok) return false;
+    }
+    return true;
+}
+#endif
+
 static void save_session(Engine *engine);
 
 static void engine_cleanup(Engine *engine)
@@ -6467,6 +6691,11 @@ static void engine_cleanup(Engine *engine)
     free(engine->auth_credentials);
     free(engine->auth_challenge_host);
     free(engine->auth_challenge_value);
+    for (size_t i = 0; i < engine->thumbnail_count; ++i) {
+        free(engine->thumbnail_cache[i].url);
+        free(engine->thumbnail_cache[i].uri);
+    }
+    free(engine->thumbnail_cache);
     free(engine->external_search);
     free(engine->source_url); free(engine->base_url);
     *engine = (Engine){0};
@@ -7439,7 +7668,7 @@ static void merge_same_origin_iframes(Engine *engine)
             long status = 0;
             char *effective = NULL;
             bool ok = fetch_sync_request(engine, url, &body, &status, &effective,
-                                         NULL, NULL, NULL, NULL, NULL, NULL);
+                                         NULL, NULL, NULL, NULL, NULL, NULL, 0, 0);
             bool same = !effective || !*effective || same_origin_url(effective, engine->source_url);
             char *external_url = !same && effective && *effective ? d_strdup(effective) : NULL;
             free(effective);
@@ -7525,30 +7754,33 @@ static char *persistent_extract(Engine *engine, const char *initial_html)
 static bool persistent_write_templates(Engine *engine, const char *json,
                                        const char *template_path,
                                        const char *browse_template_path,
+                                       const char *browse_thumbnail_template_path,
                                        const char *theme, bool native_forms,
-                                       int zoom, bool browse)
+                                       int zoom, bool browse, const char *thumbnail_size)
 {
-    char *template = reader_template(engine, json, theme, native_forms, zoom, browse);
+    char *template = reader_template(engine, json, theme, native_forms, zoom, browse, NULL, 0);
     bool ok = template && *template && write_file_bytes(template_path, template, strlen(template));
     free(template);
-    if (ok && browse_template_path) {
-        char *browse_html = reader_template(engine, json, theme, native_forms, zoom, true);
-        ok = browse_html && *browse_html &&
-             write_file_bytes(browse_template_path, browse_html, strlen(browse_html));
-        free(browse_html);
-    }
+    if (ok && (browse_template_path || browse_thumbnail_template_path))
+        ok = write_browse_templates(engine, json, theme, native_forms, zoom,
+                                    browse_template_path, browse_thumbnail_template_path,
+                                    thumbnail_size);
     return ok;
 }
 
 static bool persistent_refresh(Engine *engine, const char *initial_html,
                                const char *template_path, const char *browse_template_path,
+                               const char *browse_thumbnail_template_path,
                                const char *theme, bool native_forms, int zoom, bool browse,
+                               const char *thumbnail_size,
                                int generation, const char *default_action)
 {
     char *json = persistent_extract(engine, initial_html);
     bool ok = json && *json && persistent_write_templates(engine, json, template_path,
-                                                          browse_template_path, theme,
-                                                          native_forms, zoom, browse);
+                                                          browse_template_path,
+                                                          browse_thumbnail_template_path,
+                                                          theme, native_forms, zoom, browse,
+                                                          thumbnail_size);
     free(json);
     if (!ok) {
         persistent_reply_error("unable to refresh page");
@@ -7579,8 +7811,9 @@ static bool persistent_resize(Engine *engine, int width, int height)
 
 static void persistent_session(Engine *engine, const char *initial_html,
                                const char *template_path, const char *browse_template_path,
+                               const char *browse_thumbnail_template_path,
                                const char *theme, bool native_forms, int zoom, bool browse,
-                               bool challenge)
+                               const char *thumbnail_size, bool challenge)
 {
     int generation = 0;
     char *actions = persistent_assign_actions(engine);
@@ -7601,7 +7834,8 @@ static void persistent_session(Engine *engine, const char *initial_html,
         }
         if (d_eq(command, "SNAPSHOT")) {
             persistent_refresh(engine, initial_html, template_path, browse_template_path,
-                               theme, native_forms, zoom, browse, generation, NULL);
+                               browse_thumbnail_template_path, theme, native_forms, zoom, browse,
+                               thumbnail_size, generation, NULL);
             continue;
         }
         if (d_eq(command, "RESIZE")) {
@@ -7630,7 +7864,8 @@ static void persistent_session(Engine *engine, const char *initial_html,
             persistent_settle(engine);
             ++generation;
             persistent_refresh(engine, initial_html, template_path, browse_template_path,
-                               theme, native_forms, zoom, browse, generation, NULL);
+                               browse_thumbnail_template_path, theme, native_forms, zoom, browse,
+                               thumbnail_size, generation, NULL);
             continue;
         }
         if (d_eq(command, "SCROLL")) {
@@ -7643,7 +7878,8 @@ static void persistent_session(Engine *engine, const char *initial_html,
             persistent_settle(engine);
             ++generation;
             persistent_refresh(engine, initial_html, template_path, browse_template_path,
-                               theme, native_forms, zoom, browse, generation, default_action);
+                               browse_thumbnail_template_path, theme, native_forms, zoom, browse,
+                               thumbnail_size, generation, default_action);
             free(default_action);
             continue;
         }
@@ -7675,7 +7911,8 @@ static void persistent_session(Engine *engine, const char *initial_html,
         persistent_settle(engine);
         ++generation;
         persistent_refresh(engine, initial_html, template_path, browse_template_path,
-                           theme, native_forms, zoom, browse, generation, default_action);
+                           browse_thumbnail_template_path, theme, native_forms, zoom, browse,
+                           thumbnail_size, generation, default_action);
         free(default_action);
     }
 }
@@ -7695,6 +7932,8 @@ static int run_page(const DEngineRequest *request)
     int render_width = request->render_width, render_height = request->render_height;
     const char *font_dir = request->font_dir, *template_path = request->template_path;
     const char *browse_template_path = request->browse_template_path;
+    const char *browse_thumbnail_template_path = request->browse_thumbnail_template_path;
+    const char *thumbnail_size = request->thumbnail_size ? request->thumbnail_size : "medium";
     bool browse = request->browse;
     const char *markdown_path = request->markdown_path, *cells_path = request->cells_path;
     int cell_columns = request->cell_columns, cell_rows = request->cell_rows;
@@ -7751,7 +7990,7 @@ static int run_page(const DEngineRequest *request)
                                      &effective_url, request_method, request_data,
                                      request_content_type, &transport,
                                      request->search_auth_header,
-                                     request->search_credential);
+                                     request->search_credential, 0, 0);
     /* The shell guesses https:// for a bare hostname typed in the address bar,
        the way a browser does, and says so by passing --https-optional. A host
        with no TLS service at all never opens the connection, so there is no
@@ -7790,7 +8029,8 @@ static int run_page(const DEngineRequest *request)
         loaded = fetch_sync_request(&engine, engine.source_url, &html, &status,
                                     &effective_url, request_method, request_data,
                                     request_content_type, NULL,
-                                    request->search_auth_header, request->search_credential);
+                                    request->search_auth_header, request->search_credential,
+                                    0, 0);
     }
     if (!loaded) {
         note("unable to load %s (status %ld)\n", engine.source_url, status);
@@ -8117,14 +8357,11 @@ static int run_page(const DEngineRequest *request)
 #ifdef DISTILL_RENDER
         char *json = selected_json;
         selected_json = NULL;
-        char *template = reader_template(&engine, json, theme, native_forms, zoom, browse);
+        char *template = reader_template(&engine, json, theme, native_forms, zoom, browse, NULL, 0);
         bool template_ok = !template_path || write_file_bytes(template_path, template, strlen(template));
-        if (template_ok && browse_template_path) {
-            char *browse_html = reader_template(&engine, json, theme, native_forms, zoom, true);
-            template_ok = *browse_html && write_file_bytes(browse_template_path, browse_html,
-                                                           strlen(browse_html));
-            free(browse_html);
-        }
+        if (template_ok && browse_template_path)
+            template_ok = write_browse_templates(&engine, json, theme, native_forms, zoom,
+                                                 browse_template_path, NULL, thumbnail_size);
         /* Height 0 means "as tall as the content". Measure here rather than
            inside the renderer so the caller is told what it actually got: the
            desktop shell sizes its scroll area from this. */
@@ -8155,7 +8392,7 @@ static int run_page(const DEngineRequest *request)
            shows, and a change to the template carries into it untold. */
         char *json = selected_json;
         selected_json = NULL;
-        char *template = reader_template(&engine, json, theme, native_forms, zoom, browse);
+        char *template = reader_template(&engine, json, theme, native_forms, zoom, browse, NULL, 0);
         char *markdown = *template ? reader_markdown(template, engine.source_url)
                                    : d_strdup("");
         if (!*markdown || !write_file_bytes(markdown_path, markdown, strlen(markdown))) {
@@ -8174,7 +8411,7 @@ static int run_page(const DEngineRequest *request)
 #ifdef DISTILL_READER
         char *json = selected_json;
         selected_json = NULL;
-        char *template = reader_template(&engine, json, theme, native_forms, zoom, browse);
+        char *template = reader_template(&engine, json, theme, native_forms, zoom, browse, NULL, 0);
         if (!*template || !write_cells(template, cell_columns, cell_rows, cells_path)) {
             note("unable to write cells %s\n", cells_path);
             result = 3;
@@ -8190,21 +8427,22 @@ static int run_page(const DEngineRequest *request)
 #ifdef DISTILL_READER
         char *json = selected_json;
         selected_json = NULL;
-        char *template = reader_template(&engine, json, theme, native_forms, zoom, browse);
+        char *template = reader_template(&engine, json, theme, native_forms, zoom, browse, NULL, 0);
         bool template_ok = *template && write_file_bytes(template_path, template, strlen(template));
         if (!template_ok) {
             note("unable to write reader template %s\n", template_path);
             result = 3;
         }
-        if (template_ok && browse_template_path) {
-            char *browse_html = reader_template(&engine, json, theme, native_forms, zoom, true);
-            bool browse_ok = *browse_html && write_file_bytes(browse_template_path, browse_html,
-                                                              strlen(browse_html));
+        if (template_ok && (browse_template_path || browse_thumbnail_template_path)) {
+            bool browse_ok = write_browse_templates(&engine, json, theme, native_forms, zoom,
+                                                    browse_template_path,
+                                                    browse_thumbnail_template_path,
+                                                    thumbnail_size);
             if (!browse_ok) {
-                note("unable to write browse template %s\n", browse_template_path);
+                note("unable to write browse template %s\n",
+                     browse_template_path ? browse_template_path : browse_thumbnail_template_path);
                 result = 3;
             }
-            free(browse_html);
         }
         free(template);
         free(json);
@@ -8236,7 +8474,8 @@ static int run_page(const DEngineRequest *request)
         free(initial_json); initial_json = NULL;
         free(serialized); serialized = NULL;
         persistent_session(&engine, initial_html, template_path, browse_template_path,
-                           theme, native_forms, zoom, browse, engine.challenge != NULL);
+                           browse_thumbnail_template_path, theme, native_forms, zoom, browse,
+                           thumbnail_size, engine.challenge != NULL);
     }
 #endif
     free(selected_json);

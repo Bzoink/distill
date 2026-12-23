@@ -122,6 +122,8 @@ typedef struct {
     DAppHistory history;
     char *theme;
     int zoom;
+    DViewMode default_view_mode;
+    DThumbnailSize thumbnail_size;
     char *engine;
     char *session_file;
     char *storage_file;
@@ -351,6 +353,10 @@ static void load_settings(char **start)
     tui.theme = d_strdup(valid_theme(theme) ? theme : "warm");
     int zoom = d_settings_get_int(settings, "browser", "zoom", 100);
     tui.zoom = zoom >= 50 && zoom <= 300 ? zoom : 100;
+    tui.default_view_mode = d_settings_view_mode(settings);
+    if (tui.default_view_mode == D_VIEW_BROWSE_THUMBNAILS)
+        tui.default_view_mode = D_VIEW_BROWSE; /* the cell layout has no inline images */
+    tui.thumbnail_size = d_settings_thumbnail_size(settings);
     const char *value = d_settings_get(settings, "browser", "start-page");
     if (!value || !*value || !strcmp(value, "welcome")) *start = welcome_page();
     else if (!strcmp(value, "blank")) *start = NULL;
@@ -598,6 +604,8 @@ static void dispose_history_page(DAppPage *page)
 {
     if (page->template_path) d_fs_remove(page->template_path);
     if (page->browse_template_path) d_fs_remove(page->browse_template_path);
+    if (page->browse_thumbnail_template_path)
+        d_fs_remove(page->browse_thumbnail_template_path);
 }
 
 static bool show_history_page(const DAppPage *page)
@@ -616,8 +624,8 @@ static void toggle_mode(void)
     int scroll = tui.page.scroll;
     bool had_focus = tui.page.focus >= 0 && (size_t)tui.page.focus < tui.page.focus_count;
     Focus kept = had_focus ? tui.page.focusables[tui.page.focus] : (Focus){0};
-    bool next = !page->browse;
-    if (!d_app_history_set_browse(&tui.history, next)) return;
+    DViewMode next = page->view_mode == D_VIEW_READER ? D_VIEW_BROWSE : D_VIEW_READER;
+    if (!d_app_history_set_view_mode(&tui.history, next)) return;
     page = d_app_history_current(&tui.history);
     if (show_history_page(page)) {
         if (had_focus)
@@ -629,7 +637,7 @@ static void toggle_mode(void)
                 }
         tui.page.scroll = scroll;
         clamp_scroll();
-        set_status(next ? "Browse mode" : "Reader mode");
+        set_status(next == D_VIEW_BROWSE ? "Browse mode" : "Reader mode");
     } else {
         set_status("The reader page could not be read");
     }
@@ -811,12 +819,15 @@ static void nav_service(void)
         char *browse_template_path = d_nav_take_browse_template(&tui.nav);
         const DAppPage *previous = d_app_history_current(&tui.history);
         bool replace = tui.nav.kind == D_NAV_RELOAD && previous;
-        bool browse = replace && previous->browse;
+        DViewMode view_mode = replace && previous ? previous->view_mode : tui.default_view_mode;
+        if (view_mode == D_VIEW_BROWSE_THUMBNAILS) view_mode = D_VIEW_BROWSE;
         bool ok = replace
             ? d_app_history_replace_current(&tui.history, url, template_path, browse_template_path,
-                                            tui.theme, tui.zoom, browse, dispose_history_page)
+                                            NULL, tui.theme, tui.zoom, view_mode,
+                                            tui.thumbnail_size, dispose_history_page)
             : d_app_history_push(&tui.history, url, template_path, browse_template_path,
-                                 tui.theme, tui.zoom, false, dispose_history_page);
+                                 NULL, tui.theme, tui.zoom, view_mode,
+                                 tui.thumbnail_size, dispose_history_page);
         bool shown = ok && show_history_page(d_app_history_current(&tui.history));
         if (shown) {
             restore_after_action();

@@ -202,6 +202,8 @@ typedef struct {
     char *auth_password;
     char *theme;
     int zoom;
+    DViewMode view_mode;
+    DThumbnailSize thumbnail_size;
     int width;
     LoadProgress *progress;
     guint serial;
@@ -215,8 +217,11 @@ typedef struct {
     char *url;
     char *template_path;
     char *browse_template_path;
+    char *browse_thumbnail_template_path;
     char *theme;
     int zoom;
+    DViewMode view_mode;
+    DThumbnailSize thumbnail_size;
     char *error;
     char *navigate_url;
     bool navigate_replace;
@@ -244,6 +249,9 @@ struct App {
     GtkWidget *settings_button;
     GtkWidget *theme_items[3];
     GtkWidget *zoom_items[ZOOM_LEVEL_COUNT];
+    GtkWidget *view_mode_items[3];
+    GtkWidget *thumbnail_size_items[3];
+    GtkWidget *thumbnail_size_item;
     GtkCssProvider *form_css_provider;
     GtkWidget *status;
     GtkWidget *spinner;
@@ -321,6 +329,10 @@ struct App {
     bool loading;
     bool updating_theme;
     bool updating_zoom;
+    bool updating_view_mode;
+    bool updating_thumbnail_size;
+    bool pending_view_mode_set;
+    DViewMode pending_view_mode;
     DShellNav *session;
     guint session_source;
     bool restore_action_view;
@@ -346,6 +358,8 @@ static void page_dispose(DAppPage *page)
     if (page->template_path && *page->template_path) unlink(page->template_path);
     if (page->browse_template_path && *page->browse_template_path)
         unlink(page->browse_template_path);
+    if (page->browse_thumbnail_template_path && *page->browse_thumbnail_template_path)
+        unlink(page->browse_thumbnail_template_path);
 }
 
 static void set_status(App *app, const char *message)
@@ -501,6 +515,58 @@ static void select_zoom(App *app, int zoom)
     app->updating_zoom = true;
     gtk_check_menu_item_set_active(GTK_CHECK_MENU_ITEM(app->zoom_items[index]), TRUE);
     app->updating_zoom = false;
+}
+
+static DViewMode active_view_mode(const App *app)
+{
+    if (!app) return D_VIEW_READER;
+    for (int i = 0; i < 3; ++i)
+        if (app->view_mode_items[i] &&
+            gtk_check_menu_item_get_active(GTK_CHECK_MENU_ITEM(app->view_mode_items[i])))
+            return (DViewMode)GPOINTER_TO_INT(g_object_get_data(
+                G_OBJECT(app->view_mode_items[i]), "distill-view-mode"));
+    return D_VIEW_READER;
+}
+
+static void select_view_mode(App *app, DViewMode mode)
+{
+    if (!app) return;
+    app->updating_view_mode = true;
+    for (int i = 0; i < 3; ++i) {
+        if (!app->view_mode_items[i]) continue;
+        int item_mode = GPOINTER_TO_INT(g_object_get_data(
+            G_OBJECT(app->view_mode_items[i]), "distill-view-mode"));
+        if (item_mode == (int)mode)
+            gtk_check_menu_item_set_active(GTK_CHECK_MENU_ITEM(app->view_mode_items[i]), TRUE);
+    }
+    app->updating_view_mode = false;
+    if (app->thumbnail_size_item)
+        gtk_widget_set_sensitive(app->thumbnail_size_item, mode == D_VIEW_BROWSE_THUMBNAILS);
+}
+
+static DThumbnailSize active_thumbnail_size(const App *app)
+{
+    if (!app) return D_THUMBNAIL_MEDIUM;
+    for (int i = 0; i < 3; ++i)
+        if (app->thumbnail_size_items[i] &&
+            gtk_check_menu_item_get_active(GTK_CHECK_MENU_ITEM(app->thumbnail_size_items[i])))
+            return (DThumbnailSize)GPOINTER_TO_INT(g_object_get_data(
+                G_OBJECT(app->thumbnail_size_items[i]), "distill-thumbnail-size"));
+    return D_THUMBNAIL_MEDIUM;
+}
+
+static void select_thumbnail_size(App *app, DThumbnailSize size)
+{
+    if (!app) return;
+    app->updating_thumbnail_size = true;
+    for (int i = 0; i < 3; ++i) {
+        if (!app->thumbnail_size_items[i]) continue;
+        int item_size = GPOINTER_TO_INT(g_object_get_data(
+            G_OBJECT(app->thumbnail_size_items[i]), "distill-thumbnail-size"));
+        if (item_size == (int)size)
+            gtk_check_menu_item_set_active(GTK_CHECK_MENU_ITEM(app->thumbnail_size_items[i]), TRUE);
+    }
+    app->updating_thumbnail_size = false;
 }
 
 /* The width to draw at now: what the window offers, held inside the span. */
@@ -692,6 +758,42 @@ static int load_saved_zoom(void)
     if (!valid_zoom(zoom)) zoom = ZOOM_DEFAULT;
     g_key_file_free(settings);
     return zoom;
+}
+
+static DViewMode load_saved_view_mode(void)
+{
+    GKeyFile *settings = load_browser_settings();
+    char *value = g_key_file_get_string(settings, "browser", "view-mode", NULL);
+    DViewMode mode = d_view_mode_parse(value, D_VIEW_READER);
+    g_free(value);
+    g_key_file_free(settings);
+    return mode;
+}
+
+static DThumbnailSize load_saved_thumbnail_size(void)
+{
+    GKeyFile *settings = load_browser_settings();
+    char *value = g_key_file_get_string(settings, "browser", "thumbnail-size", NULL);
+    DThumbnailSize size = d_thumbnail_size_parse(value, D_THUMBNAIL_MEDIUM);
+    g_free(value);
+    g_key_file_free(settings);
+    return size;
+}
+
+static void save_view_mode(DViewMode mode)
+{
+    GKeyFile *settings = load_browser_settings();
+    g_key_file_set_string(settings, "browser", "view-mode", d_view_mode_name(mode));
+    save_browser_settings(settings);
+    g_key_file_free(settings);
+}
+
+static void save_thumbnail_size(DThumbnailSize size)
+{
+    GKeyFile *settings = load_browser_settings();
+    g_key_file_set_string(settings, "browser", "thumbnail-size", d_thumbnail_size_name(size));
+    save_browser_settings(settings);
+    g_key_file_free(settings);
 }
 
 static bool load_private_session_setting(void)
@@ -922,9 +1024,11 @@ static void free_load_result(LoadResult *result)
     if (!result) return;
     if (result->template_path) unlink(result->template_path);
     if (result->browse_template_path) unlink(result->browse_template_path);
+    if (result->browse_thumbnail_template_path) unlink(result->browse_thumbnail_template_path);
     g_free(result->url);
     g_free(result->template_path);
     g_free(result->browse_template_path);
+    g_free(result->browse_thumbnail_template_path);
     g_free(result->theme);
     g_free(result->error);
     g_free(result->navigate_url);
@@ -1097,6 +1201,8 @@ static void load_worker(GTask *task, gpointer source_object, gpointer task_data,
     result->url = g_strdup(request->url);
     result->theme = g_strdup(request->theme);
     result->zoom = request->zoom;
+    result->view_mode = request->view_mode;
+    result->thumbnail_size = request->thumbnail_size;
     result->serial = request->serial;
     result->replace_current = request->replace_current;
     char *engine = engine_path();
@@ -1105,6 +1211,8 @@ static void load_worker(GTask *task, gpointer source_object, gpointer task_data,
         .engine = engine ? engine : "distill",
         .theme = request->theme,
         .zoom = request->zoom,
+        .thumbnail_size = request->view_mode == D_VIEW_BROWSE_THUMBNAILS
+                              ? d_thumbnail_size_name(request->thumbnail_size) : NULL,
         .session_file = session_file_path(),
         .storage_file = storage_file_path(),
         .request_content_type = request->content_type && *request->content_type
@@ -1187,6 +1295,8 @@ static void load_worker(GTask *task, gpointer source_object, gpointer task_data,
             }
             result->template_path = d_nav_take_template(nav);
             result->browse_template_path = d_nav_take_browse_template(nav);
+            result->browse_thumbnail_template_path =
+                d_nav_take_browse_thumbnail_template(nav);
             if (outcome == D_NAV_CHALLENGE) {
                 d_nav_cancel(nav);
                 g_free(nav);
@@ -3110,6 +3220,10 @@ static void collect_page_media(App *app)
         if (strncmp(href, MEDIA_SCHEME, strlen(MEDIA_SCHEME)) != 0) continue;
         const char *url = href + strlen(MEDIA_SCHEME);
         if (*url) {
+            bool seen = false;
+            for (guint k = 0; app->page_media && k < app->page_media->len; ++k)
+                if (strcmp(g_ptr_array_index(app->page_media, k), url) == 0) { seen = true; break; }
+            if (seen) continue;
             g_ptr_array_add(app->page_media, g_strdup(url));
             g_ptr_array_add(app->page_media_descriptions, g_strdup(app->link_boxes[i].title));
         }
@@ -3130,6 +3244,8 @@ static void load_surface(App *app, const DAppPage *page)
     gtk_entry_set_text(GTK_ENTRY(app->url_entry), page->url);
     select_theme_id(app, page->theme);
     select_zoom(app, page->zoom);
+    select_view_mode(app, page->view_mode);
+    select_thumbnail_size(app, page->thumbnail_size);
     gtk_widget_set_sensitive(app->back_button, d_app_history_can_back(&app->history));
     gtk_widget_set_sensitive(app->forward_button, d_app_history_can_forward(&app->history));
 }
@@ -3350,18 +3466,27 @@ static void load_done(GObject *source_object, GAsyncResult *result, gpointer opa
     }
     bool history_ok;
     const DAppPage *previous = d_app_history_current(&app->history);
-    bool browse = loaded->replace_current && previous && previous->browse;
+    DViewMode view_mode = loaded->view_mode;
+    if (view_mode == D_VIEW_BROWSE_THUMBNAILS &&
+        (!loaded->browse_thumbnail_template_path || !*loaded->browse_thumbnail_template_path))
+        view_mode = loaded->browse_template_path && *loaded->browse_template_path
+                        ? D_VIEW_BROWSE : D_VIEW_READER;
     if (loaded->replace_current && previous) {
         history_ok = d_app_history_replace_current(&app->history, loaded->url,
                                                     loaded->template_path,
                                                     loaded->browse_template_path,
-                                                    loaded->theme, loaded->zoom, browse,
+                                                    loaded->browse_thumbnail_template_path,
+                                                    loaded->theme, loaded->zoom,
+                                                    view_mode, loaded->thumbnail_size,
                                                     page_dispose);
     } else {
         history_ok = d_app_history_push(&app->history, loaded->url,
                                         loaded->template_path,
                                         loaded->browse_template_path,
-                                        loaded->theme, loaded->zoom, false, page_dispose);
+                                        loaded->browse_thumbnail_template_path,
+                                        loaded->theme, loaded->zoom,
+                                        view_mode, loaded->thumbnail_size,
+                                        page_dispose);
     }
     if (!history_ok) {
         free_load_result(loaded);
@@ -3374,6 +3499,8 @@ static void load_done(GObject *source_object, GAsyncResult *result, gpointer opa
     loaded->template_path = NULL;
     g_free(loaded->browse_template_path);
     loaded->browse_template_path = NULL;
+    g_free(loaded->browse_thumbnail_template_path);
+    loaded->browse_thumbnail_template_path = NULL;
     const DAppPage *page = d_app_history_current(&app->history);
     load_surface(app, page);
     gtk_window_set_title(GTK_WINDOW(app->window), page && page->url ? page->url : "Distill");
@@ -3428,6 +3555,16 @@ static void app_begin_load_body(App *app, const char *uri, const char *method,
     request->auth_password = g_strdup(auth_password ? auth_password : "");
     request->theme = g_strdup(active_theme_id(app));
     request->zoom = active_zoom(app);
+    const DAppPage *previous_page = d_app_history_current(&app->history);
+    if (app->pending_view_mode_set) {
+        request->view_mode = app->pending_view_mode;
+        app->pending_view_mode_set = false;
+    } else if (replace_current && previous_page) {
+        request->view_mode = previous_page->view_mode;
+    } else {
+        request->view_mode = active_view_mode(app);
+    }
+    request->thumbnail_size = active_thumbnail_size(app);
     request->width = reader_page_width(app);
     request->progress = load_progress_new();
     load_progress_unref(app->progress);
@@ -3574,25 +3711,80 @@ static void show_history_page(App *app)
     set_status(app, "Ready");
 }
 
-static void toggle_browse_mode(App *app)
+static const char *view_mode_status(DViewMode mode)
+{
+    if (mode == D_VIEW_BROWSE) return "Browse mode";
+    if (mode == D_VIEW_BROWSE_THUMBNAILS) return "Browse with thumbnail";
+    return "Reader mode";
+}
+
+static void set_view_mode(App *app, DViewMode next, bool persist)
 {
     if (!app || app->loading || app->viewer_active) return;
     const DAppPage *page = d_app_history_current(&app->history);
-    if (!page) return;
-    if (!page->browse_template_path || !*page->browse_template_path) {
+    if (next == D_VIEW_BROWSE && page &&
+        (!page->browse_template_path || !*page->browse_template_path)) {
         set_status(app, "This page has no Browse view");
+        select_view_mode(app, page->view_mode);
+        return;
+    }
+    if (persist) save_view_mode(next);
+    select_view_mode(app, next);
+    if (!page) {
+        set_status(app, view_mode_status(next));
+        return;
+    }
+    if (next == D_VIEW_BROWSE_THUMBNAILS &&
+        ((!page->browse_thumbnail_template_path || !*page->browse_thumbnail_template_path) ||
+         page->thumbnail_size != active_thumbnail_size(app))) {
+        app->pending_view_mode = next;
+        app->pending_view_mode_set = true;
+        app_begin_load(app, page->url, NULL, NULL, NULL, true, false);
+        return;
+    }
+    if (page->view_mode == next) {
+        set_status(app, view_mode_status(next));
         return;
     }
     double scroll = app->vertical_adjustment
                         ? gtk_adjustment_get_value(app->vertical_adjustment) : 0;
-    bool next = !page->browse;
-    if (!d_app_history_set_browse(&app->history, next)) return;
+    if (!d_app_history_set_view_mode(&app->history, next)) return;
     page = d_app_history_current(&app->history);
     load_surface(app, page);
     app->reader_scroll_y = scroll;
     schedule_reader_scroll_restore(app);
     gtk_window_set_title(GTK_WINDOW(app->window), page->url);
-    set_status(app, next ? "Browse mode" : "Reader mode");
+    set_status(app, view_mode_status(next));
+}
+
+static void toggle_browse_mode(App *app)
+{
+    DViewMode current = active_view_mode(app);
+    DViewMode next = current == D_VIEW_READER ? D_VIEW_BROWSE
+                     : current == D_VIEW_BROWSE ? D_VIEW_BROWSE_THUMBNAILS
+                                                : D_VIEW_READER;
+    set_view_mode(app, next, true);
+}
+
+static void apply_thumbnail_size(App *app, DThumbnailSize size, bool persist)
+{
+    if (!app) return;
+    if (persist) save_thumbnail_size(size);
+    select_thumbnail_size(app, size);
+    const DAppPage *page = d_app_history_current(&app->history);
+    char *message = g_strdup_printf("Thumbnail size: %s", d_thumbnail_size_label(size));
+    if (!page) {
+        set_status(app, message);
+        g_free(message);
+        return;
+    }
+    if (page->view_mode == D_VIEW_BROWSE_THUMBNAILS && page->thumbnail_size != size) {
+        g_free(message);
+        app_begin_load(app, page->url, NULL, NULL, NULL, true, false);
+        return;
+    }
+    set_status(app, message);
+    g_free(message);
 }
 
 static void back_clicked(GtkWidget *widget, gpointer opaque)
@@ -3702,18 +3894,40 @@ static void export_markdown_clicked(GtkWidget *widget, gpointer opaque)
     export_page(opaque, true);
 }
 
-static void mode_clicked(GtkWidget *widget, gpointer opaque)
-{
-    (void)widget;
-    toggle_browse_mode(opaque);
-}
-
 static void external_clicked(GtkWidget *widget, gpointer opaque)
 {
     (void)widget;
     App *app = opaque;
     const DAppPage *page = d_app_history_current(&app->history);
     if (page) open_external(app, page->url);
+}
+
+static void view_mode_changed(GtkCheckMenuItem *item, gpointer opaque)
+{
+    if (!gtk_check_menu_item_get_active(item)) return;
+    App *app = opaque;
+    if (app->updating_view_mode) return;
+    int mode = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(item), "distill-view-mode"));
+    if (app->loading || app->viewer_active) {
+        const DAppPage *page = d_app_history_current(&app->history);
+        select_view_mode(app, page ? page->view_mode : active_view_mode(app));
+        return;
+    }
+    set_view_mode(app, (DViewMode)mode, true);
+}
+
+static void thumbnail_size_changed(GtkCheckMenuItem *item, gpointer opaque)
+{
+    if (!gtk_check_menu_item_get_active(item)) return;
+    App *app = opaque;
+    if (app->updating_thumbnail_size) return;
+    int size = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(item), "distill-thumbnail-size"));
+    if (app->loading) {
+        const DAppPage *page = d_app_history_current(&app->history);
+        select_thumbnail_size(app, page ? page->thumbnail_size : active_thumbnail_size(app));
+        return;
+    }
+    apply_thumbnail_size(app, (DThumbnailSize)size, true);
 }
 
 static void theme_changed(GtkCheckMenuItem *item, gpointer opaque)
@@ -3899,10 +4113,6 @@ static GtkWidget *make_settings_button(App *app)
     g_signal_connect(external, "activate", G_CALLBACK(external_clicked), app);
     gtk_menu_shell_append(GTK_MENU_SHELL(menu), external);
 
-    GtkWidget *mode_item = gtk_menu_item_new_with_label("Reader / Browse");
-    g_signal_connect(mode_item, "activate", G_CALLBACK(mode_clicked), app);
-    gtk_menu_shell_append(GTK_MENU_SHELL(menu), mode_item);
-
     DSearchProviders search_providers = d_search_providers_load();
     const DSearchProvider *selected_search = d_search_selected(&search_providers);
     GtkWidget *search_item = gtk_menu_item_new_with_label("Search engine");
@@ -3951,6 +4161,46 @@ static GtkWidget *make_settings_button(App *app)
     gtk_check_menu_item_set_active(GTK_CHECK_MENU_ITEM(app->theme_items[0]), TRUE);
     gtk_menu_item_set_submenu(GTK_MENU_ITEM(theme_item), theme_menu);
     gtk_menu_shell_append(GTK_MENU_SHELL(menu), theme_item);
+
+    GtkWidget *view_item = gtk_menu_item_new_with_label("View mode");
+    GtkWidget *view_menu = gtk_menu_new();
+    GSList *view_group = NULL;
+    for (int mode = D_VIEW_READER; mode <= D_VIEW_BROWSE_THUMBNAILS; ++mode) {
+        GtkWidget *item = gtk_radio_menu_item_new_with_label(
+            view_group, d_view_mode_label((DViewMode)mode));
+        view_group = gtk_radio_menu_item_get_group(GTK_RADIO_MENU_ITEM(item));
+        g_object_set_data(G_OBJECT(item), "distill-view-mode", GINT_TO_POINTER(mode));
+        app->view_mode_items[mode] = item;
+        g_signal_connect(item, "toggled", G_CALLBACK(view_mode_changed), app);
+        gtk_menu_shell_append(GTK_MENU_SHELL(view_menu), item);
+    }
+    app->updating_view_mode = true;
+    gtk_check_menu_item_set_active(GTK_CHECK_MENU_ITEM(app->view_mode_items[D_VIEW_READER]),
+                                   TRUE);
+    app->updating_view_mode = false;
+    gtk_menu_item_set_submenu(GTK_MENU_ITEM(view_item), view_menu);
+    gtk_menu_shell_append(GTK_MENU_SHELL(menu), view_item);
+
+    GtkWidget *thumb_item = gtk_menu_item_new_with_label("Thumbnail size");
+    GtkWidget *thumb_menu = gtk_menu_new();
+    GSList *thumb_group = NULL;
+    for (int size = D_THUMBNAIL_SMALL; size <= D_THUMBNAIL_LARGE; ++size) {
+        GtkWidget *item = gtk_radio_menu_item_new_with_label(
+            thumb_group, d_thumbnail_size_label((DThumbnailSize)size));
+        thumb_group = gtk_radio_menu_item_get_group(GTK_RADIO_MENU_ITEM(item));
+        g_object_set_data(G_OBJECT(item), "distill-thumbnail-size", GINT_TO_POINTER(size));
+        app->thumbnail_size_items[size] = item;
+        g_signal_connect(item, "toggled", G_CALLBACK(thumbnail_size_changed), app);
+        gtk_menu_shell_append(GTK_MENU_SHELL(thumb_menu), item);
+    }
+    app->updating_thumbnail_size = true;
+    gtk_check_menu_item_set_active(GTK_CHECK_MENU_ITEM(app->thumbnail_size_items[D_THUMBNAIL_MEDIUM]),
+                                   TRUE);
+    app->updating_thumbnail_size = false;
+    app->thumbnail_size_item = thumb_item;
+    gtk_widget_set_sensitive(thumb_item, FALSE);
+    gtk_menu_item_set_submenu(GTK_MENU_ITEM(thumb_item), thumb_menu);
+    gtk_menu_shell_append(GTK_MENU_SHELL(menu), thumb_item);
 
     GtkWidget *zoom_item = gtk_menu_item_new_with_label("Zoom");
     GtkWidget *zoom_menu = gtk_menu_new();
@@ -4088,6 +4338,8 @@ static void app_activate(GtkApplication *application, gpointer opaque)
     refresh_profile_paths();
     char *saved_theme = load_saved_theme();
     int saved_zoom = load_saved_zoom();
+    DViewMode saved_view_mode = load_saved_view_mode();
+    DThumbnailSize saved_thumbnail_size = load_saved_thumbnail_size();
     App *app = g_new0(App, 1);
     app->application = G_APPLICATION(application);
     app->references = 1;
@@ -4153,6 +4405,8 @@ static void app_activate(GtkApplication *application, gpointer opaque)
     select_zoom(app, saved_zoom);
     update_form_style(app, saved_theme, saved_zoom);
     select_theme_id(app, saved_theme);
+    select_view_mode(app, saved_view_mode);
+    select_thumbnail_size(app, saved_thumbnail_size);
     g_free(saved_theme);
 
     GtkWidget *scrolled = gtk_scrolled_window_new(NULL, NULL);
@@ -4883,8 +5137,10 @@ static int run_state_self_test(void)
 {
     DAppHistory history;
     d_app_history_init(&history);
-    bool ok = d_app_history_push(&history, "one", "one", "one-browse", "warm", 100, false, NULL) &&
-              d_app_history_push(&history, "two", "two", "two-browse", "night", 125, true, NULL) &&
+    bool ok = d_app_history_push(&history, "one", "one", "one-browse", "one-thumb",
+                                 "warm", 100, D_VIEW_READER, D_THUMBNAIL_MEDIUM, NULL) &&
+              d_app_history_push(&history, "two", "two", "two-browse", "two-thumb",
+                                 "night", 125, D_VIEW_BROWSE_THUMBNAILS, D_THUMBNAIL_LARGE, NULL) &&
               d_app_history_back(&history) &&
               d_app_history_current(&history) &&
               strcmp(d_app_history_current(&history)->url, "one") == 0 &&

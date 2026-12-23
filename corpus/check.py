@@ -487,6 +487,33 @@ def dump_template(engine, url, cap_ms, timeout_s, browse=False):
             pass
 
 
+def dump_browse_thumbnail_template(engine, url, cap_ms, timeout_s, size="medium"):
+    """The Browse-with-thumbnail page the engine writes beside the other views."""
+    with tempfile.NamedTemporaryFile(suffix=".html", delete=False) as fh:
+        reader_path = fh.name
+    with tempfile.NamedTemporaryFile(suffix=".html", delete=False) as fh:
+        thumb_path = fh.name
+    cmd = [engine, "--url", url, "--template", reader_path,
+           "--browse-thumbnail-template", thumb_path, "--thumbnail-size", size,
+           "--script-cap-ms", str(cap_ms)]
+    try:
+        r = run_engine(cmd, timeout_s)
+        if r.returncode != 0:
+            return None, f"browse thumbnail template exit {r.returncode}: {r.stderr.strip()[:200]}"
+        with open(thumb_path, encoding="utf-8") as fh:
+            return fh.read(), None
+    except subprocess.TimeoutExpired:
+        return None, f"browse thumbnail template timed out after {timeout_s}s"
+    except OSError as exc:
+        return None, f"browse thumbnail template unavailable: {exc}"
+    finally:
+        for path in (reader_path, thumb_path):
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+
+
 def dump_arm_b(engine, url, cap_ms, timeout_s):
     """Post-JS DOM from the JS-side-DOM comparison arm."""
     cmd = [engine, "--url", url, "--dump-dom", "--script-cap-ms", str(cap_ms)]
@@ -1231,7 +1258,8 @@ def check_substrings(a, text, label):
 
 
 def check_page(page, html=None, baseline=False, extraction=None, template=None,
-               browse_template=None, markdown=None, browse_markdown=None,
+               browse_template=None, browse_thumbnail_template=None,
+               markdown=None, browse_markdown=None,
                cells=None, browse_cells=None):
     """(results, n_failed) for DOM, extraction or reader-template assertions."""
     results, failed = [], 0
@@ -1257,8 +1285,10 @@ def check_page(page, html=None, baseline=False, extraction=None, template=None,
             results.extend(more)
             failed += bad
             continue
-        if stage in ("template", "browse-template"):
-            source = template if stage == "template" else browse_template
+        if stage in ("template", "browse-template", "browse-thumbnail-template"):
+            source = (template if stage == "template"
+                      else browse_thumbnail_template if stage == "browse-thumbnail-template"
+                      else browse_template)
             if source is None:
                 results.append(("pending", f"{stage}-stage, use --extract", ""))
                 continue
@@ -1521,6 +1551,7 @@ def main():
             t0 = time.time()
             template = None
             browse_template = None
+            browse_thumbnail_template = None
             markdown = None
             browse_markdown = None
             cells = None
@@ -1569,6 +1600,17 @@ def main():
                         engine, url, manifest.get("settle_cap_ms", 5000), args.timeout, browse=True)
                     if template_error and not err:
                         err = template_error
+                thumb_sizes = sorted({a.get("size", "medium") for a in page["assertions"]
+                                      if a.get("stage") == "browse-thumbnail-template"})
+                if thumb_sizes:
+                    browse_thumbnail_template = {}
+                    for size in thumb_sizes:
+                        browse_thumbnail_template[size], template_error = \
+                            dump_browse_thumbnail_template(
+                                engine, url, manifest.get("settle_cap_ms", 5000),
+                                args.timeout, size=size)
+                        if template_error and not err:
+                            err = template_error
                 if any(a.get("stage") == "markdown" for a in page["assertions"]):
                     markdown, markdown_error = dump_markdown(
                         engine, url, manifest.get("settle_cap_ms", 5000), args.timeout)
@@ -1652,6 +1694,13 @@ def main():
             results, failed = check_page(page, html, baseline=args.baseline,
                                          extraction=extraction, template=template,
                                          browse_template=browse_template,
+                                         browse_thumbnail_template=(
+                                             browse_thumbnail_template.get(
+                                                 next((a.get("size", "medium")
+                                                       for a in page["assertions"]
+                                                       if a.get("stage") == "browse-thumbnail-template"),
+                                                      "medium"))
+                                             if browse_thumbnail_template else None),
                                          markdown=markdown, browse_markdown=browse_markdown,
                                          cells=cells, browse_cells=browse_cells)
             if cells:

@@ -184,6 +184,23 @@ static void test_profile_controls(void)
     assert(!d_settings_private_session(settings));
     d_settings_set(settings, "browser", "private-session", "yes");
     assert(d_settings_private_session(settings));
+    assert(d_settings_view_mode(settings) == D_VIEW_READER);
+    assert(d_settings_thumbnail_size(settings) == D_THUMBNAIL_MEDIUM);
+    d_settings_set_view_mode(settings, D_VIEW_BROWSE_THUMBNAILS);
+    d_settings_set_thumbnail_size(settings, D_THUMBNAIL_LARGE);
+    assert(d_settings_view_mode(settings) == D_VIEW_BROWSE_THUMBNAILS);
+    assert(d_settings_thumbnail_size(settings) == D_THUMBNAIL_LARGE);
+    d_settings_set(settings, "browser", "view-mode", "browse");
+    d_settings_set(settings, "browser", "thumbnail-size", "small");
+    assert(d_settings_view_mode(settings) == D_VIEW_BROWSE);
+    assert(d_settings_thumbnail_size(settings) == D_THUMBNAIL_SMALL);
+    d_settings_set(settings, "browser", "view-mode", "nonsense");
+    d_settings_set(settings, "browser", "thumbnail-size", "nonsense");
+    assert(d_settings_view_mode(settings) == D_VIEW_READER);
+    assert(d_settings_thumbnail_size(settings) == D_THUMBNAIL_MEDIUM);
+    assert(!strcmp(d_view_mode_name(D_VIEW_BROWSE_THUMBNAILS), "browse-thumbnails"));
+    assert(!strcmp(d_view_mode_label(D_VIEW_BROWSE), "Browse"));
+    assert(!strcmp(d_thumbnail_size_name(D_THUMBNAIL_LARGE), "large"));
     d_settings_free(settings);
     free(path);
     if (previous) { setenv("XDG_CONFIG_HOME", previous, 1); free(previous); }

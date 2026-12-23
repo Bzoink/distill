@@ -15,9 +15,11 @@ int main(void)
     d_app_history_init(&history);
     assert(!d_app_history_can_back(&history));
     assert(d_app_history_push(&history, "https://one.test", "one.html", "one-browse.html",
-                              "warm", 100, false, dispose));
+                              "one-thumb.html", "warm", 100, D_VIEW_READER,
+                              D_THUMBNAIL_SMALL, dispose));
     assert(d_app_history_push(&history, "https://two.test", "two.html", "two-browse.html",
-                              "night", 150, true, dispose));
+                              "two-thumb.html", "night", 150, D_VIEW_BROWSE_THUMBNAILS,
+                              D_THUMBNAIL_LARGE, dispose));
     assert(d_app_history_can_back(&history));
     assert(!d_app_history_can_forward(&history));
     assert(d_app_history_back(&history));
@@ -27,19 +29,27 @@ int main(void)
     /* The zoom a page was laid out at travels with it, so going back does not
        claim the old template was rendered at the current size. */
     assert(d_app_history_current(&history)->zoom == 150);
-    assert(d_app_history_current(&history)->browse);
+    assert(d_app_history_current(&history)->view_mode == D_VIEW_BROWSE_THUMBNAILS);
+    assert(d_app_history_current(&history)->thumbnail_size == D_THUMBNAIL_LARGE);
+    assert(strcmp(d_app_page_template_path(d_app_history_current(&history)),
+                  "two-thumb.html") == 0);
+    assert(d_app_history_set_view_mode(&history, D_VIEW_BROWSE));
     assert(strcmp(d_app_page_template_path(d_app_history_current(&history)),
                   "two-browse.html") == 0);
-    assert(d_app_history_set_browse(&history, false));
+    assert(d_app_history_set_view_mode(&history, D_VIEW_READER));
     assert(strcmp(d_app_page_template_path(d_app_history_current(&history)),
                   "two.html") == 0);
     assert(d_app_history_back(&history));
     assert(d_app_history_push(&history, "https://three.test", "three.html", "three-browse.html",
-                              "paper", 100, false, dispose));
+                              "three-thumb.html", "paper", 100, D_VIEW_READER,
+                              D_THUMBNAIL_MEDIUM, dispose));
     assert(!d_app_history_can_forward(&history));
     assert(strcmp(d_app_history_current(&history)->url, "https://three.test") == 0);
     assert(d_app_history_replace_current(&history, "https://four.test", "four.html", "four-browse.html",
-                                         "warm", 125, false, dispose));
+                                         "four-thumb.html", "warm", 125, D_VIEW_BROWSE,
+                                         D_THUMBNAIL_MEDIUM, dispose));
+    assert(strcmp(d_app_page_template_path(d_app_history_current(&history)),
+                  "four-browse.html") == 0);
     assert(strcmp(d_app_history_current(&history)->url, "https://four.test") == 0);
     assert(d_app_history_current(&history)->zoom == 125);
     d_app_history_clear(&history, dispose);

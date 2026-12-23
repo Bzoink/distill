@@ -11,21 +11,27 @@ static void page_free(DAppPage *page, DAppPageDisposer disposer)
     free(page->url);
     free(page->template_path);
     free(page->browse_template_path);
+    free(page->browse_thumbnail_template_path);
     free(page->theme);
     *page = (DAppPage){0};
 }
 
 static DAppPage page_copy(const char *url, const char *template_path,
                           const char *browse_template_path,
-                          const char *theme, int zoom, bool browse)
+                          const char *browse_thumbnail_template_path,
+                          const char *theme, int zoom, DViewMode view_mode,
+                          DThumbnailSize thumbnail_size)
 {
     return (DAppPage){
         .url = d_strdup(url),
         .template_path = d_strdup(template_path),
         .browse_template_path = d_strdup(browse_template_path ? browse_template_path : ""),
+        .browse_thumbnail_template_path =
+            d_strdup(browse_thumbnail_template_path ? browse_thumbnail_template_path : ""),
         .theme = d_strdup(theme ? theme : "warm"),
         .zoom = zoom > 0 ? zoom : 100,
-        .browse = browse
+        .view_mode = view_mode,
+        .thumbnail_size = thumbnail_size
     };
 }
 
@@ -54,15 +60,18 @@ static void discard_forward(DAppHistory *history, DAppPageDisposer disposer)
 bool d_app_history_push(DAppHistory *history, const char *url,
                         const char *template_path,
                         const char *browse_template_path,
-                        const char *theme, int zoom, bool browse,
+                        const char *browse_thumbnail_template_path,
+                        const char *theme, int zoom, DViewMode view_mode,
+                        DThumbnailSize thumbnail_size,
                         DAppPageDisposer disposer)
 {
     if (!history || !url || !*url) return false;
     if (history->current != SIZE_MAX) discard_forward(history, disposer);
     d_vec_reserve((void **)&history->entries, &history->capacity,
                   history->length, sizeof(*history->entries), history->length + 1);
-    history->entries[history->length] = page_copy(url, template_path, browse_template_path,
-                                                  theme, zoom, browse);
+    history->entries[history->length] =
+        page_copy(url, template_path, browse_template_path, browse_thumbnail_template_path,
+                  theme, zoom, view_mode, thumbnail_size);
     history->current = history->length++;
     return true;
 }
@@ -70,22 +79,25 @@ bool d_app_history_push(DAppHistory *history, const char *url,
 bool d_app_history_replace_current(DAppHistory *history, const char *url,
                                    const char *template_path,
                                    const char *browse_template_path,
-                                   const char *theme, int zoom, bool browse,
+                                   const char *browse_thumbnail_template_path,
+                                   const char *theme, int zoom, DViewMode view_mode,
+                                   DThumbnailSize thumbnail_size,
                                    DAppPageDisposer disposer)
 {
     if (!history || history->current == SIZE_MAX || history->current >= history->length)
         return false;
     page_free(&history->entries[history->current], disposer);
-    history->entries[history->current] = page_copy(url, template_path, browse_template_path,
-                                                   theme, zoom, browse);
+    history->entries[history->current] =
+        page_copy(url, template_path, browse_template_path, browse_thumbnail_template_path,
+                  theme, zoom, view_mode, thumbnail_size);
     return true;
 }
 
-bool d_app_history_set_browse(DAppHistory *history, bool browse)
+bool d_app_history_set_view_mode(DAppHistory *history, DViewMode view_mode)
 {
     if (!history || history->current == SIZE_MAX || history->current >= history->length)
         return false;
-    history->entries[history->current].browse = browse;
+    history->entries[history->current].view_mode = view_mode;
     return true;
 }
 
@@ -123,7 +135,11 @@ const DAppPage *d_app_history_current(const DAppHistory *history)
 const char *d_app_page_template_path(const DAppPage *page)
 {
     if (!page) return "";
-    if (page->browse && page->browse_template_path && *page->browse_template_path)
+    if (page->view_mode == D_VIEW_BROWSE_THUMBNAILS &&
+        page->browse_thumbnail_template_path && *page->browse_thumbnail_template_path)
+        return page->browse_thumbnail_template_path;
+    if (page->view_mode != D_VIEW_READER &&
+        page->browse_template_path && *page->browse_template_path)
         return page->browse_template_path;
     return page->template_path ? page->template_path : "";
 }

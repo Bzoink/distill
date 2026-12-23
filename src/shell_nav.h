@@ -23,6 +23,7 @@ typedef struct {
     const char *engine;        /* the engine binary */
     const char *theme;
     int zoom;
+    const char *thumbnail_size; /* small/medium/large; NULL for no thumbnail template */
     const char *session_file;  /* NULL for none */
     const char *storage_file;  /* persistent localStorage, NULL for memory only */
     const char *request_content_type; /* POST Content-Type, NULL for default */
@@ -57,6 +58,7 @@ typedef struct {
     char *url;
     char *template_path;
     char *browse_template_path;
+    char *browse_thumbnail_template_path;
     char *body_path;
     char *request_path;
     char *location;            /* where the engine says the page came from */
@@ -118,6 +120,9 @@ char *d_nav_take_template(DShellNav *nav);
 
 /* The written Browse mode page's path, now the caller's to remove. */
 char *d_nav_take_browse_template(DShellNav *nav);
+
+/* The written Browse-with-thumbnails page's path, now the caller's to remove. */
+char *d_nav_take_browse_thumbnail_template(DShellNav *nav);
 
 /* Why it failed, in the engine's last words. Caller frees. */
 char *d_nav_failure(const DShellNav *nav);

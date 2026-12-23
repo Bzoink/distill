@@ -2217,9 +2217,13 @@ static bool is_replaced(const Box *box)
 static const DImage *image_for(Layout *layout, const char *source)
 {
     if (!source || !*source) return NULL;
-    /* The renderer never fetches: only a file already on disk is drawn. */
-    if (!strncmp(source, "file://", 7)) source += 7;
-    else if (strstr(source, "://") || strchr(source, ':')) return NULL;
+    bool data_uri = !strncmp(source, "data:", 5);
+    /* The renderer never fetches: only a file already on disk or a data URI
+       embedded in the reader template is drawn. */
+    if (!data_uri) {
+        if (!strncmp(source, "file://", 7)) source += 7;
+        else if (strstr(source, "://") || strchr(source, ':')) return NULL;
+    }
     for (size_t i = 0; i < layout->image_count; ++i)
         if (!strcmp(layout->images[i].path, source))
             return layout->images[i].ok ? &layout->images[i].image : NULL;
@@ -2227,7 +2231,8 @@ static const DImage *image_for(Layout *layout, const char *source)
                   sizeof(*layout->images), layout->image_count + 1);
     struct ImageEntry *entry = &layout->images[layout->image_count++];
     *entry = (struct ImageEntry){d_strdup(source), {0}, false};
-    entry->ok = d_image_load_file(source, &entry->image);
+    entry->ok = data_uri ? d_image_decode_data_uri(source, &entry->image)
+                         : d_image_load_file(source, &entry->image);
     return entry->ok ? &entry->image : NULL;
 }
 

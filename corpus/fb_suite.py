@@ -444,6 +444,18 @@ def run(binary, base, defect=None):
         text = open(settings, encoding="utf-8").read() if os.path.exists(settings) else ""
         check("theme=night" in text, "the theme is saved to the shared settings file", text)
 
+    # View mode cycles Reader -> Browse -> Browse with thumbnail, and the
+    # status says which presentation is on screen.
+    r = fb(f"{base}/54-browse-mixed.html", ["wait", "send m", "wait", "STATE", "send m", "wait", "STATE",
+                                            "send m", "wait", "STATE", "quit"])
+    s = r.states
+    if check(len(s) == 3, "the view mode script ran", r.process.stderr[-300:]):
+        check(s[0].get("status") == "Browse mode", "m switches from Reader to Browse", s[0].get("status"))
+        check(s[1].get("status") == "Browse with thumbnail",
+              "m switches from Browse to Browse with thumbnail", s[1].get("status"))
+        check(s[2].get("status") == "Reader mode",
+              "m cycles back to Reader", s[2].get("status"))
+
     # The desktop's two menus, by the keyboard: F10 opens settings, the
     # arrows and Right go into a submenu, Esc comes back out one level.
     config = os.path.join(home, "config", "distill", "settings.ini")
@@ -458,9 +470,12 @@ def run(binary, base, defect=None):
     s = r.states
     if check(len(s) == 8, "the menu keys script ran", r.process.stderr[-300:]):
         menu = s[1].get("menu") or {}
+        items = {i["label"]: i for i in menu.get("items", [])}
         check(s[0].get("menu") is None and menu.get("open") == "settings" and
               [i["label"] for i in menu.get("items", [])] ==
-              ["Open externally", "Export page", "Theme", "Zoom", "Private session", "Clear cookies", "Start page", "Search engine"] and
+              ["Open externally", "Export page", "Theme", "Zoom", "View mode", "Thumbnail size",
+               "Private session", "Clear cookies", "Start page", "Search engine"] and
+              not items.get("Thumbnail size", {}).get("enabled") and
               menu["items"][0]["selected"],
               "F10 opens the settings menu with the desktop's items, the first selected", menu)
         closed, opened = r.shot("closed"), r.shot("open")
@@ -489,7 +504,7 @@ def run(binary, base, defect=None):
     geometry = r.state(0)
     menu = geometry.get("menu") or {}
     buttons = geometry.get("buttons") or {}
-    if check(len(menu.get("items", [])) == 8 and buttons.get("settings"), "the menu geometry was read", geometry):
+    if check(len(menu.get("items", [])) == 10 and buttons.get("settings"), "the menu geometry was read", geometry):
         sx, sy, sw, sh = buttons["settings"]
         cx, cy, cw, ch = buttons["sections"]
         theme = menu["items"][2]

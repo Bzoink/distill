@@ -35,6 +35,19 @@ bool d_image_decode(const unsigned char *bytes, size_t length, DImage *out);
    the network. */
 bool d_image_load_file(const char *path, DImage *out);
 
+/* Decode a base64 PNG/JPEG/WebP data: URI. Browse thumbnails travel inside
+   the reader template this way, so a template is still one self-contained
+   file with nothing extra to clean up. */
+bool d_image_decode_data_uri(const char *uri, DImage *out);
+
+/* Fit an image inside max_width x max_height without enlarging it. The box
+   average works on premultiplied pixels, so transparent edges stay clean. */
+bool d_image_resize(const DImage *source, int max_width, int max_height, DImage *out);
+
+/* Encode an image as a PNG data: URI, caller frees. Used by the engine's
+   Browse-with-thumbnail template. */
+char *d_image_png_data_uri(const DImage *image);
+
 void d_image_free(DImage *image);
 
 /* Why the last decode in this thread failed, for a caller that wants to say

@@ -154,6 +154,8 @@ int d_engine_args_parse(DEngineArgs *args, int argc, const char *const *argv, ch
         else if (d_eq(t[i], "--render") && more) r->render_path = t[++i];
         else if (d_eq(t[i], "--template") && more) r->template_path = t[++i];
         else if (d_eq(t[i], "--browse-template") && more) r->browse_template_path = t[++i];
+        else if (d_eq(t[i], "--browse-thumbnail-template") && more) r->browse_thumbnail_template_path = t[++i];
+        else if (d_eq(t[i], "--thumbnail-size") && more) r->thumbnail_size = t[++i];
         else if (d_eq(t[i], "--browse")) r->browse = true;
         else if (d_eq(t[i], "--markdown") && more) r->markdown_path = t[++i];
         else if (d_eq(t[i], "--markdown-from") && more) args->markdown_from = t[++i];
@@ -223,6 +225,12 @@ int d_engine_args_parse(DEngineArgs *args, int argc, const char *const *argv, ch
         *error = d_strdup("use --auth-password or --auth-password-file, not both");
         return 2;
     }
+    if (r->thumbnail_size && *r->thumbnail_size &&
+        !d_ieq(r->thumbnail_size, "small") && !d_ieq(r->thumbnail_size, "medium") &&
+        !d_ieq(r->thumbnail_size, "large")) {
+        *error = d_strdup("--thumbnail-size must be small, medium or large");
+        return 2;
+    }
     if (args->markdown_from) return r->markdown_path ? 0 : 2;
     if (args->cells_from) return r->cells_path && r->cell_columns >= 8 && r->cell_rows >= 0 ? 0 : 2;
     if ((r->cells_path && (r->cell_columns < 8 || r->cell_rows < 0)) ||
@@ -235,6 +243,9 @@ int d_engine_args_parse(DEngineArgs *args, int argc, const char *const *argv, ch
         (r->browse_template_path && (!r->template_path || r->dump_dom || r->extract ||
                                      r->render_path || r->viewer_path || r->cells_path ||
                                      r->markdown_path || r->fetch_media_path)) ||
+        (r->browse_thumbnail_template_path && (!r->template_path || r->dump_dom || r->extract ||
+                                               r->render_path || r->viewer_path || r->cells_path ||
+                                               r->markdown_path || r->fetch_media_path)) ||
         (r->persistent && (!r->template_path || r->dump_dom || r->extract ||
                            r->render_path || r->viewer_path || r->cells_path ||
                            r->markdown_path || r->fetch_media_path)) ||
@@ -295,7 +306,7 @@ void d_engine_args_free(DEngineArgs *args)
 
 void d_engine_args_usage(FILE *out, const char *program)
 {
-    fprintf(out, "usage: %s --url URL [--dump-dom|--extract|--render FILE|--template FILE|--browse-template FILE|--markdown FILE|--dump-cells FILE|--viewer FILE|--fetch-media FILE] [--browse] [--media-index N] [--save-media FILE] [--width N] [--height N|0] [--font-dir DIR] [--theme warm|night|paper] [--zoom PERCENT] [--native-forms] [--progress] [--https-optional] [--request-method GET|POST] [--request-data DATA|--request-data-file FILE|-] [--request-content-type TYPE] [--auth-user USER] [--auth-password-file FILE] [--window-open-policy same-window|external|block] [--session-file FILE] [--storage-file FILE] [--script-cap-ms N] [--memory-limit-mb N] [--max-scripts N] [--max-fetches N] [--js-stack-kib N] [--request FILE|-] [--version]\n", program);
+    fprintf(out, "usage: %s --url URL [--dump-dom|--extract|--render FILE|--template FILE|--browse-template FILE|--browse-thumbnail-template FILE|--markdown FILE|--dump-cells FILE|--viewer FILE|--fetch-media FILE] [--browse] [--thumbnail-size small|medium|large] [--media-index N] [--save-media FILE] [--width N] [--height N|0] [--font-dir DIR] [--theme warm|night|paper] [--zoom PERCENT] [--native-forms] [--progress] [--https-optional] [--request-method GET|POST] [--request-data DATA|--request-data-file FILE|-] [--request-content-type TYPE] [--auth-user USER] [--auth-password-file FILE] [--window-open-policy same-window|external|block] [--session-file FILE] [--storage-file FILE] [--script-cap-ms N] [--memory-limit-mb N] [--max-scripts N] [--max-fetches N] [--js-stack-kib N] [--request FILE|-] [--version]\n", program);
     fprintf(out, "  --request FILE        read the options from FILE, or stdin when FILE is \"-\": one per\n"
         "                        line, the name without its dashes and then its value, so a\n"
         "                        request never has to go on the command line.\n");

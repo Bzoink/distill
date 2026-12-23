@@ -15,6 +15,21 @@
 
 typedef struct DSettings DSettings;
 
+/* How a reader page is presented. Reader is the focused extraction; Browse
+   keeps the ordered page sequence; Browse with thumbnail also fills image
+   entries with small previews where the front end can draw images. */
+typedef enum {
+    D_VIEW_READER = 0,
+    D_VIEW_BROWSE = 1,
+    D_VIEW_BROWSE_THUMBNAILS = 2
+} DViewMode;
+
+typedef enum {
+    D_THUMBNAIL_SMALL = 0,
+    D_THUMBNAIL_MEDIUM = 1,
+    D_THUMBNAIL_LARGE = 2
+} DThumbnailSize;
+
 /* Load `path`, or the default location when NULL. A missing file is an empty
    settings object, not an error. */
 DSettings *d_settings_load(const char *path);
@@ -46,6 +61,20 @@ char *d_settings_storage_path(void);
 /* The sibling cookies.txt holding the private Netscape cookie jar used by the
    interactive shells; the directory is created when possible. Caller frees. */
 char *d_settings_cookies_path(void);
+
+/* The saved View mode and Thumbnail size, with safe defaults. */
+DViewMode d_settings_view_mode(const DSettings *settings);
+DThumbnailSize d_settings_thumbnail_size(const DSettings *settings);
+void d_settings_set_view_mode(DSettings *settings, DViewMode mode);
+void d_settings_set_thumbnail_size(DSettings *settings, DThumbnailSize size);
+
+/* Stable settings keys and display labels. */
+const char *d_view_mode_name(DViewMode mode);
+const char *d_view_mode_label(DViewMode mode);
+DViewMode d_view_mode_parse(const char *value, DViewMode fallback);
+const char *d_thumbnail_size_name(DThumbnailSize size);
+const char *d_thumbnail_size_label(DThumbnailSize size);
+DThumbnailSize d_thumbnail_size_parse(const char *value, DThumbnailSize fallback);
 
 /* True when [browser] private-session is enabled. */
 bool d_settings_private_session(const DSettings *settings);

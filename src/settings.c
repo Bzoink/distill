@@ -210,6 +210,88 @@ bool d_settings_get_bool(const DSettings *settings, const char *group, const cha
     return fallback;
 }
 
+const char *d_view_mode_name(DViewMode mode)
+{
+    switch (mode) {
+    case D_VIEW_BROWSE: return "browse";
+    case D_VIEW_BROWSE_THUMBNAILS: return "browse-thumbnails";
+    case D_VIEW_READER:
+    default: return "reader";
+    }
+}
+
+const char *d_view_mode_label(DViewMode mode)
+{
+    switch (mode) {
+    case D_VIEW_BROWSE: return "Browse";
+    case D_VIEW_BROWSE_THUMBNAILS: return "Browse with thumbnail";
+    case D_VIEW_READER:
+    default: return "Reader";
+    }
+}
+
+DViewMode d_view_mode_parse(const char *value, DViewMode fallback)
+{
+    if (!value || !*value) return fallback;
+    if (d_ieq(value, "reader")) return D_VIEW_READER;
+    if (d_ieq(value, "browse")) return D_VIEW_BROWSE;
+    if (d_ieq(value, "browse-thumbnails") || d_ieq(value, "browse-thumbnail") ||
+        d_ieq(value, "thumbnails"))
+        return D_VIEW_BROWSE_THUMBNAILS;
+    return fallback;
+}
+
+const char *d_thumbnail_size_name(DThumbnailSize size)
+{
+    switch (size) {
+    case D_THUMBNAIL_SMALL: return "small";
+    case D_THUMBNAIL_LARGE: return "large";
+    case D_THUMBNAIL_MEDIUM:
+    default: return "medium";
+    }
+}
+
+const char *d_thumbnail_size_label(DThumbnailSize size)
+{
+    switch (size) {
+    case D_THUMBNAIL_SMALL: return "Small";
+    case D_THUMBNAIL_LARGE: return "Large";
+    case D_THUMBNAIL_MEDIUM:
+    default: return "Medium";
+    }
+}
+
+DThumbnailSize d_thumbnail_size_parse(const char *value, DThumbnailSize fallback)
+{
+    if (!value || !*value) return fallback;
+    if (d_ieq(value, "small")) return D_THUMBNAIL_SMALL;
+    if (d_ieq(value, "medium")) return D_THUMBNAIL_MEDIUM;
+    if (d_ieq(value, "large")) return D_THUMBNAIL_LARGE;
+    return fallback;
+}
+
+DViewMode d_settings_view_mode(const DSettings *settings)
+{
+    return d_view_mode_parse(d_settings_get(settings, "browser", "view-mode"),
+                             D_VIEW_READER);
+}
+
+DThumbnailSize d_settings_thumbnail_size(const DSettings *settings)
+{
+    return d_thumbnail_size_parse(d_settings_get(settings, "browser", "thumbnail-size"),
+                                  D_THUMBNAIL_MEDIUM);
+}
+
+void d_settings_set_view_mode(DSettings *settings, DViewMode mode)
+{
+    d_settings_set(settings, "browser", "view-mode", d_view_mode_name(mode));
+}
+
+void d_settings_set_thumbnail_size(DSettings *settings, DThumbnailSize size)
+{
+    d_settings_set(settings, "browser", "thumbnail-size", d_thumbnail_size_name(size));
+}
+
 bool d_settings_private_session(const DSettings *settings)
 {
     return d_settings_get_bool(settings, "browser", "private-session", false);

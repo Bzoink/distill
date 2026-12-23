@@ -272,3 +272,212 @@ void d_image_free(DImage *image)
     free(image->pixels);
     *image = (DImage){0};
 }
+
+bool d_image_resize(const DImage *source, int max_width, int max_height, DImage *out)
+{
+    if (!out) return false;
+    *out = (DImage){0};
+    if (!source || !source->pixels || source->width <= 0 || source->height <= 0 ||
+        max_width <= 0 || max_height <= 0) {
+        set_error("invalid image resize request");
+        return false;
+    }
+    int target_width = source->width, target_height = source->height;
+    if (target_width > max_width || target_height > max_height) {
+        double sx = (double)max_width / (double)source->width;
+        double sy = (double)max_height / (double)source->height;
+        double scale = sx < sy ? sx : sy;
+        target_width = (int)((double)source->width * scale + 0.5);
+        target_height = (int)((double)source->height * scale + 0.5);
+        if (target_width < 1) target_width = 1;
+        if (target_height < 1) target_height = 1;
+        if (target_width > max_width) target_width = max_width;
+        if (target_height > max_height) target_height = max_height;
+    }
+    size_t count = (size_t)target_width * (size_t)target_height;
+    uint32_t *pixels = malloc(count * sizeof(*pixels));
+    if (!pixels) {
+        set_error("out of memory resizing an image");
+        return false;
+    }
+    if (target_width == source->width && target_height == source->height) {
+        memcpy(pixels, source->pixels, count * sizeof(*pixels));
+    } else {
+        for (int y = 0; y < target_height; ++y) {
+            int y0 = (int)((long long)y * source->height / target_height);
+            int y1 = (int)((long long)(y + 1) * source->height / target_height);
+            if (y1 <= y0) y1 = y0 + 1;
+            for (int x = 0; x < target_width; ++x) {
+                int x0 = (int)((long long)x * source->width / target_width);
+                int x1 = (int)((long long)(x + 1) * source->width / target_width);
+                if (x1 <= x0) x1 = x0 + 1;
+                uint64_t a = 0, r = 0, g = 0, b = 0, n = 0;
+                for (int sy2 = y0; sy2 < y1; ++sy2) {
+                    const uint32_t *row = source->pixels + (size_t)sy2 * source->width;
+                    for (int sx2 = x0; sx2 < x1; ++sx2) {
+                        uint32_t pixel = row[sx2];
+                        a += (pixel >> 24) & 0xff;
+                        r += (pixel >> 16) & 0xff;
+                        g += (pixel >> 8) & 0xff;
+                        b += pixel & 0xff;
+                        ++n;
+                    }
+                }
+                pixels[(size_t)y * target_width + x] =
+                    (uint32_t)(((a + n / 2) / n) << 24) |
+                    (uint32_t)(((r + n / 2) / n) << 16) |
+                    (uint32_t)(((g + n / 2) / n) << 8) |
+                    (uint32_t)((b + n / 2) / n);
+            }
+        }
+    }
+    out->width = target_width;
+    out->height = target_height;
+    out->pixels = pixels;
+    return true;
+}
+
+static const char base64_alphabet[] =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+char *d_image_png_data_uri(const DImage *image)
+{
+    if (!image || !image->pixels || image->width <= 0 || image->height <= 0) {
+        set_error("no image to encode");
+        return NULL;
+    }
+    size_t count = (size_t)image->width * (size_t)image->height;
+    unsigned char *rgba = malloc(count * 4);
+    if (!rgba) {
+        set_error("out of memory encoding an image");
+        return NULL;
+    }
+    for (size_t i = 0; i < count; ++i) {
+        uint32_t pixel = image->pixels[i];
+        unsigned alpha = (pixel >> 24) & 0xff;
+        unsigned red = (pixel >> 16) & 0xff, green = (pixel >> 8) & 0xff, blue = pixel & 0xff;
+        if (alpha && alpha < 255) {
+            red = (red * 255 + alpha / 2) / alpha;
+            green = (green * 255 + alpha / 2) / alpha;
+            blue = (blue * 255 + alpha / 2) / alpha;
+            if (red > 255) red = 255;
+            if (green > 255) green = 255;
+            if (blue > 255) blue = 255;
+        } else if (!alpha) {
+            red = green = blue = 0;
+        }
+        rgba[i * 4] = (unsigned char)red;
+        rgba[i * 4 + 1] = (unsigned char)green;
+        rgba[i * 4 + 2] = (unsigned char)blue;
+        rgba[i * 4 + 3] = (unsigned char)alpha;
+    }
+    png_image png;
+    memset(&png, 0, sizeof(png));
+    png.version = PNG_IMAGE_VERSION;
+    png.width = (png_uint_32)image->width;
+    png.height = (png_uint_32)image->height;
+    png.format = PNG_FORMAT_RGBA;
+    png_alloc_size_t size = 0;
+    if (!png_image_write_to_memory(&png, NULL, &size, 0, rgba, 0, NULL) || !size) {
+        set_error("could not encode a PNG thumbnail");
+        free(rgba);
+        return NULL;
+    }
+    unsigned char *bytes = malloc(size);
+    if (!bytes) {
+        set_error("out of memory encoding a PNG thumbnail");
+        free(rgba);
+        return NULL;
+    }
+    memset(&png, 0, sizeof(png));
+    png.version = PNG_IMAGE_VERSION;
+    png.width = (png_uint_32)image->width;
+    png.height = (png_uint_32)image->height;
+    png.format = PNG_FORMAT_RGBA;
+    if (!png_image_write_to_memory(&png, bytes, &size, 0, rgba, 0, NULL)) {
+        set_error("could not encode a PNG thumbnail");
+        free(bytes);
+        free(rgba);
+        return NULL;
+    }
+    free(rgba);
+    static const char prefix[] = "data:image/png;base64,";
+    size_t encoded = ((size + 2) / 3) * 4;
+    char *uri = malloc(sizeof(prefix) - 1 + encoded + 1);
+    if (!uri) {
+        set_error("out of memory encoding a thumbnail URI");
+        free(bytes);
+        return NULL;
+    }
+    memcpy(uri, prefix, sizeof(prefix) - 1);
+    char *out = uri + sizeof(prefix) - 1;
+    for (size_t i = 0; i < size; i += 3) {
+        size_t remaining = size - i;
+        unsigned a = bytes[i];
+        unsigned b = remaining > 1 ? bytes[i + 1] : 0;
+        unsigned c = remaining > 2 ? bytes[i + 2] : 0;
+        *out++ = base64_alphabet[a >> 2];
+        *out++ = base64_alphabet[((a & 3) << 4) | (b >> 4)];
+        *out++ = remaining > 1 ? base64_alphabet[((b & 15) << 2) | (c >> 6)] : '=';
+        *out++ = remaining > 2 ? base64_alphabet[c & 63] : '=';
+    }
+    *out = '\0';
+    free(bytes);
+    return uri;
+}
+
+static int base64_value(unsigned char c)
+{
+    if (c >= 'A' && c <= 'Z') return c - 'A';
+    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+    if (c >= '0' && c <= '9') return c - '0' + 52;
+    if (c == '+') return 62;
+    if (c == '/') return 63;
+    return -1;
+}
+
+bool d_image_decode_data_uri(const char *uri, DImage *out)
+{
+    if (out) *out = (DImage){0};
+    if (!uri || strncmp(uri, "data:", 5) != 0) {
+        set_error("not a data URI");
+        return false;
+    }
+    const char *marker = strstr(uri + 5, ";base64,");
+    if (!marker) {
+        set_error("unsupported data URI encoding");
+        return false;
+    }
+    const char *encoded = marker + 8;
+    size_t length = strlen(encoded);
+    if (length % 4 != 0) {
+        set_error("malformed base64 image URI");
+        return false;
+    }
+    size_t capacity = (length / 4) * 3 + 1;
+    unsigned char *bytes = malloc(capacity);
+    if (!bytes) {
+        set_error("out of memory decoding an image URI");
+        return false;
+    }
+    size_t written = 0;
+    for (size_t i = 0; i < length; i += 4) {
+        int v0 = base64_value((unsigned char)encoded[i]);
+        int v1 = base64_value((unsigned char)encoded[i + 1]);
+        int v2 = encoded[i + 2] == '=' ? -2 : base64_value((unsigned char)encoded[i + 2]);
+        int v3 = encoded[i + 3] == '=' ? -2 : base64_value((unsigned char)encoded[i + 3]);
+        if (v0 < 0 || v1 < 0 || v2 == -1 || v3 == -1 || (v2 == -2 && v3 != -2)) {
+            set_error("malformed base64 image URI");
+            free(bytes);
+            return false;
+        }
+        bytes[written++] = (unsigned char)((v0 << 2) | (v1 >> 4));
+        if (v2 >= 0) {
+            bytes[written++] = (unsigned char)(((v1 & 15) << 4) | (v2 >> 2));
+            if (v3 >= 0) bytes[written++] = (unsigned char)(((v2 & 3) << 6) | v3);
+        }
+    }
+    bool ok = d_image_decode(bytes, written, out);
+    free(bytes);
+    return ok;
+}

@@ -185,6 +185,39 @@ static void test_failures_are_reported(void)
     assert(!d_image_load_file(NULL, &decoded));
 }
 
+static void test_thumbnail_round_trip(void)
+{
+    /* A 4x4 red/green checkerboard, resized to 2x2 and back through the
+       data URI the Browse-with-thumbnail template embeds. */
+    DImage source = {.width = 4, .height = 4};
+    source.pixels = calloc(16, sizeof(*source.pixels));
+    assert(source.pixels);
+    for (int y = 0; y < 4; ++y)
+        for (int x = 0; x < 4; ++x)
+            source.pixels[y * 4 + x] = ((x + y) & 1) ? 0xff00ff00u : 0xffff0000u;
+    DImage small;
+    assert(d_image_resize(&source, 2, 2, &small));
+    assert(small.width == 2 && small.height == 2);
+    assert(small.pixels[0] == 0xff808000u); /* red and green average */
+    char *uri = d_image_png_data_uri(&small);
+    assert(uri && strncmp(uri, "data:image/png;base64,", 22) == 0);
+    DImage decoded;
+    assert(d_image_decode_data_uri(uri, &decoded));
+    assert(decoded.width == 2 && decoded.height == 2);
+    expect_pixel(decoded.pixels[0], 255, 128, 128, 0);
+    d_image_free(&decoded);
+    free(uri);
+    d_image_free(&small);
+    /* A smaller source is not enlarged. */
+    DImage same;
+    assert(d_image_resize(&source, 100, 100, &same));
+    assert(same.width == 4 && same.height == 4);
+    d_image_free(&same);
+    d_image_free(&source);
+    assert(!d_image_decode_data_uri("data:image/png;base64,!!!!", &decoded));
+    assert(!d_image_decode_data_uri("not a data uri", &decoded));
+}
+
 int main(void)
 {
     test_png_round_trip();
@@ -192,6 +225,7 @@ int main(void)
     test_webp_round_trip();
     test_format_sniffing();
     test_failures_are_reported();
+    test_thumbnail_round_trip();
     printf("image: ok\n");
     return 0;
 }
