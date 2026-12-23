@@ -32,6 +32,8 @@ add_compile_options($<$<COMPILE_LANGUAGE:C>:-pedantic-errors>)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(EXTERNAL_PREFIX "${CMAKE_SOURCE_DIR}/external/install" CACHE PATH "Distill external dependency prefix")
+set(DISTILL_INSTALL_RPATH "${EXTERNAL_PREFIX}/lib" CACHE STRING
+    "Install-time RPATH for Unix executables")
 set(DISTILL_VENDOR_DIR "${CMAKE_SOURCE_DIR}/external" CACHE PATH "Directory containing vendored sources")
 option(DISTILL_STATIC_LEXBOR "Use the static Lexbor library from EXTERNAL_PREFIX" OFF)
 set(DISTILL_LEXBOR lexbor)
@@ -561,7 +563,7 @@ distill_windows_entry(distill-host)
 set_target_properties(distill-host PROPERTIES BUILD_RPATH "${EXTERNAL_PREFIX}/lib")
 set_target_properties(distill PROPERTIES
     BUILD_RPATH "${EXTERNAL_PREFIX}/lib"
-    INSTALL_RPATH "${EXTERNAL_PREFIX}/lib"
+    INSTALL_RPATH "${DISTILL_INSTALL_RPATH}"
 )
 
 install(TARGETS distill RUNTIME DESTINATION bin)
@@ -596,7 +598,7 @@ if(NOT WIN32 AND EXISTS "${DISTILL_TERMBOX_DIR}/termbox2.h")
     )
     set_target_properties(distill-tui PROPERTIES
         BUILD_RPATH "${EXTERNAL_PREFIX}/lib"
-        INSTALL_RPATH "${EXTERNAL_PREFIX}/lib"
+        INSTALL_RPATH "${DISTILL_INSTALL_RPATH}"
     )
     install(TARGETS distill-tui RUNTIME DESTINATION bin)
 elseif(NOT WIN32)
@@ -636,7 +638,7 @@ if(DISTILL_HAVE_RENDERER AND NOT DISTILL_PLATFORM STREQUAL "macos")
     target_link_libraries(distill-fb PRIVATE ${DISTILL_FB_LIBRARIES})
     set_target_properties(distill-fb PROPERTIES
         BUILD_RPATH "${EXTERNAL_PREFIX}/lib"
-        INSTALL_RPATH "${EXTERNAL_PREFIX}/lib"
+        INSTALL_RPATH "${DISTILL_INSTALL_RPATH}"
     )
     install(TARGETS distill-fb RUNTIME DESTINATION bin)
 
@@ -657,7 +659,7 @@ if(DISTILL_HAVE_RENDERER AND NOT DISTILL_PLATFORM STREQUAL "macos")
             target_link_libraries(distill-fb-x11 PRIVATE ${DISTILL_FB_LIBRARIES} PkgConfig::DISTILL_X11)
             set_target_properties(distill-fb-x11 PROPERTIES
                 BUILD_RPATH "${EXTERNAL_PREFIX}/lib"
-                INSTALL_RPATH "${EXTERNAL_PREFIX}/lib"
+                INSTALL_RPATH "${DISTILL_INSTALL_RPATH}"
             )
             install(TARGETS distill-fb-x11 RUNTIME DESTINATION bin)
         else()
@@ -699,7 +701,7 @@ if(DISTILL_HAVE_RENDERER AND DISTILL_GTK_FOUND)
     )
     set_target_properties(distill-gtk PROPERTIES
         BUILD_RPATH "${EXTERNAL_PREFIX}/lib"
-        INSTALL_RPATH "${EXTERNAL_PREFIX}/lib"
+        INSTALL_RPATH "${DISTILL_INSTALL_RPATH}"
     )
     install(TARGETS distill-gtk RUNTIME DESTINATION bin)
     if(NOT APPLE)
@@ -726,6 +728,6 @@ target_link_libraries(distill-arm-b PRIVATE qjs CURL::libcurl distill-measure di
 distill_windows_entry(distill-arm-b)
 set_target_properties(distill-arm-b PROPERTIES
     BUILD_RPATH "${EXTERNAL_PREFIX}/lib"
-    INSTALL_RPATH "${EXTERNAL_PREFIX}/lib"
+    INSTALL_RPATH "${DISTILL_INSTALL_RPATH}"
 )
 install(TARGETS distill-arm-b RUNTIME DESTINATION bin)

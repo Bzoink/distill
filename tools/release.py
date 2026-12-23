@@ -140,12 +140,15 @@ def build_dependencies(vendor, work, flags, env, jobs):
     return prefix
 
 
-def configure_distill(vendor, work, flags, env, jobs, extra=()):
+def configure_distill(vendor, work, flags, env, jobs, extra=(), skip_install_rpath=True):
     prefix = build_dependencies(vendor, work, flags, env, jobs)
     build = work / "distill"
-    configure(ROOT, build, [*flags, f"-DEXTERNAL_PREFIX={prefix}",
-                            f"-DDISTILL_VENDOR_DIR={vendor}", "-DDISTILL_STATIC_LEXBOR=ON",
-                            "-DCMAKE_SKIP_INSTALL_RPATH=ON", *extra], env)
+    configure_flags = [*flags, f"-DEXTERNAL_PREFIX={prefix}",
+                       f"-DDISTILL_VENDOR_DIR={vendor}", "-DDISTILL_STATIC_LEXBOR=ON"]
+    if skip_install_rpath:
+        configure_flags.append("-DCMAKE_SKIP_INSTALL_RPATH=ON")
+    configure_flags.extend(extra)
+    configure(ROOT, build, configure_flags, env)
     return build
 
 
@@ -157,11 +160,78 @@ def project_version(build):
     return match[1]
 
 
-def package_linux(build, vendor, archive, emulator=(), loader=None):
+CORE_RUNTIME_LIBRARIES = frozenset({
+    "libc.so.6", "libm.so.6", "libdl.so.2", "libpthread.so.0",
+    "librt.so.1", "libresolv.so.2", "libutil.so.1", "libnsl.so.1",
+    "libanl.so.1", "libBrokenLocale.so.1", "libthread_db.so.1",
+    "libmvec.so.1",
+})
+
+
+def is_core_runtime_library(name):
+    return (name in CORE_RUNTIME_LIBRARIES or name.startswith("ld-linux")
+            or name.startswith("linux-vdso") or name.startswith("libnss_"))
+
+
+def parse_linked_libraries(output):
+    libraries = {}
+    for line in output.splitlines():
+        fields = line.split()
+        if not fields or fields[0].startswith("/"):
+            continue
+        path = None
+        if len(fields) >= 3 and fields[1] == "=>" and fields[2].startswith("/"):
+            path = fields[2]
+        elif len(fields) == 2 and fields[1].startswith("/"):
+            path = fields[1]
+        if path is not None:
+            libraries[fields[0]] = path
+    return libraries
+
+
+def bundle_linux_libraries(root, outputs):
+    libraries = {}
+    for name, output in outputs.items():
+        for library, path in parse_linked_libraries(output).items():
+            if is_core_runtime_library(library):
+                continue
+            if library in libraries and libraries[library] != path:
+                raise ValueError(f"{name} resolves {library} to both {libraries[library]} and {path}")
+            libraries[library] = path
+    libdir = root / "lib"
+    libdir.mkdir(exist_ok=True)
+    for library, path in sorted(libraries.items()):
+        source = Path(path)
+        if not source.is_file():
+            raise ValueError(f"Linux runtime library is not a file: {path}")
+        shutil.copy2(source, libdir / library)
+
+    clean_environment = {key: value for key, value in os.environ.items()
+                         if key != "LD_LIBRARY_PATH"}
+    clean_environment["LC_ALL"] = "C"
+    for name in outputs:
+        binary = root / "bin" / name
+        libraries_output = subprocess.check_output(["ldd", binary], text=True,
+                                                   env=clean_environment)
+        if "not found" in libraries_output:
+            raise ValueError(f"unresolved bundled runtime libraries for {name}\n{libraries_output}")
+        for library, path in parse_linked_libraries(libraries_output).items():
+            if is_core_runtime_library(library):
+                continue
+            try:
+                Path(path).resolve().relative_to(libdir.resolve())
+            except ValueError:
+                raise ValueError(
+                    f"{name} resolves {library} outside the bundled library directory: {path}"
+                ) from None
+
+
+def package_linux(build, vendor, archive, emulator=(), loader=None, bundle_libraries=False):
     command = [*emulator, loader, "--list"] if loader else ["ldd"]
     with tempfile.TemporaryDirectory() as staging:
         root = Path(staging) / "Distill"
         run("cmake", "--install", build, "--prefix", root)
+        outputs = {}
         for name in LINUX_BINARIES:
             binary = root / "bin" / name
             if not binary.is_file():
@@ -170,7 +240,13 @@ def package_linux(build, vendor, archive, emulator=(), loader=None):
                                                 env={**os.environ, "LC_ALL": "C"})
             if "not found" in libraries:
                 raise ValueError(f"unresolved Linux runtime libraries for {name}\n{libraries}")
-        run(*emulator, root / "bin/distill", "--version", cwd=root.parent)
+            outputs[name] = libraries
+        if bundle_libraries:
+            bundle_linux_libraries(root, outputs)
+        smoke_environment = {key: value for key, value in os.environ.items()
+                             if key != "LD_LIBRARY_PATH"}
+        run(*emulator, root / "bin/distill", "--version", cwd=root.parent,
+            env=smoke_environment)
         copy_licenses([], root / "licenses", vendor, termbox=True)
         with tarfile.open(archive, "w:gz") as package:
             package.add(root, arcname=root.name)
@@ -288,12 +364,20 @@ def release(args):
         if linux or windows:
             native_flags = [f"-DCMAKE_C_COMPILER={executable('clang')}",
                             f"-DCMAKE_CXX_COMPILER={executable('clang++')}"]
-            native = configure_distill(vendor, work / "linux", native_flags, None, jobs)
+            native_extra = []
+            if linux:
+                native_extra = [
+                    "-DDISTILL_INSTALL_RPATH=$ORIGIN/../lib",
+                    "-DCMAKE_EXE_LINKER_FLAGS=-Wl,--disable-new-dtags",
+                ]
+            native = configure_distill(vendor, work / "linux", native_flags, None, jobs,
+                                       native_extra, skip_install_rpath=not linux)
             version = project_version(native)
         if linux:
             run("cmake", "--build", native, "--parallel", jobs)
             run("ctest", "--test-dir", native, "--output-on-failure")
-            package_linux(native, vendor, output / f"distill-{version}-linux-x64.tar.gz")
+            package_linux(native, vendor, output / f"distill-{version}-linux-x64.tar.gz",
+                          bundle_libraries=True)
         if raspberry_pi:
             target = configure_distill(vendor, work / "raspberry-pi", pi_flags, pi_env, jobs)
             version = project_version(target)
