@@ -42,12 +42,16 @@ arbitrary site CSS.
   with `top`, `right`, `bottom`, and `left`; relative offsets do not change
   flow, absolute/fixed children are taken out of normal flow, and sticky boxes
   pin vertically within their containing block while scrolling. Positioned
-  children paint after in-flow siblings, and direct-child `z-index` ordering
-  controls paint order.
+  boxes and flex/grid items with `z-index` form stacking contexts collected by
+  their nearest ancestor context, with negative, in-flow, zero/auto and
+  positive paint layers.
 - **Tables**: automatic columns, collapsed borders, `colspan`, and `rowspan`.
 - **Existing box model**: margins, padding, borders, `box-sizing`,
   font-size/line-height metrics, and letter/word spacing remain covered and
   pinned by regression assertions.
+- **Font features**: `font-kerning`, `font-variant-ligatures`,
+  `font-variant-numeric`, the `font-variant` shorthand and
+  `font-feature-settings` drive HarfBuzz feature selection and font caching.
 
 ## Fixtures and targets
 
@@ -66,13 +70,16 @@ arbitrary site CSS.
 | Sticky static offset | `position:sticky` with `top`/`left` | static offset is 7 px right and 5 px down |
 | Sticky scroll pinning | `position:sticky;top:0` in a 300 px container | after scrolling 50 px the sticky background still covers viewport y 10; body is visible below it |
 | Font spacing | `letter-spacing:10px;word-spacing:20px` | next word is 40 px farther right than in the plain paragraph |
+| Font features | `font-variant-ligatures:none`, `diagonal-fractions`, `smcp` | ligatures and fractions change measured width; small caps widen `Hello` |
 | Stacking order | overlapping `z-index` boxes | higher `z-index` paints above later document-order boxes |
+| Stacking context tree | `z-index` descendant under a static holder, and nested context isolation | the higher descendant bubbles to its ancestor context; a child cannot escape a lower-z parent context |
 
 Regression suite: `tests/layout_phase6_test.c`, registered as
 `distill-layout-phase6` in CTest.
 
 ## Deliberately out of scope
 
-Full stacking-context trees beyond direct-child `z-index` and positioned-layer
-ordering, advanced font features (kerning/feature settings), and pixel-identical
-layout for arbitrary third-party CSS.
+Stacking-context features beyond positioned/flex/grid items (such as
+opacity/filter/mask contexts), variable-font axes and stretch (`font-stretch`,
+`font-variation-settings`), and pixel-identical layout for arbitrary
+third-party CSS.

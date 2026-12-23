@@ -312,12 +312,15 @@ These are not required to close the original plan, but are useful next steps.
      min/max sizing and percentage gaps.
    - Grid supports intrinsic `auto` tracks, column/row spans and
      `grid-template-areas`/`grid-area`.
-   - Tables support `colspan` and `rowspan`; positioned-layer and direct-child
-     `z-index` ordering control paint order; `position:sticky` pins vertically
+   - Tables support `colspan` and `rowspan`; `position:sticky` pins vertically
      while scrolling.
-   - Letter-spacing and word-spacing affect measured and painted text.
-   - Remaining: full stacking-context trees and advanced font features
-     (kerning/feature settings). Geometry and paint assertions were added to
+   - Stacking contexts are collected by their nearest ancestor context with
+     negative, in-flow, zero/auto and positive paint layers.
+   - Letter-spacing and word-spacing affect measured and painted text;
+     `font-kerning`, `font-variant-ligatures`, `font-variant-numeric`,
+     `font-variant` and `font-feature-settings` select HarfBuzz features.
+   - Remaining: opacity/filter stacking contexts and variable-font/stretch
+     controls. Geometry and paint assertions were added to
      `distill-layout-phase6`.
 
 6. **Implemented: CSS fidelity**
@@ -367,6 +370,6 @@ These are not required to close the original plan, but are useful next steps.
 
 ### Recommended next order
 
-1. Full stacking-context trees and advanced font features.
-2. Cookie/profile UX.
-3. Additional automated coverage and fuzzing.
+1. Cookie/profile UX.
+2. Additional automated coverage and fuzzing.
+3. Variable-font axes, stretch and remaining stacking-context features.

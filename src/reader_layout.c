@@ -89,6 +89,12 @@ typedef enum { VA_BASELINE, VA_MIDDLE, VA_SUB, VA_SUPER, VA_TOP, VA_BOTTOM, VA_T
 typedef enum { LIST_NONE, LIST_DISC, LIST_CIRCLE, LIST_SQUARE, LIST_DECIMAL } ListStyle;
 enum { EDGE_TOP, EDGE_RIGHT, EDGE_BOTTOM, EDGE_LEFT };
 enum { DECORATION_UNDERLINE = 0x01u, DECORATION_LINE_THROUGH = 0x02u, DECORATION_OVERLINE = 0x04u };
+enum { KERN_AUTO = 0, KERN_NORMAL = 1, KERN_NONE = 2 };
+enum { LIG_NO_COMMON = 1, LIG_NO_DISCRETIONARY = 2, LIG_NO_CONTEXTUAL = 4 };
+enum {
+    NUM_TNUM = 1, NUM_PNUM = 2, NUM_LNUM = 4, NUM_ONUM = 8,
+    NUM_ZERO = 16, NUM_FRAC = 32, NUM_AFRC = 64, NUM_ORDN = 128
+};
 
 typedef struct {
     int height, ascent, descent, x_height;
@@ -99,6 +105,7 @@ struct Style {
     uint8_t display, white_space, text_align, vertical_align, list_style;
     uint8_t font_style_italic, decoration, overflow_hidden, border_box, collapse;
     uint8_t visible, text_transform, background_repeat;
+    uint8_t font_kerning, font_variant_ligatures, font_variant_numeric;
     uint8_t position, flex_direction, justify_content, align_items, flex_wrap;
     int font_weight;
     int font_size;
@@ -130,6 +137,7 @@ struct Style {
     Len background_size[2];
     int border_spacing;
     const char *font_family;       /* arena */
+    const char *font_feature_settings; /* arena */
     DRenderFont *font;
     Metrics metrics;
 };
@@ -1070,6 +1078,8 @@ typedef struct {
     /* Fonts by what makes them different. */
     struct FontEntry { const char *family; int size, weight; bool italic; unsigned decoration;
                        int letter_spacing, word_spacing;
+                       uint8_t font_kerning, font_variant_ligatures, font_variant_numeric;
+                       const char *font_feature_settings;
                        DRenderFont *font; Metrics metrics; } *fonts;
     size_t font_count, font_capacity;
 } Cascade;
@@ -1286,6 +1296,40 @@ static void apply_declaration(Style *style, const Style *parent, const char *nam
             style->font_style_italic = parent->font_style_italic;
             style->line_height_css = parent->line_height_css;
         }
+    } else if (!strcmp(name, "font-kerning")) {
+        style->font_kerning = word_is(value, "none") ? KERN_NONE :
+                              word_is(value, "normal") ? KERN_NORMAL : KERN_AUTO;
+    } else if (!strcmp(name, "font-variant-ligatures") ||
+               !strcmp(name, "font-variant-numeric") || !strcmp(name, "font-variant")) {
+        char token[64];
+        const char *cursor = value;
+        bool ligatures = !strcmp(name, "font-variant-ligatures") || !strcmp(name, "font-variant");
+        bool numeric = !strcmp(name, "font-variant-numeric") || !strcmp(name, "font-variant");
+        while (next_token(&cursor, token, sizeof(token))) {
+            if (word_is(token, "none")) {
+                if (ligatures) style->font_variant_ligatures = LIG_NO_COMMON | LIG_NO_DISCRETIONARY | LIG_NO_CONTEXTUAL;
+                if (numeric) style->font_variant_numeric = 0;
+            } else if (word_is(token, "normal")) {
+                if (ligatures) style->font_variant_ligatures = 0;
+                if (numeric) style->font_variant_numeric = 0;
+            } else if (word_is(token, "no-common-ligatures")) style->font_variant_ligatures |= LIG_NO_COMMON;
+            else if (word_is(token, "common-ligatures")) style->font_variant_ligatures &= (uint8_t)~LIG_NO_COMMON;
+            else if (word_is(token, "no-discretionary-ligatures")) style->font_variant_ligatures |= LIG_NO_DISCRETIONARY;
+            else if (word_is(token, "discretionary-ligatures")) style->font_variant_ligatures &= (uint8_t)~LIG_NO_DISCRETIONARY;
+            else if (word_is(token, "no-contextual")) style->font_variant_ligatures |= LIG_NO_CONTEXTUAL;
+            else if (word_is(token, "contextual")) style->font_variant_ligatures &= (uint8_t)~LIG_NO_CONTEXTUAL;
+            else if (word_is(token, "tabular-nums")) style->font_variant_numeric |= NUM_TNUM;
+            else if (word_is(token, "proportional-nums")) style->font_variant_numeric |= NUM_PNUM;
+            else if (word_is(token, "lining-nums")) style->font_variant_numeric |= NUM_LNUM;
+            else if (word_is(token, "oldstyle-nums")) style->font_variant_numeric |= NUM_ONUM;
+            else if (word_is(token, "slashed-zero")) style->font_variant_numeric |= NUM_ZERO;
+            else if (word_is(token, "diagonal-fractions")) style->font_variant_numeric |= NUM_FRAC;
+            else if (word_is(token, "stacked-fractions")) style->font_variant_numeric |= NUM_AFRC;
+            else if (word_is(token, "ordinal")) style->font_variant_numeric |= NUM_ORDN;
+        }
+    } else if (!strcmp(name, "font-feature-settings")) {
+        if (word_is(value, "normal")) style->font_feature_settings = NULL;
+        else style->font_feature_settings = value;
     } else if (!strcmp(name, "line-height")) {
         Len len;
         if (inherit) style->line_height_css = parent->line_height_css;
@@ -1554,6 +1598,57 @@ static int compare_matches(const void *a, const void *b)
     return x->order < y->order ? -1 : x->order > y->order;
 }
 
+static void append_feature(char *out, size_t capacity, const char *tag, int value)
+{
+    size_t used = strlen(out);
+    if (used && used + 1 < capacity) {
+        out[used++] = ',';
+        out[used] = '\0';
+    }
+    if (used + 1 < capacity)
+        snprintf(out + used, capacity - used, "%s=%d", tag, value);
+}
+
+static void append_feature_settings(char *out, size_t capacity, const char *settings)
+{
+    if (!settings || !*settings) return;
+    const char *p = settings;
+    while (*p) {
+        while (*p && (d_isspace(*p) || *p == ',')) ++p;
+        if (!*p) break;
+        if (d_ncasecmp(p, "normal", 6) == 0 && (!p[6] || d_isspace(p[6]) || p[6] == ',')) {
+            p += 6;
+            continue;
+        }
+        char quote = 0;
+        if (*p == '"' || *p == '\'') quote = *p++;
+        char tag[5] = {' ', ' ', ' ', ' ', '\0'};
+        int length = 0;
+        while (*p && length < 4 && (quote ? *p != quote : !d_isspace(*p) && *p != ','))
+            tag[length++] = *p++;
+        if (quote) {
+            while (*p && *p != quote) ++p;
+            if (*p == quote) ++p;
+        }
+        while (*p && d_isspace(*p)) ++p;
+        int value = 1;
+        if (*p && *p != ',') {
+            char *end = NULL;
+            long parsed = strtol(p, &end, 10);
+            if (end != p) { value = (int)parsed; p = end; }
+        }
+        while (*p && *p != ',') ++p;
+        if (length > 0) append_feature(out, capacity, tag, value);
+    }
+}
+
+static bool same_text(const char *a, const char *b)
+{
+    if (a == b) return true;
+    if (!a || !b) return false;
+    return !strcmp(a, b);
+}
+
 static Metrics font_for(Cascade *cascade, Style *style)
 {
     const char *family = style->font_family ? style->font_family : DEFAULT_FONT_FAMILY;
@@ -1563,22 +1658,49 @@ static Metrics font_for(Cascade *cascade, Style *style)
             entry->italic == (bool)style->font_style_italic && entry->decoration == style->decoration &&
             entry->letter_spacing == style->letter_spacing &&
             entry->word_spacing == style->word_spacing &&
+            entry->font_kerning == style->font_kerning &&
+            entry->font_variant_ligatures == style->font_variant_ligatures &&
+            entry->font_variant_numeric == style->font_variant_numeric &&
+            same_text(entry->font_feature_settings, style->font_feature_settings) &&
             !strcmp(entry->family, family)) {
             style->font = entry->font;
             return entry->metrics;
         }
     }
+    char features[512] = "";
+    if (style->font_kerning == KERN_NONE) append_feature(features, sizeof(features), "kern", 0);
+    else if (style->font_kerning == KERN_NORMAL) append_feature(features, sizeof(features), "kern", 1);
+    if (style->font_variant_ligatures & LIG_NO_COMMON) {
+        append_feature(features, sizeof(features), "liga", 0);
+        append_feature(features, sizeof(features), "clig", 0);
+    }
+    if (style->font_variant_ligatures & LIG_NO_DISCRETIONARY)
+        append_feature(features, sizeof(features), "dlig", 0);
+    if (style->font_variant_ligatures & LIG_NO_CONTEXTUAL)
+        append_feature(features, sizeof(features), "calt", 0);
+    if (style->font_variant_numeric & NUM_TNUM) append_feature(features, sizeof(features), "tnum", 1);
+    if (style->font_variant_numeric & NUM_PNUM) append_feature(features, sizeof(features), "pnum", 1);
+    if (style->font_variant_numeric & NUM_LNUM) append_feature(features, sizeof(features), "lnum", 1);
+    if (style->font_variant_numeric & NUM_ONUM) append_feature(features, sizeof(features), "onum", 1);
+    if (style->font_variant_numeric & NUM_ZERO) append_feature(features, sizeof(features), "zero", 1);
+    if (style->font_variant_numeric & NUM_FRAC) append_feature(features, sizeof(features), "frac", 1);
+    if (style->font_variant_numeric & NUM_AFRC) append_feature(features, sizeof(features), "afrc", 1);
+    if (style->font_variant_numeric & NUM_ORDN) append_feature(features, sizeof(features), "ordn", 1);
+    append_feature_settings(features, sizeof(features), style->font_feature_settings);
     DRenderFontMetrics metrics = {0};
     DRenderFont *font = d_render_font_create(cascade->renderer, family, style->font_size, style->font_weight,
                                              style->font_style_italic, style->decoration, &metrics);
     d_render_font_set_spacing(font, style->letter_spacing, style->word_spacing);
+    d_render_font_set_features(font, features);
     d_vec_reserve((void **)&cascade->fonts, &cascade->font_capacity, cascade->font_count,
                   sizeof(*cascade->fonts), cascade->font_count + 1);
     Metrics out = {metrics.height, metrics.ascent, metrics.descent, metrics.x_height};
     cascade->fonts[cascade->font_count++] = (struct FontEntry){family, style->font_size, style->font_weight,
                                                                style->font_style_italic, style->decoration,
                                                                style->letter_spacing, style->word_spacing,
-                                                               font, out};
+                                                               style->font_kerning, style->font_variant_ligatures,
+                                                               style->font_variant_numeric,
+                                                               style->font_feature_settings, font, out};
     style->font = font;
     return out;
 }
@@ -1601,6 +1723,10 @@ static Style *compute_style(Cascade *cascade, lxb_dom_element_t *element, const 
     style->font_size = parent->font_size;
     style->scale = parent->scale;
     style->font_family = parent->font_family;
+    style->font_kerning = parent->font_kerning;
+    style->font_variant_ligatures = parent->font_variant_ligatures;
+    style->font_variant_numeric = parent->font_variant_numeric;
+    style->font_feature_settings = parent->font_feature_settings;
     style->line_height_css = parent->line_height_css;
     style->letter_spacing_css = parent->letter_spacing_css;
     style->word_spacing_css = parent->word_spacing_css;
@@ -1658,6 +1784,7 @@ static Style *compute_style(Cascade *cascade, lxb_dom_element_t *element, const 
             substitute_vars(&cascade->sheet, declaration->value, value, sizeof(value));
             const char *before_image = style->background_image, *before_family = style->font_family;
             const char *before_areas = style->grid_areas, *before_area_name = style->grid_area_name;
+            const char *before_features = style->font_feature_settings;
             apply_declaration(style, parent, declaration->name, value);
             if (style->background_image && style->background_image != before_image)
                 style->background_image = arena_strndup(&cascade->arena, style->background_image,
@@ -1670,6 +1797,9 @@ static Style *compute_style(Cascade *cascade, lxb_dom_element_t *element, const 
             if (style->grid_area_name && style->grid_area_name != before_area_name)
                 style->grid_area_name = arena_strndup(&cascade->arena, style->grid_area_name,
                                                       strlen(style->grid_area_name));
+            if (style->font_feature_settings && style->font_feature_settings != before_features)
+                style->font_feature_settings = arena_strndup(&cascade->arena,
+                    style->font_feature_settings, strlen(style->font_feature_settings));
         }
     /* A style attribute, over every rule. */
     const char *inline_style = element_attr(element, "style");
@@ -1698,6 +1828,7 @@ static Style *compute_style(Cascade *cascade, lxb_dom_element_t *element, const 
                 substitute_vars(&cascade->sheet, raw, value, sizeof(value));
                 const char *before_image = style->background_image, *before_family = style->font_family;
                 const char *before_areas = style->grid_areas, *before_area_name = style->grid_area_name;
+                const char *before_features = style->font_feature_settings;
                 apply_declaration(style, parent, property, value);
                 if (style->background_image && style->background_image != before_image)
                     style->background_image = arena_strndup(&cascade->arena, style->background_image,
@@ -1712,6 +1843,9 @@ static Style *compute_style(Cascade *cascade, lxb_dom_element_t *element, const 
                 if (style->grid_area_name && style->grid_area_name != before_area_name)
                     style->grid_area_name = arena_strndup(&cascade->arena, style->grid_area_name,
                                                           strlen(style->grid_area_name));
+                if (style->font_feature_settings && style->font_feature_settings != before_features)
+                    style->font_feature_settings = arena_strndup(&cascade->arena,
+                        style->font_feature_settings, strlen(style->font_feature_settings));
             }
         }
         d = *stop ? stop + 1 : stop;
@@ -3898,8 +4032,6 @@ static void draw_marker(Painter *p, const Box *box)
     d_render_draw_marker(p->renderer, on_surface(p, rect), s->color, false, -1);
 }
 
-static void paint_children(Layout *layout, Painter *p, const Box *box, int depth);
-
 static int sticky_offset_y(const Painter *p, const Box *box)
 {
     if (p->collecting || box->style->position != POS_STICKY) return 0;
@@ -3933,6 +4065,134 @@ static int sticky_offset_y(const Painter *p, const Box *box)
     return delta;
 }
 
+static bool box_creates_stacking_context(const Box *box)
+{
+    if (!box || !box->style) return false;
+    if (!box->parent) return true;
+    if (box->style->position != POS_STATIC) return true;
+    if (box->style->z_index_set && box->parent->style &&
+        (box->parent->style->display == DISPLAY_FLEX ||
+         box->parent->style->display == DISPLAY_GRID))
+        return true;
+    return false;
+}
+
+static void paint_box_self(Layout *layout, Painter *p, const Box *box)
+{
+    if (box->kind == BOX_WORD || box->kind == BOX_SPACE) {
+        if (!box->skip && box->style->visible)
+            draw_text(p, box, box->text, box->style,
+                      (Rect){box->x, box->y, box->width, box->height});
+        return;
+    }
+    if (box->kind == BOX_BREAK) return;
+    if (!box->style->visible) return;
+    bool inline_element = box->kind == BOX_ELEMENT && box->style->display == DISPLAY_INLINE;
+    if (inline_element) {
+        for (int i = 0; i < box->fragment_count; ++i)
+            draw_background(layout, p, box, box->fragments[i]);
+    } else {
+        Rect r = border_box(box);
+        draw_background(layout, p, box, r);
+        draw_borders(p, box, r);
+        if (box->style->display == DISPLAY_LIST_ITEM) draw_marker(p, box);
+        if (box->image && !p->collecting &&
+            !(box->y > p->scroll_y + p->band_height || box->y + box->height < p->scroll_y))
+            d_render_draw_image(p->renderer,
+                                on_surface(p, (Rect){box->x, box->y, box->width, box->height}),
+                                box->image->pixels, box->image->width, box->image->height);
+    }
+}
+
+static bool box_clip_rect(const Box *box, const Painter *p, Rect *inner)
+{
+    if (!box || p->collecting || !box->style->overflow_hidden) return false;
+    if (box->kind == BOX_ELEMENT && box->style->display == DISPLAY_INLINE) return false;
+    Rect r = border_box(box);
+    *inner = (Rect){r.x + box->border[EDGE_LEFT], r.y + box->border[EDGE_TOP],
+                    r.width - box->border[EDGE_LEFT] - box->border[EDGE_RIGHT],
+                    r.height - box->border[EDGE_TOP] - box->border[EDGE_BOTTOM]};
+    return true;
+}
+
+typedef struct {
+    const Box *box;
+    int z;
+    size_t order;
+} StackItem;
+
+static void collect_stacking_items(const Box *box, StackItem **items, size_t *count,
+                                   size_t *capacity, size_t *order, int depth)
+{
+    if (depth >= LAYOUT_DEPTH_MAX) return;
+    for (const Box *child = box->first; child; child = child->next) {
+        if (box_creates_stacking_context(child)) {
+            d_vec_reserve((void **)items, capacity, *count, sizeof(**items), *count + 1);
+            (*items)[*count] = (StackItem){child,
+                child->style->z_index_set ? child->style->z_index : 0, (*order)++};
+            ++*count;
+        } else {
+            collect_stacking_items(child, items, count, capacity, order, depth + 1);
+        }
+    }
+}
+
+static int compare_stack_items(const void *a, const void *b)
+{
+    const StackItem *x = a, *y = b;
+    if (x->z != y->z) return x->z < y->z ? -1 : 1;
+    return x->order < y->order ? -1 : x->order > y->order;
+}
+
+static bool stack_item_contains(const StackItem *items, size_t count, const Box *box)
+{
+    for (size_t i = 0; i < count; ++i)
+        if (items[i].box == box) return true;
+    return false;
+}
+
+static void paint_box(Layout *layout, Painter *p, const Box *box, int depth);
+
+static void paint_in_flow(Layout *layout, Painter *p, const Box *box,
+                          const StackItem *items, size_t item_count, int depth)
+{
+    if (depth >= LAYOUT_DEPTH_MAX) return;
+    if (box_creates_stacking_context(box) ||
+        stack_item_contains(items, item_count, box))
+        return;
+    paint_box_self(layout, p, box);
+    if (box->kind == BOX_WORD || box->kind == BOX_SPACE || box->kind == BOX_BREAK) return;
+    Rect clip_rect;
+    bool clip = box_clip_rect(box, p, &clip_rect);
+    if (clip) d_render_set_clip(p->renderer, on_surface(p, clip_rect));
+    for (const Box *child = box->first; child; child = child->next)
+        paint_in_flow(layout, p, child, items, item_count, depth + 1);
+    if (clip) d_render_del_clip(p->renderer);
+}
+
+static void paint_stacking_context(Layout *layout, Painter *p, const Box *context, int depth)
+{
+    if (depth >= LAYOUT_DEPTH_MAX) return;
+    paint_box_self(layout, p, context);
+    Rect clip_rect;
+    bool clip = box_clip_rect(context, p, &clip_rect);
+    if (clip) d_render_set_clip(p->renderer, on_surface(p, clip_rect));
+    StackItem *items = NULL;
+    size_t count = 0, capacity = 0, order = 0;
+    collect_stacking_items(context, &items, &count, &capacity, &order, depth + 1);
+    qsort(items, count, sizeof(*items), compare_stack_items);
+    size_t negative_end = 0;
+    while (negative_end < count && items[negative_end].z < 0) ++negative_end;
+    for (size_t i = 0; i < negative_end; ++i)
+        paint_box(layout, p, items[i].box, depth + 1);
+    for (const Box *child = context->first; child; child = child->next)
+        paint_in_flow(layout, p, child, items, count, depth + 1);
+    for (size_t i = negative_end; i < count; ++i)
+        paint_box(layout, p, items[i].box, depth + 1);
+    free(items);
+    if (clip) d_render_del_clip(p->renderer);
+}
+
 static void paint_box(Layout *layout, Painter *p, const Box *box, int depth)
 {
     if (depth >= LAYOUT_DEPTH_MAX) return;
@@ -3941,103 +4201,11 @@ static void paint_box(Layout *layout, Painter *p, const Box *box, int depth)
         sticky_dy = sticky_offset_y(p, box);
         if (sticky_dy) move_box((Box *)box, 0, sticky_dy, 0);
     }
-    if (!box->style->visible && box->kind != BOX_WORD && box->kind != BOX_SPACE) {
-        paint_children(layout, p, box, depth + 1);
-        if (sticky_dy) move_box((Box *)box, 0, -sticky_dy, 0);
-        return;
-    }
-    switch (box->kind) {
-    case BOX_WORD:
-    case BOX_SPACE:
-        if (!box->skip && box->style->visible)
-            draw_text(p, box, box->text, box->style, (Rect){box->x, box->y, box->width, box->height});
-        return;
-    case BOX_BREAK:
-        return;
-    default:
-        break;
-    }
-    bool inline_element = box->kind == BOX_ELEMENT && box->style->display == DISPLAY_INLINE;
-    if (inline_element) {
-        for (int i = 0; i < box->fragment_count; ++i) draw_background(layout, p, box, box->fragments[i]);
-    } else {
-        Rect r = border_box(box);
-        draw_background(layout, p, box, r);
-        draw_borders(p, box, r);
-        if (box->style->display == DISPLAY_LIST_ITEM) draw_marker(p, box);
-        if (box->image && !p->collecting &&
-            !(box->y > p->scroll_y + p->band_height || box->y + box->height < p->scroll_y))
-            d_render_draw_image(p->renderer, on_surface(p, (Rect){box->x, box->y, box->width, box->height}),
-                                box->image->pixels, box->image->width, box->image->height);
-    }
-    bool clip = box->style->overflow_hidden && !inline_element && !p->collecting;
-    if (clip) {
-        Rect r = border_box(box);
-        Rect inner = {r.x + box->border[EDGE_LEFT], r.y + box->border[EDGE_TOP],
-                      r.width - box->border[EDGE_LEFT] - box->border[EDGE_RIGHT],
-                      r.height - box->border[EDGE_TOP] - box->border[EDGE_BOTTOM]};
-        d_render_set_clip(p->renderer, on_surface(p, inner));
-    }
-    paint_children(layout, p, box, depth + 1);
-    if (clip) d_render_del_clip(p->renderer);
+    if (box_creates_stacking_context(box))
+        paint_stacking_context(layout, p, box, depth);
+    else
+        paint_in_flow(layout, p, box, NULL, 0, depth);
     if (sticky_dy) move_box((Box *)box, 0, -sticky_dy, 0);
-}
-
-static void paint_children(Layout *layout, Painter *p, const Box *box, int depth)
-{
-    bool any_z = false, any_positioned = false;
-    for (const Box *child = box->first; child; child = child->next) {
-        if (child->style->z_index_set && child->style->z_index != 0) any_z = true;
-        if (child->style->position != POS_STATIC) any_positioned = true;
-    }
-    if (!any_z && !any_positioned) {
-        for (const Box *child = box->first; child; child = child->next)
-            paint_box(layout, p, child, depth);
-        return;
-    }
-    if (!any_z) {
-        for (const Box *child = box->first; child; child = child->next)
-            if (child->style->position == POS_STATIC) paint_box(layout, p, child, depth);
-        for (const Box *child = box->first; child; child = child->next)
-            if (child->style->position != POS_STATIC) paint_box(layout, p, child, depth);
-        return;
-    }
-    int last = INT_MIN;
-    for (;;) {
-        int next = INT_MAX;
-        for (const Box *child = box->first; child; child = child->next) {
-            int z = child->style->z_index_set ? child->style->z_index : 0;
-            if (z < 0 && z > last && z < next) next = z;
-        }
-        if (next == INT_MAX) break;
-        for (const Box *child = box->first; child; child = child->next) {
-            int z = child->style->z_index_set ? child->style->z_index : 0;
-            if (z == next) paint_box(layout, p, child, depth);
-        }
-        last = next;
-    }
-    for (const Box *child = box->first; child; child = child->next) {
-        int z = child->style->z_index_set ? child->style->z_index : 0;
-        if (z == 0 && child->style->position == POS_STATIC) paint_box(layout, p, child, depth);
-    }
-    for (const Box *child = box->first; child; child = child->next) {
-        int z = child->style->z_index_set ? child->style->z_index : 0;
-        if (z == 0 && child->style->position != POS_STATIC) paint_box(layout, p, child, depth);
-    }
-    last = 0;
-    for (;;) {
-        int next = INT_MAX;
-        for (const Box *child = box->first; child; child = child->next) {
-            int z = child->style->z_index_set ? child->style->z_index : 0;
-            if (z > last && z < next) next = z;
-        }
-        if (next == INT_MAX) break;
-        for (const Box *child = box->first; child; child = child->next) {
-            int z = child->style->z_index_set ? child->style->z_index : 0;
-            if (z == next) paint_box(layout, p, child, depth);
-        }
-        last = next;
-    }
 }
 
 /* Block boxes in document order, numbered from 1: the identity a text run

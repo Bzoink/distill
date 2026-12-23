@@ -315,6 +315,34 @@ static void test_font_spacing(void)
     d_page_destroy(page);
 }
 
+static void test_font_features(void)
+{
+    const char *html =
+        "<!doctype html><style>html,body{margin:0}"
+        "body{font-family:'Source Serif 4';font-size:32px;line-height:40px}"
+        "p{margin:0}.noliga{font-variant-ligatures:none}"
+        ".frac{font-variant-numeric:diagonal-fractions}"
+        ".smcp{font-feature-settings:'smcp' 1}</style>"
+        "<p>fifi</p><p class='noliga'>fifi</p>"
+        "<p>1/2</p><p class='frac'>1/2</p>"
+        "<p>Hello</p><p class='smcp'>Hello</p>";
+    DPage *page = d_page_create(html, 600, 500, DISTILL_TEST_FONT_DIR);
+    assert(page);
+    Runs runs = runs_of(page);
+    const DTextBox *fifi[2] = {NULL, NULL}, *half[2] = {NULL, NULL}, *hello[2] = {NULL, NULL};
+    for (size_t i = 0; i < runs.count; ++i) {
+        const char *text = runs.items[i].text;
+        if (!strcmp(text, "fifi")) { if (!fifi[0]) fifi[0] = &runs.items[i]; else fifi[1] = &runs.items[i]; }
+        else if (!strcmp(text, "1/2")) { if (!half[0]) half[0] = &runs.items[i]; else half[1] = &runs.items[i]; }
+        else if (!strcmp(text, "Hello")) { if (!hello[0]) hello[0] = &runs.items[i]; else hello[1] = &runs.items[i]; }
+    }
+    assert(fifi[0] && fifi[1] && fifi[1]->width > fifi[0]->width);
+    assert(half[0] && half[1] && half[1]->width < half[0]->width);
+    assert(hello[0] && hello[1] && hello[1]->width > hello[0]->width);
+    runs_free(&runs);
+    d_page_destroy(page);
+}
+
 static void test_supports_and_layers(void)
 {
     const char *html =
@@ -382,6 +410,46 @@ static void test_sticky_scroll_paint(void)
     d_page_destroy(page);
 }
 
+static uint32_t page_pixel(DPage *page, int x, int y)
+{
+    assert(d_page_paint(page, 0));
+    DRenderPixels pixels;
+    assert(d_page_pixels(page, &pixels) && pixels.data && pixels.stride >= pixels.width * 4);
+    const unsigned char *row = (const unsigned char *)pixels.data + (size_t)y * (size_t)pixels.stride;
+    return ((const uint32_t *)row)[x];
+}
+
+static void test_stacking_context_tree_paint(void)
+{
+    const char *bubbling =
+        "<!doctype html><style>html,body{margin:0}"
+        ".wrap{position:relative;width:100px;height:100px}"
+        ".holder{}"
+        ".low{position:absolute;left:0;top:0;width:60px;height:60px;background:#ff0000;z-index:2}"
+        ".high{position:absolute;left:0;top:0;width:60px;height:60px;background:#00ff00;z-index:10}"
+        "</style><div class='wrap'><div class='holder'><div class='high'>H</div></div>"
+        "<div class='low'>L</div></div>";
+    DPage *page = d_page_create(bubbling, 200, 200, DISTILL_TEST_FONT_DIR);
+    assert(page);
+    uint32_t color = page_pixel(page, 40, 40);
+    assert(((color >> 8) & 0xff) > 200 && ((color >> 16) & 0xff) < 60);
+    d_page_destroy(page);
+
+    const char *nested =
+        "<!doctype html><style>html,body{margin:0}"
+        ".wrap{position:relative;width:100px;height:100px}"
+        ".parent{position:absolute;left:0;top:0;width:60px;height:60px;background:#ff0000;z-index:1}"
+        ".child{position:absolute;left:0;top:0;width:30px;height:30px;background:#00ff00;z-index:100}"
+        ".sibling{position:absolute;left:0;top:0;width:60px;height:60px;background:#0000ff;z-index:2}"
+        "</style><div class='wrap'><div class='parent'><div class='child'>C</div></div>"
+        "<div class='sibling'>S</div></div>";
+    page = d_page_create(nested, 200, 200, DISTILL_TEST_FONT_DIR);
+    assert(page);
+    color = page_pixel(page, 40, 40);
+    assert((color & 0xff) > 200 && ((color >> 16) & 0xff) < 60);
+    d_page_destroy(page);
+}
+
 static void test_stacking_order_paint(void)
 {
     const char *html =
@@ -414,8 +482,10 @@ int main(void)
     test_table_spans();
     test_supports_and_layers();
     test_font_spacing();
+    test_font_features();
     test_sticky_static_offset();
     test_sticky_scroll_paint();
+    test_stacking_context_tree_paint();
     test_stacking_order_paint();
     puts("layout phase6: ok");
     return 0;

@@ -51,6 +51,8 @@ struct DRenderFont {
     int x_height;
     int letter_spacing;
     int word_spacing;
+    hb_feature_t *features;
+    unsigned int feature_count;
     unsigned int decoration;
 };
 
@@ -380,6 +382,7 @@ void d_render_font_destroy(DRenderFont *font)
     if (!font) return;
     if (font->harfbuzz) hb_font_destroy(font->harfbuzz);
     if (font->face) FT_Done_Face(font->face);
+    free(font->features);
     free(font->font_bytes);
     free(font);
 }
@@ -391,6 +394,46 @@ void d_render_font_set_spacing(DRenderFont *font, int letter_spacing, int word_s
     font->word_spacing = word_spacing;
 }
 
+void d_render_font_set_features(DRenderFont *font, const char *features)
+{
+    if (!font) return;
+    free(font->features);
+    font->features = NULL;
+    font->feature_count = 0;
+    if (!features || !*features) return;
+    const char *p = features;
+    while (*p) {
+        while (*p == ',' || *p == ' ' || *p == '\t') ++p;
+        if (!*p) break;
+        char tag[5] = {' ', ' ', ' ', ' ', '\0'};
+        int length = 0;
+        while (*p && *p != '=' && *p != ' ' && *p != '\t' && *p != ',' && length < 4)
+            tag[length++] = *p++;
+        while (*p && *p != '=' && *p != ',' && *p != ' ' && *p != '\t') ++p;
+        uint32_t value = 1;
+        while (*p == ' ' || *p == '\t') ++p;
+        if (*p == '=') {
+            ++p;
+            char *end = NULL;
+            long parsed = strtol(p, &end, 10);
+            if (end != p) { value = (uint32_t)parsed; p = end; }
+        }
+        while (*p && *p != ',') ++p;
+        if (length > 0) {
+            hb_feature_t *grown = realloc(font->features,
+                                          (font->feature_count + 1) * sizeof(*font->features));
+            if (!grown) break;
+            font->features = grown;
+            hb_feature_t feature;
+            feature.tag = HB_TAG(tag[0], tag[1], tag[2], tag[3]);
+            feature.value = value;
+            feature.start = HB_FEATURE_GLOBAL_START;
+            feature.end = HB_FEATURE_GLOBAL_END;
+            font->features[font->feature_count++] = feature;
+        }
+    }
+}
+
 static hb_glyph_info_t *shape_text(DRenderFont *font, const char *text,
                                    hb_glyph_position_t **positions, unsigned int *count)
 {
@@ -398,7 +441,7 @@ static hb_glyph_info_t *shape_text(DRenderFont *font, const char *text,
     if (!buffer) return NULL;
     hb_buffer_add_utf8(buffer, text ? text : "", -1, 0, -1);
     hb_buffer_guess_segment_properties(buffer);
-    hb_shape(font->harfbuzz, buffer, NULL, 0);
+    hb_shape(font->harfbuzz, buffer, font->features, font->feature_count);
     *count = hb_buffer_get_length(buffer);
     unsigned int position_count = 0;
     hb_glyph_position_t *buffer_positions = hb_buffer_get_glyph_positions(buffer, &position_count);

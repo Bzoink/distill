@@ -118,6 +118,7 @@ DRenderFont *d_render_font_create(DRenderContext *context, const char *face_name
                                   unsigned int decoration, DRenderFontMetrics *metrics);
 void d_render_font_destroy(DRenderFont *font);
 void d_render_font_set_spacing(DRenderFont *font, int letter_spacing, int word_spacing);
+void d_render_font_set_features(DRenderFont *font, const char *features);
 int d_render_text_width(DRenderFont *font, const char *text);
 /* Where a point falls in a run, and where a character sits in it. Both answer
    in cluster steps rather than bytes: a ligature is one place to stand and a
