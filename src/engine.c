@@ -6838,7 +6838,9 @@ static void load_inline_style_imports(Engine *engine, CssImportState *state)
         if (text && css_contains_import(text)) {
             DBuffer expanded;
             dbuf_init(&expanded);
-            css_expand_text(engine, text, strlen(text), base, 0, state, &expanded);
+            /* An inline style block is itself the top-level sheet: its first
+               import occupies depth zero, matching a linked stylesheet. */
+            css_expand_text(engine, text, strlen(text), base, -1, state, &expanded);
             const char *result = expanded.data ? expanded.data : "";
             if (expanded.length != strlen(text) || memcmp(result, text, expanded.length) != 0)
                 JS_SetPropertyStr(engine->context, node, "textContent",

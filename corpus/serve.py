@@ -101,6 +101,38 @@ class CorpusHandler(SimpleHTTPRequestHandler):
                 f"#depth-{depth} {{ height: {10 + depth}px; }}"
             )
             return
+        if route.path == "/auth-long-header":
+            challenge = 'Basic realm="' + ("A" * 2000) + '"\tX'
+            self._send_body(401, "text/html; charset=utf-8",
+                            b"<!doctype html><title>Authentication</title><p>AUTH-REQUIRED-LONG</p>",
+                            challenge)
+            return
+        if route.path.startswith("/iframe-deep/"):
+            name = route.path.rsplit("/", 1)[-1]
+            try:
+                depth = int(name.removesuffix(".html"))
+            except ValueError:
+                self.send_error(404)
+                return
+            if depth < 0 or depth > 5:
+                self.send_error(404)
+                return
+            child = (f'<iframe src="/iframe-deep/{depth + 1}.html"></iframe>'
+                     if depth < 5 else "")
+            page = (
+                f"<!doctype html><meta charset=\"utf-8\"><title>Deep frame {depth}</title>"
+                f"<body><p>IFRAME-DEEP-{depth}</p>{child}</body>"
+            ).encode("utf-8")
+            self._send_body(200, "text/html; charset=utf-8", page)
+            return
+        if route.path == "/iframe-large.html":
+            padding = "x" * (600 * 1024)
+            page = (
+                "<!doctype html><meta charset=\"utf-8\"><title>Large frame</title>"
+                "<body><p>IFRAME-LARGE-SECRET</p><!--" + padding + "--></body>"
+            ).encode("utf-8")
+            self._send_body(200, "text/html; charset=utf-8", page)
+            return
         if route.path == "/auth-subresource":
             if not self._basic_authorized():
                 self._auth_page(401, "AUTH-REQUIRED-BASIC", 'Basic realm="Distill Basic"')

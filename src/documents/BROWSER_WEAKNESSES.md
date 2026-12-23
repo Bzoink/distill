@@ -367,14 +367,18 @@ These are not required to close the original plan, but are useful next steps.
     - Saved HTTP auth credentials still use the per-run credential cache;
       a keyring or persistent credential store remains a future option.
 
-11. **Additional automated coverage**
-    - Run the framebuffer, TUI and paint gates in CI if they are not already
-      part of the pipeline.
-    - Add limit/fuzz tests for CSS import chains, iframe depth and size, cookie
-      parsing and authentication headers.
+11. **Implemented: Additional automated coverage**
+    - Added a Linux GitHub Actions workflow that builds the vendored
+      dependencies and runs CTest plus the engine, extraction, TUI, framebuffer,
+      paint and desktop-shell gates.
+    - Added deterministic smoke fuzzing for cookie parsing, CSS/HTML layout and
+      form builders (`distill-fuzz-smoke` and `distill-cookie`).
+    - Added limit fixtures for inline CSS `@import` depth/size and iframe
+      depth/size, plus bounded/sanitized long and tabbed authentication
+      challenges.
 
 ### Recommended next order
 
-1. Additional automated coverage and fuzzing.
-2. Variable-font axes, stretch and remaining stacking-context features.
-3. Keyring or persistent HTTP-auth credential store.
+1. Variable-font axes, stretch and remaining stacking-context features.
+2. Keyring or persistent HTTP-auth credential store.
+3. Continue extending fuzz coverage as new browser APIs land.

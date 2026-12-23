@@ -168,6 +168,71 @@ static void test_samesite_metadata_and_request_string(void)
     d_cookie_metadata_free(&meta);
 }
 
+static unsigned int fuzz_next(unsigned int *state)
+{
+    *state = *state * 1664525u + 1013904223u;
+    return *state;
+}
+
+static void fuzz_string(unsigned int *state, char *out, size_t capacity)
+{
+    static const char alphabet[] =
+        "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+        "=;:,.\"'\\ \t\r\n/[]()%_-\x01\x7f";
+    size_t length = fuzz_next(state) % (capacity - 1);
+    for (size_t i = 0; i < length; ++i)
+        out[i] = alphabet[fuzz_next(state) % (sizeof(alphabet) - 1)];
+    out[length] = '\0';
+}
+
+static void test_parser_fuzz(void)
+{
+    unsigned int state = 0x5eed1234u;
+    char input[128];
+    char host[64];
+    char path[64];
+    struct curl_slist *list = NULL;
+    size_t list_length = 0;
+    DCookieMetadata metadata = {0};
+    for (int iteration = 0; iteration < 1500; ++iteration) {
+        fuzz_string(&state, input, sizeof(input));
+        fuzz_string(&state, host, sizeof(host));
+        fuzz_string(&state, path, sizeof(path));
+        if (!*host) strcpy(host, "example.com");
+        if (!*path) strcpy(path, "/");
+        bool secure = (fuzz_next(&state) & 1) != 0;
+        DCookieSameSite samesite = D_COOKIE_SAMESITE_LAX;
+        char *line = (fuzz_next(&state) & 1)
+                         ? d_cookie_script_line(input, host, path, secure, 1000, &samesite)
+                         : d_cookie_server_line(input, host, path, secure, 1000, &samesite);
+        if (line) {
+            assert(strchr(line, '\n') == NULL && strchr(line, '\r') == NULL);
+            int tabs = 0;
+            for (const char *at = line; *at; ++at) if (*at == '\t') ++tabs;
+            assert(tabs == 6);
+            d_cookie_metadata_record_line(&metadata, line, samesite);
+            if ((fuzz_next(&state) % 8) == 0) {
+                list = curl_slist_append(list, line);
+                ++list_length;
+                if (list_length > 32) {
+                    curl_slist_free_all(list);
+                    list = NULL;
+                    list_length = 0;
+                }
+            }
+            free(line);
+        }
+        char *visible = d_cookie_visible_string(list, "example.com", "/", true, 1000);
+        char *request = d_cookie_request_string(list, "example.com", "/", true, 1000,
+                                                (fuzz_next(&state) & 1) != 0, &metadata);
+        assert(strchr(visible, '\n') == NULL && strchr(request, '\n') == NULL);
+        free(visible);
+        free(request);
+    }
+    curl_slist_free_all(list);
+    d_cookie_metadata_free(&metadata);
+}
+
 int main(void)
 {
     test_httponly_hidden();
@@ -175,6 +240,7 @@ int main(void)
     test_domain_and_path_rules();
     test_script_cookie_attributes();
     test_samesite_metadata_and_request_string();
+    test_parser_fuzz();
     puts("cookie: ok");
     return 0;
 }

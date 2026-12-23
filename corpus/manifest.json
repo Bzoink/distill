@@ -2025,6 +2025,31 @@
       ]
     },
     {
+      "id": "82-iframe-limits",
+      "path": "82-iframe-limits.html",
+      "gate": true,
+      "plan_section": "Navigation and documents",
+      "exercises": ["iframe-depth-limit", "iframe-size-limit"],
+      "why": "Iframe merging stops at its depth and size bounds: a nested chain is merged only as far as the depth limit and an oversized frame is skipped.",
+      "assertions": [
+        {"stage": "dom", "selector": "#content", "expect": "IFRAME-LIMITS-MAIN"},
+        {"stage": "extract", "path": "readability.textContent", "expect": "IFRAME-DEEP-0"},
+        {"stage": "extract", "path": "readability.textContent", "expect": "IFRAME-DEEP-1"},
+        {"stage": "extract", "path": "readability.textContent", "expect_absent": ["IFRAME-DEEP-2", "IFRAME-LARGE-SECRET"]}
+      ]
+    },
+    {
+      "id": "81-css-inline-import-limits",
+      "path": "81-css-inline-import-limits.html",
+      "gate": true,
+      "plan_section": "CSS and extraction fidelity",
+      "exercises": ["css-inline-import-depth-limit", "css-inline-import-size-limit"],
+      "why": "Recursive @import resolution inside an inline style block stops at the same depth and size bounds as linked stylesheets.",
+      "assertions": [
+        {"stage": "dom", "selector": "#content", "expect": "CSS-INLINE-IMPORT-LIMITS-OK"}
+      ]
+    },
+    {
       "id": "80-iframe-policy",
       "path": "80-iframe-policy.html",
       "gate": true,

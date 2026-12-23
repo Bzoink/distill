@@ -92,7 +92,9 @@ static char *cookie_build_line(const char *assignment, const char *host,
                                bool from_script, DCookieSameSite *samesite_out)
 {
     if (!assignment || !host || !*host) return NULL;
-    if (cookie_has_control(assignment)) return NULL;
+    if (cookie_has_control(assignment) || cookie_has_control(host) ||
+        (request_path && cookie_has_control(request_path)))
+        return NULL;
     if (samesite_out) *samesite_out = D_COOKIE_SAMESITE_LAX;
 
     char *copy = d_strdup(assignment);

@@ -418,6 +418,15 @@ if(DISTILL_HAVE_RENDERER)
     distill_enable_assertions(distill-layout-phase6-test)
     add_test(NAME distill-layout-phase6 COMMAND distill-layout-phase6-test)
 
+    add_executable(distill-fuzz-smoke-test tests/fuzz_smoke_test.c)
+    target_compile_definitions(distill-fuzz-smoke-test PRIVATE
+        DISTILL_TEST_FONT_DIR="${CMAKE_SOURCE_DIR}/external/fonts"
+    )
+    target_link_libraries(distill-fuzz-smoke-test PRIVATE
+        distill-layout distill-render-core distill-paint distill-shell)
+    distill_enable_assertions(distill-fuzz-smoke-test)
+    add_test(NAME distill-fuzz-smoke COMMAND distill-fuzz-smoke-test)
+
     add_library(distill-layout-defect STATIC ${DISTILL_LAYOUT_SOURCES})
     target_compile_definitions(distill-layout-defect PRIVATE DISTILL_LAYOUT_DEFECT=1)
     target_include_directories(distill-layout-defect PUBLIC ${DISTILL_LAYOUT_INCLUDES})

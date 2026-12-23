@@ -998,6 +998,17 @@ def check_http_auth(engine, port, cap_ms, timeout_s):
                 failures.append(f"{label} did not name the auth challenge")
             if password in r.stdout or password in r.stderr or "wrong-secret" in r.stderr:
                 failures.append(f"{label} leaked the password into output")
+        cmd = [engine, "--url", f"http://127.0.0.1:{port}/auth-long-header", "--dump-dom",
+               "--script-cap-ms", str(cap_ms)]
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s)
+        except subprocess.TimeoutExpired:
+            failures.append("auth-long-header timed out")
+        else:
+            auth_lines = [line for line in r.stdout.splitlines() if line.startswith("auth ")]
+            if (r.returncode != 6 or len(auth_lines) != 1 or len(auth_lines[0]) > 1200 or
+                    "\t" in auth_lines[0] or "Basic realm=" not in auth_lines[0]):
+                failures.append("a long or tabbed authentication challenge is not sanitized or bounded")
     return failures
 
 
