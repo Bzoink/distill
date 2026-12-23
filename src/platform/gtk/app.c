@@ -4401,6 +4401,10 @@ static void app_activate(GtkApplication *application, gpointer opaque)
     g_signal_connect(find_previous, "clicked", G_CALLBACK(find_previous_clicked), app);
     g_signal_connect(find_next, "clicked", G_CALLBACK(find_next_clicked), app);
     g_signal_connect_swapped(find_close_button, "clicked", G_CALLBACK(find_close), app);
+    /* The find bar is opened explicitly with Ctrl+F. Without no_show_all the
+       window-wide show_all below makes it visible on every launch and puts
+       its entry in the focus chain ahead of the address bar. */
+    gtk_widget_set_no_show_all(app->find_bar, TRUE);
     gtk_widget_hide(app->find_bar);
     select_zoom(app, saved_zoom);
     update_form_style(app, saved_theme, saved_zoom);
@@ -4475,6 +4479,8 @@ static void app_activate(GtkApplication *application, gpointer opaque)
     gtk_box_pack_start(GTK_BOX(status_row), app->status, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(root), status_row, FALSE, FALSE, 0);
     gtk_widget_show_all(app->window);
+    gtk_widget_hide(app->find_bar);
+    gtk_widget_grab_focus(app->url_entry);
     /* A URL on the command line is what the reader asked for now; the setting
        is what they asked for in general, and only stands in when there is no
        other instruction. */
