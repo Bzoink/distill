@@ -125,6 +125,7 @@ typedef struct {
     char *engine;
     char *session_file;
     char *storage_file;
+    bool private_session;
     int search_cycle;
 
     DShellNav nav;
@@ -354,6 +355,7 @@ static void load_settings(char **start)
     if (!value || !*value || !strcmp(value, "welcome")) *start = welcome_page();
     else if (!strcmp(value, "blank")) *start = NULL;
     else *start = d_strdup(value);
+    tui.private_session = d_settings_private_session(settings);
     d_settings_free(settings);
 }
 
@@ -363,6 +365,48 @@ static void save_theme(void)
     d_settings_set(settings, "browser", "theme", tui.theme);
     if (!d_settings_save(settings)) set_status("Could not save the settings file");
     d_settings_free(settings);
+}
+
+static void refresh_profile_paths(void)
+{
+    free(tui.session_file);
+    free(tui.storage_file);
+    if (tui.private_session) {
+        tui.session_file = d_cat2(run_directory, "/cookies.txt");
+        tui.storage_file = d_cat2(run_directory, "/storage.json");
+    } else {
+        tui.session_file = d_settings_cookies_path();
+        tui.storage_file = d_settings_storage_path();
+    }
+}
+
+static void save_private_session(void)
+{
+    DSettings *settings = d_settings_load(NULL);
+    d_settings_set(settings, "browser", "private-session", tui.private_session ? "true" : "false");
+    if (!d_settings_save(settings)) set_status("Could not save the settings file");
+    d_settings_free(settings);
+}
+
+static void toggle_private_session(void)
+{
+    tui.private_session = !tui.private_session;
+    save_private_session();
+    refresh_profile_paths();
+    if (tui.private_session) {
+        if (tui.session_file) d_fs_remove(tui.session_file);
+        if (tui.storage_file) d_fs_remove(tui.storage_file);
+    }
+    set_status("Private session: %s", tui.private_session ? "on" : "off");
+}
+
+static void clear_cookies(void)
+{
+    if (tui.nav.active) d_nav_cancel(&tui.nav);
+    bool ok = d_settings_clear_cookies();
+    if (tui.private_session && tui.session_file && d_fs_exists(tui.session_file))
+        ok = d_fs_remove(tui.session_file) && ok;
+    set_status(ok ? "Cookies cleared" : "Could not clear cookies");
 }
 
 /* ---- the page ------------------------------------------------------------ */
@@ -1729,6 +1773,8 @@ static const HelpGroup help_groups[] = {
                   {"Esc", "close"}}},
     {"Distill", {{"t", "change the theme"},
                  {"e", "change the search engine"},
+                 {"p", "private session"},
+                 {"C", "clear cookies"},
                  {"?", "these keys"},
                  {"q", "quit"}}},
 };
@@ -2249,6 +2295,8 @@ static void page_key(const struct tb_event *event)
     }
     case 'e': search_engine_next(); break;
     case 'm': toggle_mode(); break;
+    case 'p': toggle_private_session(); break;
+    case 'C': clear_cookies(); break;
     case '?': tui.help = true; tui.help_scroll = 0; break;
     case 'q': tui.quit = true; break;
     default: break;
@@ -2416,8 +2464,7 @@ int main(int argc, char **argv)
     free(directory);
     /* The engine and media transfers put their temporary files here too. */
     d_proc_set_environment("TMPDIR", run_directory);
-    tui.session_file = d_settings_cookies_path();
-    tui.storage_file = d_settings_storage_path();
+    refresh_profile_paths();
     if (!terminal_open()) { free(start); return 1; }
 
     if (url_argument) {
@@ -2484,6 +2531,10 @@ int main(int argc, char **argv)
     auth_clear();
     page_free_state(&tui.page);
     d_app_history_clear(&tui.history, dispose_history_page);
+    if (tui.private_session) {
+        if (tui.session_file) d_fs_remove(tui.session_file);
+        if (tui.storage_file) d_fs_remove(tui.storage_file);
+    }
     free(tui.session_file);
     free(tui.storage_file);
     /* Empty by now if nothing leaked; a failure here is a leak to find. */

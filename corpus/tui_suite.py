@@ -421,6 +421,48 @@ def run(binary, base):
     finally:
         t.close()
 
+    # Profile controls: clear the profile cookie jar and toggle private
+    # sessions without touching the shared suite profile.
+    profile_home = tempfile.mkdtemp(prefix="distill-profile-")
+    profile_config = os.path.join(profile_home, "config", "distill")
+    os.makedirs(profile_config, exist_ok=True)
+    cookies_path = os.path.join(profile_config, "cookies.txt")
+    with open(cookies_path, "w", encoding="utf-8") as handle:
+        handle.write("# Netscape HTTP Cookie File\n")
+    os.chmod(cookies_path, 0o600)
+    t = Terminal(binary, f"{base}/09-article.html", env=None, home=profile_home)
+    try:
+        check(t.wait_for("A careful reader"), "profile test page renders", t.text()[:200])
+        t.send("C")
+        check(t.wait_for("Cookies cleared"), "C clears the profile cookie jar", t.text()[:300])
+        check(not os.path.exists(cookies_path), "clearing cookies removes the jar file")
+        t.send("p")
+        check(t.wait_for("Private session: on"), "p enables a private session", t.text()[:300])
+        settings_path = os.path.join(profile_config, "settings.ini")
+        check(os.path.exists(settings_path) and
+              "private-session=true" in open(settings_path, encoding="utf-8").read(),
+              "the private-session setting is saved")
+        t.send("p")
+        check(t.wait_for("Private session: off"), "p disables the private session", t.text()[:300])
+        t.quit()
+    finally:
+        t.close()
+
+    private_home = tempfile.mkdtemp(prefix="distill-private-")
+    private_config = os.path.join(private_home, "config", "distill")
+    os.makedirs(private_config, exist_ok=True)
+    with open(os.path.join(private_config, "settings.ini"), "w", encoding="utf-8") as handle:
+        handle.write("[browser]\nprivate-session=true\n")
+    t = Terminal(binary, f"{base}/cookie-contract", env=None, home=private_home)
+    try:
+        check(t.wait_for("COOKIE-CONTRACT-OK"), "a private-session page renders", t.text()[:300])
+        t.quit()
+    finally:
+        t.close()
+    check(not os.path.exists(os.path.join(private_config, "cookies.txt")) and
+          not os.path.exists(os.path.join(private_config, "storage.json")),
+          "a private session leaves no profile cookie or storage file")
+
     # Cross-document history: a page calling history.back() reaches the
     # previous page in the shell's history.
     t = term(f"{base}/09-article.html")

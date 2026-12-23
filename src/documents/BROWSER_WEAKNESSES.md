@@ -357,10 +357,15 @@ These are not required to close the original plan, but are useful next steps.
      credentials is reported to the shell so it can prompt and retry the page;
      credentials are never logged or placed in argv.
 
-10. **Cookie/profile UX**
-    - Add explicit clear-cookies and private-session controls.
-    - Consider a keyring or credential-store option for saved HTTP auth
-      credentials.
+10. **Implemented: Cookie/profile UX**
+    - Added explicit clear-cookies and private-session controls in the TUI
+      (`p` / `C`), framebuffer menu and GTK menu.
+    - Private sessions keep cookies and localStorage in per-run temporary files
+      removed on exit and are saved as `[browser] private-session`.
+    - Clearing cookies cancels the live session first so the old engine cannot
+      recreate the jar.
+    - Saved HTTP auth credentials still use the per-run credential cache;
+      a keyring or persistent credential store remains a future option.
 
 11. **Additional automated coverage**
     - Run the framebuffer, TUI and paint gates in CI if they are not already
@@ -370,6 +375,6 @@ These are not required to close the original plan, but are useful next steps.
 
 ### Recommended next order
 
-1. Cookie/profile UX.
-2. Additional automated coverage and fuzzing.
-3. Variable-font axes, stretch and remaining stacking-context features.
+1. Additional automated coverage and fuzzing.
+2. Variable-font axes, stretch and remaining stacking-context features.
+3. Keyring or persistent HTTP-auth credential store.

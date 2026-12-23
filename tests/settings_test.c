@@ -157,11 +157,45 @@ static void test_profile_paths(void)
     else unsetenv("XDG_CONFIG_HOME");
 }
 
+static void test_profile_controls(void)
+{
+    char *previous = getenv("XDG_CONFIG_HOME") ? strdup(getenv("XDG_CONFIG_HOME")) : NULL;
+    setenv("XDG_CONFIG_HOME", directory, 1);
+    char *cookies = d_settings_cookies_path();
+    FILE *file = fopen(cookies, "w");
+    assert(file);
+    fputs("# cookie\n", file);
+    fclose(file);
+    struct stat info;
+    assert(stat(cookies, &info) == 0);
+    assert(d_settings_clear_cookies());
+    assert(stat(cookies, &info) != 0);
+    assert(d_settings_clear_cookies());
+    free(cookies);
+
+    char *path = path_in("controls.ini");
+    DSettings *settings = d_settings_load(path);
+    assert(!d_settings_private_session(settings));
+    d_settings_set(settings, "browser", "private-session", "true");
+    assert(d_settings_private_session(settings));
+    d_settings_set(settings, "browser", "private-session", "off");
+    assert(!d_settings_private_session(settings));
+    d_settings_set(settings, "browser", "private-session", "nonsense");
+    assert(!d_settings_private_session(settings));
+    d_settings_set(settings, "browser", "private-session", "yes");
+    assert(d_settings_private_session(settings));
+    d_settings_free(settings);
+    free(path);
+    if (previous) { setenv("XDG_CONFIG_HOME", previous, 1); free(previous); }
+    else unsetenv("XDG_CONFIG_HOME");
+}
+
 int main(void)
 {
     assert(mkdtemp(directory));
     test_round_trip_and_preservation();
     test_profile_paths();
+    test_profile_controls();
 #ifdef DISTILL_TEST_GLIB
     test_against_gkeyfile();
 #endif

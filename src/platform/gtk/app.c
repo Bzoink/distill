@@ -694,6 +694,26 @@ static int load_saved_zoom(void)
     return zoom;
 }
 
+static bool load_private_session_setting(void)
+{
+    GKeyFile *settings = load_browser_settings();
+    char *value = g_key_file_get_string(settings, "browser", "private-session", NULL);
+    g_key_file_free(settings);
+    bool enabled = value && (g_ascii_strcasecmp(value, "true") == 0 ||
+                             g_ascii_strcasecmp(value, "yes") == 0 ||
+                             g_ascii_strcasecmp(value, "on") == 0 || strcmp(value, "1") == 0);
+    g_free(value);
+    return enabled;
+}
+
+static void save_private_session_setting(bool enabled)
+{
+    GKeyFile *settings = load_browser_settings();
+    g_key_file_set_string(settings, "browser", "private-session", enabled ? "true" : "false");
+    save_browser_settings(settings);
+    g_key_file_free(settings);
+}
+
 static void save_theme(const char *theme)
 {
     if (!valid_theme_id(theme)) return;
@@ -927,15 +947,55 @@ static void add_arg(GPtrArray *arguments, const char *value)
    so a user who signs in is not signed out again by their next click. */
 static char *session_file = NULL;
 static char *storage_file = NULL;
+static bool private_session = false;
+static char *private_cookies_path = NULL;
+static char *private_storage_path = NULL;
+
+static char *private_temp_path(const char *template)
+{
+    GError *error = NULL;
+    char *path = NULL;
+    int descriptor = g_file_open_tmp(template, &path, &error);
+    if (descriptor < 0) {
+        if (error) g_error_free(error);
+        g_free(path);
+        return NULL;
+    }
+    close(descriptor);
+    return path;
+}
+
+static void private_paths_release(void)
+{
+    if (private_cookies_path) {
+        unlink(private_cookies_path);
+        g_free(private_cookies_path);
+        private_cookies_path = NULL;
+    }
+    if (private_storage_path) {
+        unlink(private_storage_path);
+        g_free(private_storage_path);
+        private_storage_path = NULL;
+    }
+}
+
+static void private_paths_init(void)
+{
+    if (!private_session) return;
+    if (!private_cookies_path) private_cookies_path = private_temp_path("distill-gtk-cookies-XXXXXX");
+    if (!private_storage_path) private_storage_path = private_temp_path("distill-gtk-storage-XXXXXX");
+}
 
 static const char *storage_file_path(void)
 {
+    if (private_session) { private_paths_init(); return private_storage_path; }
     if (!storage_file) storage_file = d_settings_storage_path();
     return storage_file;
 }
 
 static const char *session_file_path(void)
 {
+    if (private_session) { private_paths_init(); return private_cookies_path; }
     if (session_file) return session_file;
     session_file = d_settings_cookies_path();
     return session_file;
@@ -945,6 +1005,15 @@ static void session_file_release(void)
 {
     g_free(session_file);
     session_file = NULL;
+}
+
+static void refresh_profile_paths(void)
+{
+    session_file_release();
+    g_free(storage_file);
+    storage_file = NULL;
+    private_paths_release();
+    if (private_session) private_paths_init();
 }
 
 /* A submitted form may carry a password. Writing it to a private file keeps
@@ -3798,6 +3867,28 @@ static void search_engine_changed(GtkCheckMenuItem *item, gpointer opaque)
     }
 }
 
+static void private_session_toggled(GtkCheckMenuItem *item, gpointer opaque)
+{
+    App *app = opaque;
+    bool enabled = gtk_check_menu_item_get_active(item);
+    if (enabled == private_session) return;
+    private_session = enabled;
+    save_private_session_setting(private_session);
+    refresh_profile_paths();
+    set_status(app, private_session ? "Private session: on" : "Private session: off");
+}
+
+static void clear_cookies_clicked(GtkMenuItem *item, gpointer opaque)
+{
+    (void)item;
+    App *app = opaque;
+    if (app->session) app_end_session(app);
+    bool ok = d_settings_clear_cookies();
+    if (private_session && private_cookies_path && g_file_test(private_cookies_path, G_FILE_TEST_EXISTS))
+        ok = unlink(private_cookies_path) == 0 && ok;
+    set_status(app, ok ? "Cookies cleared" : "Could not clear cookies");
+}
+
 static GtkWidget *make_settings_button(App *app)
 {
     static const char *theme_ids[] = {"warm", "night", "paper"};
@@ -3894,6 +3985,15 @@ static GtkWidget *make_settings_button(App *app)
     gtk_menu_item_set_submenu(GTK_MENU_ITEM(start_item), start_menu);
     gtk_menu_shell_append(GTK_MENU_SHELL(menu), start_item);
 
+    GtkWidget *private_item = gtk_check_menu_item_new_with_label("Private session");
+    gtk_check_menu_item_set_active(GTK_CHECK_MENU_ITEM(private_item), private_session);
+    g_signal_connect(private_item, "toggled", G_CALLBACK(private_session_toggled), app);
+    gtk_menu_shell_append(GTK_MENU_SHELL(menu), private_item);
+
+    GtkWidget *clear_item = gtk_menu_item_new_with_label("Clear cookies");
+    g_signal_connect(clear_item, "activate", G_CALLBACK(clear_cookies_clicked), app);
+    gtk_menu_shell_append(GTK_MENU_SHELL(menu), clear_item);
+
     GtkWidget *button = gtk_menu_button_new();
     GtkWidget *icon = gtk_image_new_from_icon_name("preferences-system-symbolic",
                                                    GTK_ICON_SIZE_BUTTON);
@@ -3984,6 +4084,8 @@ static void app_activate(GtkApplication *application, gpointer opaque)
 {
     const char *initial_url = opaque;
     install_window_icon();
+    private_session = load_private_session_setting();
+    refresh_profile_paths();
     char *saved_theme = load_saved_theme();
     int saved_zoom = load_saved_zoom();
     App *app = g_new0(App, 1);
@@ -4829,5 +4931,6 @@ int main(int argc, char **argv)
     session_file_release();
     g_free(storage_file);
     storage_file = NULL;
+    private_paths_release();
     return result;
 }

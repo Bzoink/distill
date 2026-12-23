@@ -25,6 +25,8 @@ void d_settings_free(DSettings *settings);
 const char *d_settings_get(const DSettings *settings, const char *group, const char *key);
 int d_settings_get_int(const DSettings *settings, const char *group, const char *key,
                        int fallback);
+bool d_settings_get_bool(const DSettings *settings, const char *group, const char *key,
+                         bool fallback);
 
 void d_settings_set(DSettings *settings, const char *group, const char *key, const char *value);
 void d_settings_set_int(DSettings *settings, const char *group, const char *key, int value);
@@ -44,5 +46,11 @@ char *d_settings_storage_path(void);
 /* The sibling cookies.txt holding the private Netscape cookie jar used by the
    interactive shells; the directory is created when possible. Caller frees. */
 char *d_settings_cookies_path(void);
+
+/* True when [browser] private-session is enabled. */
+bool d_settings_private_session(const DSettings *settings);
+
+/* Remove the profile cookie jar, if present. True when it is gone afterward. */
+bool d_settings_clear_cookies(void);
 
 #endif

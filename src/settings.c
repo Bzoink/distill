@@ -198,6 +198,31 @@ int d_settings_get_int(const DSettings *settings, const char *group, const char 
     return (int)number;
 }
 
+bool d_settings_get_bool(const DSettings *settings, const char *group, const char *key,
+                         bool fallback)
+{
+    const char *value = d_settings_get(settings, group, key);
+    if (!value || !*value) return fallback;
+    if (d_ieq(value, "true") || d_ieq(value, "yes") || d_ieq(value, "on") || !strcmp(value, "1"))
+        return true;
+    if (d_ieq(value, "false") || d_ieq(value, "no") || d_ieq(value, "off") || !strcmp(value, "0"))
+        return false;
+    return fallback;
+}
+
+bool d_settings_private_session(const DSettings *settings)
+{
+    return d_settings_get_bool(settings, "browser", "private-session", false);
+}
+
+bool d_settings_clear_cookies(void)
+{
+    char *path = d_settings_cookies_path();
+    bool ok = !d_fs_exists(path) || d_fs_remove(path);
+    free(path);
+    return ok;
+}
+
 void d_settings_set(DSettings *settings, const char *group, const char *key, const char *value)
 {
     if (!settings || !group || !key) return;

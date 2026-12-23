@@ -284,6 +284,29 @@ def run(binary, base, defect=None):
     s = r.state(0)
     check(s.get("url", "").endswith("/09-article.html") and s.get("title") == "A careful reader",
           "location.href performs a real navigation", s)
+    # Profile controls: clear the cookie jar and toggle private sessions.
+    profile_home = tempfile.mkdtemp(prefix="distill-fb-profile-")
+    profile_config = os.path.join(profile_home, "config", "distill")
+    os.makedirs(profile_config, exist_ok=True)
+    cookies_path = os.path.join(profile_config, "cookies.txt")
+    with open(cookies_path, "w", encoding="utf-8") as handle:
+        handle.write("# Netscape HTTP Cookie File\n")
+    os.chmod(cookies_path, 0o600)
+    profile_env = dict(env, HOME=profile_home,
+                       XDG_CONFIG_HOME=os.path.join(profile_home, "config"),
+                       TMPDIR=profile_home)
+    r = Run(binary, f"{base}/09-article.html", [
+        "wait", "send C", "sleep 100", "STATE", "send p", "sleep 100", "STATE",
+        "send p", "sleep 100", "STATE", "quit"], profile_env, scratch)
+    s = r.states
+    if check(len(s) == 3, "the profile controls script ran", r.process.stderr[-300:]):
+        check("Cookies cleared" in (s[0].get("status") or "") and not os.path.exists(cookies_path),
+              "C clears the profile cookie jar", s[0].get("status"))
+        check("Private session: on" in (s[1].get("status") or ""),
+              "p enables a private session", s[1].get("status"))
+        check("Private session: off" in (s[2].get("status") or ""),
+              "p disables the private session", s[2].get("status"))
+
     block_env = dict(env, DISTILL_WINDOW_OPEN_POLICY="block")
     r = Run(binary, f"{base}/69-nav-open.html", ["wait", "sleep 200", "STATE", "quit"], block_env, scratch)
     s = r.state(0)
@@ -437,7 +460,7 @@ def run(binary, base, defect=None):
         menu = s[1].get("menu") or {}
         check(s[0].get("menu") is None and menu.get("open") == "settings" and
               [i["label"] for i in menu.get("items", [])] ==
-              ["Open externally", "Export page", "Theme", "Zoom", "Start page", "Search engine"] and
+              ["Open externally", "Export page", "Theme", "Zoom", "Private session", "Clear cookies", "Start page", "Search engine"] and
               menu["items"][0]["selected"],
               "F10 opens the settings menu with the desktop's items, the first selected", menu)
         closed, opened = r.shot("closed"), r.shot("open")
@@ -466,7 +489,7 @@ def run(binary, base, defect=None):
     geometry = r.state(0)
     menu = geometry.get("menu") or {}
     buttons = geometry.get("buttons") or {}
-    if check(len(menu.get("items", [])) == 6 and buttons.get("settings"), "the menu geometry was read", geometry):
+    if check(len(menu.get("items", [])) == 8 and buttons.get("settings"), "the menu geometry was read", geometry):
         sx, sy, sw, sh = buttons["settings"]
         cx, cy, cw, ch = buttons["sections"]
         theme = menu["items"][2]

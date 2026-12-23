@@ -96,6 +96,7 @@ typedef enum {
 
 typedef enum {
     ITEM_SUBMENU, ITEM_SECTION, ITEM_OPEN_EXTERNAL, ITEM_EXPORT, ITEM_THEME, ITEM_ZOOM, ITEM_START, ITEM_SEARCH,
+    ITEM_PRIVATE_SESSION, ITEM_CLEAR_COOKIES,
 } ItemKind;
 
 enum { MENU_ITEMS_MAX = 32 };
@@ -187,6 +188,7 @@ static struct {
     char *engine;
     char *session_file;
     char *storage_file;
+    bool private_session;
     DShellNav nav;
 
     PromptKind prompt;
@@ -971,6 +973,7 @@ static void load_settings(char **start)
     if (!value || !*value || !strcmp(value, "welcome")) *start = welcome_page();
     else if (!strcmp(value, "blank")) *start = NULL;
     else *start = d_strdup(value);
+    fb.private_session = d_settings_private_session(settings);
     d_settings_free(settings);
 }
 
@@ -981,6 +984,48 @@ static void save_settings(void)
     d_settings_set_int(settings, "browser", "zoom", fb.zoom);
     if (!d_settings_save(settings)) set_status("Could not save the settings file");
     d_settings_free(settings);
+}
+
+static void refresh_profile_paths(void)
+{
+    free(fb.session_file);
+    free(fb.storage_file);
+    if (fb.private_session) {
+        fb.session_file = d_cat2(run_directory, "/cookies.txt");
+        fb.storage_file = d_cat2(run_directory, "/storage.json");
+    } else {
+        fb.session_file = d_settings_cookies_path();
+        fb.storage_file = d_settings_storage_path();
+    }
+}
+
+static void save_private_session(void)
+{
+    DSettings *settings = d_settings_load(NULL);
+    d_settings_set(settings, "browser", "private-session", fb.private_session ? "true" : "false");
+    if (!d_settings_save(settings)) set_status("Could not save the settings file");
+    d_settings_free(settings);
+}
+
+static void toggle_private_session(void)
+{
+    fb.private_session = !fb.private_session;
+    save_private_session();
+    refresh_profile_paths();
+    if (fb.private_session) {
+        if (fb.session_file) d_fs_remove(fb.session_file);
+        if (fb.storage_file) d_fs_remove(fb.storage_file);
+    }
+    set_status("Private session: %s", fb.private_session ? "on" : "off");
+}
+
+static void clear_cookies(void)
+{
+    if (fb.nav.active) d_nav_cancel(&fb.nav);
+    bool ok = d_settings_clear_cookies();
+    if (fb.private_session && fb.session_file && d_fs_exists(fb.session_file))
+        ok = d_fs_remove(fb.session_file) && ok;
+    set_status(ok ? "Cookies cleared" : "Could not clear cookies");
 }
 
 static void set_theme(size_t index)
@@ -1780,6 +1825,8 @@ static size_t menu_items(MenuId menu, MenuItem *items)
         ITEM("Export page", NULL, ITEM_SUBMENU, MENU_EXPORT, true, -1);
         ITEM("Theme", "t", ITEM_SUBMENU, MENU_THEME, true, -1);
         ITEM("Zoom", "+ \xe2\x88\x92", ITEM_SUBMENU, MENU_ZOOM, true, -1);
+        ITEM("Private session", "p", ITEM_PRIVATE_SESSION, 0, true, fb.private_session ? 1 : 0);
+        ITEM("Clear cookies", "C", ITEM_CLEAR_COOKIES, 0, true, -1);
         ITEM("Start page", NULL, ITEM_SUBMENU, MENU_START, true, -1);
         ITEM("Search engine", NULL, ITEM_SUBMENU, MENU_SEARCH, true, -1);
         break;
@@ -1877,6 +1924,8 @@ static void menu_run(const MenuItem *item)
     case ITEM_THEME: set_theme((size_t)item->arg); break;
     case ITEM_ZOOM: set_zoom(zoom_levels[item->arg]); break;
     case ITEM_START: set_start_page(item->arg); break;
+    case ITEM_PRIVATE_SESSION: toggle_private_session(); break;
+    case ITEM_CLEAR_COOKIES: clear_cookies(); break;
     case ITEM_SEARCH: {
         const DSearchProvider *provider = &fb.search_providers.items[item->arg];
         if (!provider->configured) {
@@ -2685,6 +2734,8 @@ static const HelpGroup help_groups[] = {
                   {"d", "save"},
                   {"Esc", "close"}}},
     {"Distill", {{"F10", "the settings menu"},
+                 {"p", "private session"},
+                 {"C", "clear cookies"},
                  {"?", "these keys"},
                  {"q  Ctrl-Q", "quit"}}},
 };
@@ -3354,6 +3405,8 @@ static void page_key(const DEvent *event)
     case 'r': reload(); break;
     case 't': cycle_theme(); break;
     case 'm': toggle_mode(); break;
+    case 'p': toggle_private_session(); break;
+    case 'C': clear_cookies(); break;
     case '+': case '=': step_zoom(1); break;
     case '-': step_zoom(-1); break;
     case '0': set_zoom(100); break;
@@ -3826,8 +3879,7 @@ int main(int argc, char **argv)
     snprintf(run_directory, sizeof(run_directory), "%s", directory);
     free(directory);
     d_proc_set_environment("TMPDIR", run_directory);
-    fb.session_file = d_settings_cookies_path();
-    fb.storage_file = d_settings_storage_path();
+    refresh_profile_paths();
     /* Where the platform cannot catch a crash, the shell still runs; it just
        cannot put the console back after one. */
     d_proc_on_fatal_signal(emergency_restore);
@@ -3912,6 +3964,10 @@ int main(int argc, char **argv)
     font_free(&fb.control); font_free(&fb.control_bold);
     if (fb.screen) d_render_destroy(fb.screen);
     d_app_history_clear(&fb.history, dispose_history_page);
+    if (fb.private_session) {
+        if (fb.session_file) d_fs_remove(fb.session_file);
+        if (fb.storage_file) d_fs_remove(fb.storage_file);
+    }
     free(fb.session_file);
     free(fb.storage_file);
     if (!d_fs_remove_directory(run_directory))
