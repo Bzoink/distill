@@ -325,6 +325,11 @@ if(NOT WIN32)
     distill_enable_assertions(distill-shell-session-test)
     add_test(NAME distill-shell-session
              COMMAND distill-shell-session-test $<TARGET_FILE:distill>)
+    if(CMAKE_CROSSCOMPILING AND CMAKE_CROSSCOMPILING_EMULATOR)
+        string(JOIN " " _distill_test_emulator ${CMAKE_CROSSCOMPILING_EMULATOR})
+        set_tests_properties(distill-shell-session PROPERTIES
+            ENVIRONMENT "DISTILL_TEST_ENGINE_EMULATOR=${_distill_test_emulator}")
+    endif()
 endif()
 
 add_executable(distill-settings-test tests/settings_test.c)

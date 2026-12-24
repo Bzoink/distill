@@ -2,12 +2,16 @@
    actions, a refreshed template is read back, a stale target is rejected and
    an exited session leaves the page as a snapshot. */
 
+#define _POSIX_C_SOURCE 200809L
+
 #include "shell_nav.h"
 
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 static char *read_all(const char *path)
 {
@@ -66,13 +70,43 @@ static DNavOutcome wait_outcome(DShellNav *nav)
     return D_NAV_RUNNING;
 }
 
+/* A navigation requested by the page may arrive in the same service pass as
+   the initial load or in the next one, depending on when the engine's lines
+   are read. Wait through the load to the navigation outcome. */
+static DNavOutcome wait_navigation(DShellNav *nav)
+{
+    for (int i = 0; i < 10; ++i) {
+        DNavOutcome outcome = wait_outcome(nav);
+        if (outcome != D_NAV_LOADED) return outcome;
+    }
+    return D_NAV_LOADED;
+}
+
+static char engine_wrapper[512];
+
+static const char *session_engine(const char *engine)
+{
+    const char *emulator = getenv("DISTILL_TEST_ENGINE_EMULATOR");
+    if (!emulator || !*emulator) return engine;
+    snprintf(engine_wrapper, sizeof engine_wrapper, "/tmp/distill-session-engine-XXXXXX");
+    int descriptor = mkstemp(engine_wrapper);
+    assert(descriptor >= 0);
+    FILE *file = fdopen(descriptor, "w");
+    assert(file != NULL);
+    fprintf(file, "#!/bin/sh\nexec %s '%s' \"$@\"\n", emulator, engine);
+    assert(fclose(file) == 0);
+    assert(chmod(engine_wrapper, 0700) == 0);
+    return engine_wrapper;
+}
+
 int main(int argc, char **argv)
 {
     assert(argc == 2);
+    const char *engine = session_engine(argv[1]);
     char url[1024];
     snprintf(url, sizeof url, "file://%s", DISTILL_SESSION_FIXTURE);
     DNavOptions options = {
-        .engine = argv[1],
+        .engine = engine,
         .theme = "warm",
         .zoom = 100,
         .width = 0,
@@ -196,7 +230,7 @@ int main(int argc, char **argv)
     DShellNav reloading = {0};
     assert(d_nav_start(&reloading, &options, url, NULL, NULL, false, D_NAV_NEW, &error));
     assert(error == NULL);
-    assert(wait_outcome(&reloading) == D_NAV_NAVIGATE);
+    assert(wait_navigation(&reloading) == D_NAV_NAVIGATE);
     assert(d_nav_navigation_kind(&reloading) == D_NAV_RELOAD);
     assert(strstr(d_nav_navigation_url(&reloading), "69-nav-reload.html") != NULL);
     d_nav_cleanup(&reloading);
@@ -208,7 +242,7 @@ int main(int argc, char **argv)
     DShellNav blocked = {0};
     assert(d_nav_start(&blocked, &options, url, NULL, NULL, false, D_NAV_NEW, &error));
     assert(error == NULL);
-    assert(wait_outcome(&blocked) == D_NAV_NAVIGATE);
+    assert(wait_navigation(&blocked) == D_NAV_NAVIGATE);
     assert(d_nav_navigation_policy(&blocked) == D_NAV_POLICY_BLOCK);
     assert(strstr(d_nav_navigation_url(&blocked), "09-article.html") != NULL);
     d_nav_cleanup(&blocked);
@@ -217,7 +251,7 @@ int main(int argc, char **argv)
     DShellNav external = {0};
     assert(d_nav_start(&external, &options, url, NULL, NULL, false, D_NAV_NEW, &error));
     assert(error == NULL);
-    assert(wait_outcome(&external) == D_NAV_NAVIGATE);
+    assert(wait_navigation(&external) == D_NAV_NAVIGATE);
     assert(d_nav_navigation_policy(&external) == D_NAV_POLICY_EXTERNAL);
     assert(strstr(d_nav_navigation_url(&external), "09-article.html") != NULL);
     d_nav_cleanup(&external);
@@ -229,7 +263,7 @@ int main(int argc, char **argv)
     DShellNav going_back = {0};
     assert(d_nav_start(&going_back, &options, url, NULL, NULL, false, D_NAV_NEW, &error));
     assert(error == NULL);
-    assert(wait_outcome(&going_back) == D_NAV_HISTORY);
+    assert(wait_navigation(&going_back) == D_NAV_HISTORY);
     assert(d_nav_history_steps(&going_back) == -1);
     d_nav_cleanup(&going_back);
 
@@ -257,5 +291,6 @@ int main(int argc, char **argv)
     free(reader);
     free(browse);
     d_proc_set_environment("DISTILL_ACTION_RSS_LIMIT_KIB", "");
+    if (engine_wrapper[0]) assert(remove(engine_wrapper) == 0);
     return 0;
 }
