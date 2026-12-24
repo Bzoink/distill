@@ -724,6 +724,9 @@ if(DISTILL_HAVE_RENDERER AND DISTILL_GTK_FOUND)
         install(FILES share/branding/distill-48.png
                 DESTINATION "${CMAKE_INSTALL_DATADIR}/icons/hicolor/48x48/apps"
                 RENAME org.distill.Reader.png)
+        if(UNIX AND NOT APPLE)
+            install(PROGRAMS tools/install-linux.sh DESTINATION . RENAME install.sh)
+        endif()
     endif()
 else()
     message(STATUS "GTK3 or the renderer not found; skipping optional distill-gtk desktop shell")

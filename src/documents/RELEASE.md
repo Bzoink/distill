@@ -92,13 +92,16 @@ archives contain a `Distill/` directory. Extract it and keep its `bin/` and
   X11 and the rest of the desktop stack come from the host so they match its
   configuration, loadable modules and graphics libraries. The package needs a
   compatible glibc, the host GTK 3/X11 runtime for `Distill/bin/distill-gtk`,
-  and a graphical session. Install the `bin/`, `lib/` and `share/` contents
-  under a standard prefix such as `~/.local` to register the Distill launcher
-  and icon for your desktop.
+  and a graphical session. Run `Distill/install.sh` to install it for the
+  current user under `~/.local`: commands go in `~/.local/bin`, the application
+  in `~/.local/lib/distill`, and the desktop entry and icons in
+  `~/.local/share`. Use `--prefix DIR` for another prefix or `--uninstall` to
+  remove it.
 - `distill-<version>-raspberry-pi-arm64.tar.gz` contains the same Linux
-  readers for 64-bit Raspberry Pi OS (Trixie). Run `Distill/bin/distill-gtk`
-  from the desktop or `Distill/bin/distill-tui` from a terminal. On
-  Raspberry Pi OS Lite, install the runtime libraries first.
+  readers for 64-bit Raspberry Pi OS (Trixie). Run `Distill/install.sh` to
+  install it for the current user, or run `Distill/bin/distill-gtk` from the
+  desktop and `Distill/bin/distill-tui` from a terminal without installing.
+  On Raspberry Pi OS Lite, install the runtime libraries first.
 
   ```sh
   sudo apt install libcurl4t64 libunibreak6 libfreetype6 libharfbuzz0b \

@@ -12,6 +12,8 @@
 - Private session controls and cookie clearing.
 - Linux release archives bundle their runtime libraries, including libjpeg,
   so the package needs fewer distribution packages.
+- A user-local Linux installer script, `Distill/install.sh`, installs the
+  commands, desktop entry, and icons under `~/.local`.
 
 ## Improved
 
