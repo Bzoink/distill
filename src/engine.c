@@ -12,6 +12,7 @@
 #include "measure.h"
 #include "reader_cells.h"
 #include "reader_walk.h"
+#include "theme.h"
 
 #include <quickjs.h>
 #include <curl/curl.h>
@@ -4993,6 +4994,72 @@ static void append_image_figure(DBuffer *output, const char *url, const char *al
     free(description);
 }
 
+/* Inline links, strong and emphasis in the text around them. A block with
+   parts keeps each link clickable without making the whole paragraph a link
+   to the first one, and keeps bold/italic spans where the page marked them. */
+static void append_json_inline_parts(Engine *engine, JSValueConst parts, DBuffer *output)
+{
+    int64_t count = json_array_length(engine, parts);
+    for (int64_t i = 0; i < count; ++i) {
+        JSValue part = JS_GetPropertyUint32(engine->context, parts, (uint32_t)i);
+        char *part_text = json_property_string(engine, part, "text");
+        char *part_url = json_property_string(engine, part, "url");
+        static const struct { const char *name; const char *tag; } styles[] = {
+            {"strong", "strong"}, {"em", "em"}, {"code", "code"},
+            {"underline", "u"}, {"strike", "s"}, {"sub", "sub"}, {"sup", "sup"},
+        };
+        bool open[sizeof(styles) / sizeof(styles[0])];
+        for (size_t s = 0; s < sizeof(styles) / sizeof(styles[0]); ++s) {
+            open[s] = json_property_bool(engine, part, styles[s].name);
+            if (open[s]) {
+                dbuf_puts(output, "<");
+                dbuf_puts(output, styles[s].tag);
+                dbuf_puts(output, ">");
+            }
+        }
+        if (*part_url) {
+            dbuf_puts(output, "<a");
+            append_json_attr(output, "href", part_url);
+            dbuf_puts(output, ">");
+            append_html_escaped(output, part_text);
+            dbuf_puts(output, "</a>");
+        } else {
+            append_html_escaped(output, part_text);
+        }
+        for (size_t s = sizeof(styles) / sizeof(styles[0]); s-- > 0;) {
+            if (open[s]) {
+                dbuf_puts(output, "</");
+                dbuf_puts(output, styles[s].tag);
+                dbuf_puts(output, ">");
+            }
+        }
+        free(part_text);
+        free(part_url);
+        JS_FreeValue(engine->context, part);
+    }
+}
+
+static void append_json_block_content(Engine *engine, JSValueConst block,
+                                      const char *text, const char *href,
+                                      DBuffer *output)
+{
+    JSValue parts = JS_GetPropertyStr(engine->context, block, "parts");
+    int64_t count = json_array_length(engine, parts);
+    if (count > 0) {
+        append_json_inline_parts(engine, parts, output);
+        JS_FreeValue(engine->context, parts);
+        return;
+    }
+    JS_FreeValue(engine->context, parts);
+    if (*href) {
+        dbuf_puts(output, "<a");
+        append_json_attr(output, "href", href);
+        dbuf_puts(output, ">");
+    }
+    append_html_escaped(output, text);
+    if (*href) dbuf_puts(output, "</a>");
+}
+
 static void append_json_block(Engine *engine, JSValueConst block, DBuffer *output,
                               bool *have_images)
 {
@@ -5025,37 +5092,32 @@ static void append_json_block(Engine *engine, JSValueConst block, DBuffer *outpu
         /* A headline that was a link stays one. On a front page this is
            the whole of the information: the words say what happened, the
            link is the only way to go and read it. */
-        if (*href) {
-            dbuf_puts(output, "<a href=\"");
-            append_html_escaped(output, href);
-            dbuf_puts(output, "\">");
-        }
-        append_html_escaped(output, text);
-        if (*href) dbuf_puts(output, "</a>");
+        append_json_block_content(engine, block, text, href, output);
         dbuf_printf(output, "</%s>", type);
     } else if (d_eq(type, "pre")) {
         dbuf_puts(output, "<pre><code>");
         append_html_escaped(output, text);
         dbuf_puts(output, "</code></pre>");
     } else if (d_eq(type, "li")) {
-        dbuf_puts(output, "<p class=\"reader-list-item\">• ");
-        if (*href) {
-            dbuf_puts(output, "<a href=\"");
-            append_html_escaped(output, href);
-            dbuf_puts(output, "\">");
+        char *list = json_property_string(engine, block, "list");
+        int level = (int)json_property_number(engine, block, "level");
+        int number = (int)json_property_number(engine, block, "number");
+        if (level < 1) level = 1;
+        if (level > 6) level = 6;
+        dbuf_printf(output, "<p class=\"reader-list-item reader-list-level-%d\">", level);
+        if (d_eq(list, "ordered")) {
+            dbuf_printf(output, "%d. ", number > 0 ? number : 1);
+        } else {
+            static const char *const marks[] = {"•", "–", "·"};
+            dbuf_puts(output, marks[(level - 1) % 3]);
+            dbuf_puts(output, " ");
         }
-        append_html_escaped(output, text);
-        if (*href) dbuf_puts(output, "</a>");
+        append_json_block_content(engine, block, text, href, output);
         dbuf_puts(output, "</p>");
+        free(list);
     } else if (*text) {
         dbuf_puts(output, "<p>");
-        if (*href) {
-            dbuf_puts(output, "<a href=\"");
-            append_html_escaped(output, href);
-            dbuf_puts(output, "\">");
-        }
-        append_html_escaped(output, text);
-        if (*href) dbuf_puts(output, "</a>");
+        append_json_block_content(engine, block, text, href, output);
         dbuf_puts(output, "</p>");
     }
     free(type);
@@ -5096,7 +5158,10 @@ static bool json_blocks_have_article_links(Engine *engine, JSValueConst blocks)
         JSValue block = JS_GetPropertyUint32(engine->context, blocks, (uint32_t)i);
         char *type = json_property_string(engine, block, "type");
         char *href = json_property_string(engine, block, "href");
-        if (!d_eq(type, "button")) {
+        /* A list of links inside an article is not a front page of linked
+           cards; list items are navigation or an index, not the article
+           link stream this decision is about. */
+        if (!d_eq(type, "button") && !d_eq(type, "li")) {
             ++total;
             if (*href && !d_starts(href, "distill-action:")) ++linked;
         }
@@ -5220,9 +5285,37 @@ static void append_json_table_item(Engine *engine, JSValueConst table, DBuffer *
         dbuf_puts(output, "<tr>");
         for (int64_t cell_index = 0; cell_index < cell_count; ++cell_index) {
             JSValue cell = JS_GetPropertyUint32(engine->context, row, (uint32_t)cell_index);
-            char *text = json_value_string(engine, cell);
-            dbuf_puts(output, row_index == 0 ? "<th>" : "<td>");
-            append_html_escaped(output, text);
+            char *text;
+            int colspan = 1, rowspan = 1;
+            JSValue parts = JS_UNDEFINED;
+            if (JS_IsObject(cell)) {
+                text = json_property_string(engine, cell, "text");
+                int cs = (int)json_property_number(engine, cell, "colspan");
+                int rs = (int)json_property_number(engine, cell, "rowspan");
+                if (cs > 1) colspan = cs;
+                if (rs > 1) rowspan = rs;
+                parts = JS_GetPropertyStr(engine->context, cell, "parts");
+            } else {
+                text = json_value_string(engine, cell);
+            }
+            dbuf_puts(output, row_index == 0 ? "<th" : "<td");
+            char span[32];
+            if (colspan > 1) {
+                snprintf(span, sizeof(span), "%d", colspan);
+                append_json_attr(output, "colspan", span);
+            }
+            if (rowspan > 1) {
+                snprintf(span, sizeof(span), "%d", rowspan);
+                append_json_attr(output, "rowspan", span);
+            }
+            dbuf_puts(output, ">");
+            int64_t part_count = json_array_length(engine, parts);
+            if (part_count > 0) {
+                append_json_inline_parts(engine, parts, output);
+            } else {
+                append_html_escaped(output, text);
+            }
+            if (!JS_IsUndefined(parts)) JS_FreeValue(engine->context, parts);
             dbuf_puts(output, row_index == 0 ? "</th>" : "</td>");
             free(text);
             JS_FreeValue(engine->context, cell);
@@ -5692,11 +5785,42 @@ static lxb_dom_node_t *readable_link(lxb_html_document_t *document, const char *
 
 /* Readability can keep figures in its cleaned article. Convert the known
    image URLs to viewer links while leaving the article's markup around them. */
+static bool content_has_tag(const char *content, const char *tag)
+{
+    size_t length = strlen(tag);
+    for (const char *p = content ? strchr(content, '<') : NULL; p; p = strchr(p + 1, '<')) {
+        if (d_ncasecmp(p + 1, tag, length) == 0 &&
+            (p[1 + length] == '>' || d_isspace(p[1 + length]) || p[1 + length] == '/'))
+            return true;
+    }
+    return false;
+}
+
+static void mark_layout_tables(lxb_dom_node_t *body)
+{
+    NodeVec tables = find_selector(body, "table");
+    for (size_t i = 0; i < tables.length; ++i) {
+        lxb_dom_node_t *table = tables.items[i];
+        if (!table_is_layout(table)) continue;
+        lxb_dom_element_t *element = lxb_dom_interface_element(table);
+        if (class_has(element, "layout-table")) continue;
+        char *existing = attr_value(element, "class");
+        char *joined = *existing ? d_cat2(existing, " layout-table") : d_strdup("layout-table");
+        lxb_dom_element_set_attribute(element, (const lxb_char_t *)"class", 5,
+                                      (const lxb_char_t *)joined, strlen(joined));
+        free(joined);
+        free(existing);
+    }
+    free(tables.items);
+}
+
 static void append_readable_content(Engine *engine, const char *content, JSValueConst media,
                                     DBuffer *output)
 {
     int64_t count = json_array_length(engine, media);
-    if (!count || !strstr(content, "<img")) {
+    bool has_images = content_has_tag(content, "img");
+    bool has_tables = content_has_tag(content, "table");
+    if ((!count || !has_images) && !has_tables) {
         dbuf_puts(output, content);
         return;
     }
@@ -5771,6 +5895,7 @@ static void append_readable_content(Engine *engine, const char *content, JSValue
     free(nodes.items);
     string_vec_free(&seen);
     JS_FreeValue(ctx, by_url);
+    mark_layout_tables(body);
     lexbor_str_t rendered = {0};
     lxb_status_t status = lxb_html_serialize_deep_str(body, &rendered);
     dbuf_puts(output, status == LXB_STATUS_OK && rendered.data ?
@@ -5931,13 +6056,15 @@ static int scale_px(int base, int zoom)
     return (int)value;
 }
 
-static ReaderMetrics reader_metrics(int zoom)
+static ReaderMetrics reader_metrics(int zoom, int reading_width)
 {
     if (zoom < READER_ZOOM_MIN) zoom = READER_ZOOM_MIN;
     if (zoom > READER_ZOOM_MAX) zoom = READER_ZOOM_MAX;
+    if (reading_width < D_ENGINE_READING_WIDTH_MIN) reading_width = D_ENGINE_READING_WIDTH_MIN;
+    if (reading_width > D_ENGINE_READING_WIDTH_MAX) reading_width = D_ENGINE_READING_WIDTH_MAX;
     return (ReaderMetrics){
         .font_size = scale_px(18, zoom),
-        .column = scale_px(612, zoom),
+        .column = scale_px(reading_width, zoom),
         .side_padding = scale_px(28, zoom),
         .top_padding = scale_px(68, zoom),
         .bottom_padding = scale_px(96, zoom),
@@ -6080,10 +6207,10 @@ static void build_thumbnail_uris(Engine *engine, const char *json, const char *s
 }
 
 static char *reader_template(Engine *engine, const char *json, const char *theme,
-                             bool native_forms, int zoom, bool browse,
+                             bool native_forms, int zoom, int reading_width, bool browse,
                              const char *const *thumbnails, size_t thumbnail_count)
 {
-    ReaderMetrics metrics = reader_metrics(zoom);
+    ReaderMetrics metrics = reader_metrics(zoom, reading_width);
 
     JSValue parsed = JS_ParseJSON(engine->context, json, strlen(json), "distill-extraction.json");
     if (JS_IsException(parsed)) {
@@ -6159,37 +6286,7 @@ static char *reader_template(Engine *engine, const char *json, const char *theme
     bool link_index = json_is_dense_link_index(engine, blocks) ||
                       html_is_dense_link_index(content);
 
-    const char *selected_theme = theme && *theme ? theme : "warm";
-    const char *page_background = "#f4f1ea";
-    const char *page_text = "#282622";
-    const char *main_background = "#fffdf8";
-    const char *heading_text = "#171614";
-    const char *card_background = "#f5f2ec";
-    const char *border = "#ddd5c9";
-    const char *link = "#165d7a";
-    const char *pre_background = "#f0eee8";
-    const char *muted = "#827a6e";
-    if (d_eq(selected_theme, "night")) {
-        page_background = "#17191b";
-        page_text = "#e7e2d8";
-        main_background = "#202326";
-        heading_text = "#fffaf0";
-        card_background = "#292d31";
-        border = "#454b50";
-        link = "#78b9cf";
-        pre_background = "#2b3034";
-        muted = "#a7a39b";
-    } else if (d_eq(selected_theme, "paper")) {
-        page_background = "#e7dfd0";
-        page_text = "#332d24";
-        main_background = "#f8f0df";
-        heading_text = "#261f17";
-        card_background = "#eee3cf";
-        border = "#d1c1a8";
-        link = "#79533b";
-        pre_background = "#e8dcc7";
-        muted = "#85735f";
-    }
+    const DTheme *palette = d_theme_get(theme && *theme ? theme : "warm");
 
     DBuffer output;
     dbuf_init(&output);
@@ -6210,23 +6307,23 @@ static char *reader_template(Engine *engine, const char *json, const char *theme
     dbuf_puts(&output,
         "</title><style>"
         ":root{--page-background:");
-    dbuf_puts(&output, page_background);
+    dbuf_puts(&output, palette->page_background);
     dbuf_puts(&output, ";--page-text:");
-    dbuf_puts(&output, page_text);
+    dbuf_puts(&output, palette->page_text);
     dbuf_puts(&output, ";--main-background:");
-    dbuf_puts(&output, main_background);
+    dbuf_puts(&output, palette->main_background);
     dbuf_puts(&output, ";--heading-text:");
-    dbuf_puts(&output, heading_text);
+    dbuf_puts(&output, palette->heading_text);
     dbuf_puts(&output, ";--card-background:");
-    dbuf_puts(&output, card_background);
+    dbuf_puts(&output, palette->card_background);
     dbuf_puts(&output, ";--border:");
-    dbuf_puts(&output, border);
+    dbuf_puts(&output, palette->border);
     dbuf_puts(&output, ";--link:");
-    dbuf_puts(&output, link);
+    dbuf_puts(&output, palette->link);
     dbuf_puts(&output, ";--pre-background:");
-    dbuf_puts(&output, pre_background);
+    dbuf_puts(&output, palette->pre_background);
     dbuf_puts(&output, ";--muted:");
-    dbuf_puts(&output, muted);
+    dbuf_puts(&output, palette->muted);
     dbuf_puts(&output,
         "}html,body{margin:0;padding:0;background:var(--page-background);color:var(--page-text);}");
     /* The measure lives on <body>, which is the one box guaranteed to be a
@@ -6260,6 +6357,8 @@ static char *reader_template(Engine *engine, const char *json, const char *theme
         "blockquote{margin-left:1.2em;padding-left:1em;border-left:3px solid var(--border);color:var(--muted);}"
         "img,video,iframe{max-width:100%;height:auto;}"
         "table{width:100%;border-collapse:collapse;margin:0 0 1.5em;}th,td{text-align:left;padding:.55em .6em;border-bottom:1px solid var(--border);}"
+        "table.layout-table{display:block;width:auto;border-collapse:separate;border-spacing:0;margin:0;}"
+        "table.layout-table tbody,table.layout-table thead,table.layout-table tfoot,table.layout-table tr,table.layout-table td,table.layout-table th{display:block;width:auto;border:0;padding:0;margin:0;background:transparent;font-weight:inherit;}"
         ".table-card,.form-card,.video-card,.audio-card,.media-gallery,.result-list{margin:2em 0;padding:1.2em;background:var(--card-background);border:1px solid var(--border);border-radius:5px;}"
         ".result-card{padding:.7em 0;border-bottom:1px solid var(--border);}.result-card h3{margin:0 0 .3em;}"
         ".form-card form{margin:0;background:transparent;text-align:left;}"
@@ -6293,6 +6392,11 @@ static char *reader_template(Engine *engine, const char *json, const char *theme
         ".media-thumbnail{display:inline-block;margin:0 0 .5em;}"
         ".media-thumbnail img{display:block;border:1px solid var(--border);border-radius:3px;}"
         ".reader-list-item{padding-left:1em;}"
+        ".reader-list-level-2{padding-left:2em;}"
+        ".reader-list-level-3{padding-left:3em;}"
+        ".reader-list-level-4{padding-left:4em;}"
+        ".reader-list-level-5{padding-left:5em;}"
+        ".reader-list-level-6{padding-left:6em;}"
         /* The promoted item keeps article spacing even when the page around it
            is a dense index, because it is being read, not scanned. */
         ".main-content{margin:0 0 1em;}"
@@ -6639,13 +6743,13 @@ static bool write_file_bytes(const char *path, const char *data, size_t length)
    one whose image entries carry thumbnails. The thumbnails are fetched here
    because the engine owns the network, session cookies and image decoder. */
 static bool write_browse_templates(Engine *engine, const char *json, const char *theme,
-                                   bool native_forms, int zoom,
+                                   bool native_forms, int zoom, int reading_width,
                                    const char *browse_path, const char *thumb_path,
                                    const char *thumbnail_size)
 {
     if (browse_path) {
-        char *html = reader_template(engine, json, theme, native_forms, zoom, true,
-                                     NULL, 0);
+        char *html = reader_template(engine, json, theme, native_forms, zoom, reading_width,
+                                     true, NULL, 0);
         bool ok = html && *html && write_file_bytes(browse_path, html, strlen(html));
         free(html);
         if (!ok) return false;
@@ -6654,8 +6758,8 @@ static bool write_browse_templates(Engine *engine, const char *json, const char 
         char **uris = NULL;
         size_t count = 0;
         build_thumbnail_uris(engine, json, thumbnail_size, &uris, &count);
-        char *html = reader_template(engine, json, theme, native_forms, zoom, true,
-                                     (const char *const *)uris, count);
+        char *html = reader_template(engine, json, theme, native_forms, zoom, reading_width,
+                                     true, (const char *const *)uris, count);
         bool ok = html && *html && write_file_bytes(thumb_path, html, strlen(html));
         free(html);
         for (size_t i = 0; i < count; ++i) free(uris ? uris[i] : NULL);
@@ -7780,13 +7884,15 @@ static bool persistent_write_templates(Engine *engine, const char *json,
                                        const char *browse_template_path,
                                        const char *browse_thumbnail_template_path,
                                        const char *theme, bool native_forms,
-                                       int zoom, bool browse, const char *thumbnail_size)
+                                       int zoom, int reading_width, bool browse,
+                                       const char *thumbnail_size)
 {
-    char *template = reader_template(engine, json, theme, native_forms, zoom, browse, NULL, 0);
+    char *template = reader_template(engine, json, theme, native_forms, zoom, reading_width,
+                                     browse, NULL, 0);
     bool ok = template && *template && write_file_bytes(template_path, template, strlen(template));
     free(template);
     if (ok && (browse_template_path || browse_thumbnail_template_path))
-        ok = write_browse_templates(engine, json, theme, native_forms, zoom,
+        ok = write_browse_templates(engine, json, theme, native_forms, zoom, reading_width,
                                     browse_template_path, browse_thumbnail_template_path,
                                     thumbnail_size);
     return ok;
@@ -7795,15 +7901,16 @@ static bool persistent_write_templates(Engine *engine, const char *json,
 static bool persistent_refresh(Engine *engine, const char *initial_html,
                                const char *template_path, const char *browse_template_path,
                                const char *browse_thumbnail_template_path,
-                               const char *theme, bool native_forms, int zoom, bool browse,
-                               const char *thumbnail_size,
+                               const char *theme, bool native_forms, int zoom,
+                               int reading_width, bool browse, const char *thumbnail_size,
                                int generation, const char *default_action)
 {
     char *json = persistent_extract(engine, initial_html);
     bool ok = json && *json && persistent_write_templates(engine, json, template_path,
                                                           browse_template_path,
                                                           browse_thumbnail_template_path,
-                                                          theme, native_forms, zoom, browse,
+                                                          theme, native_forms, zoom,
+                                                          reading_width, browse,
                                                           thumbnail_size);
     free(json);
     if (!ok) {
@@ -7836,7 +7943,8 @@ static bool persistent_resize(Engine *engine, int width, int height)
 static void persistent_session(Engine *engine, const char *initial_html,
                                const char *template_path, const char *browse_template_path,
                                const char *browse_thumbnail_template_path,
-                               const char *theme, bool native_forms, int zoom, bool browse,
+                               const char *theme, bool native_forms, int zoom,
+                               int reading_width, bool browse,
                                const char *thumbnail_size, bool challenge)
 {
     int generation = 0;
@@ -7858,8 +7966,8 @@ static void persistent_session(Engine *engine, const char *initial_html,
         }
         if (d_eq(command, "SNAPSHOT")) {
             persistent_refresh(engine, initial_html, template_path, browse_template_path,
-                               browse_thumbnail_template_path, theme, native_forms, zoom, browse,
-                               thumbnail_size, generation, NULL);
+                               browse_thumbnail_template_path, theme, native_forms, zoom,
+                               reading_width, browse, thumbnail_size, generation, NULL);
             continue;
         }
         if (d_eq(command, "RESIZE")) {
@@ -7888,8 +7996,8 @@ static void persistent_session(Engine *engine, const char *initial_html,
             persistent_settle(engine);
             ++generation;
             persistent_refresh(engine, initial_html, template_path, browse_template_path,
-                               browse_thumbnail_template_path, theme, native_forms, zoom, browse,
-                               thumbnail_size, generation, NULL);
+                               browse_thumbnail_template_path, theme, native_forms, zoom,
+                               reading_width, browse, thumbnail_size, generation, NULL);
             continue;
         }
         if (d_eq(command, "SCROLL")) {
@@ -7902,8 +8010,8 @@ static void persistent_session(Engine *engine, const char *initial_html,
             persistent_settle(engine);
             ++generation;
             persistent_refresh(engine, initial_html, template_path, browse_template_path,
-                               browse_thumbnail_template_path, theme, native_forms, zoom, browse,
-                               thumbnail_size, generation, default_action);
+                               browse_thumbnail_template_path, theme, native_forms, zoom,
+                               reading_width, browse, thumbnail_size, generation, default_action);
             free(default_action);
             continue;
         }
@@ -7935,8 +8043,8 @@ static void persistent_session(Engine *engine, const char *initial_html,
         persistent_settle(engine);
         ++generation;
         persistent_refresh(engine, initial_html, template_path, browse_template_path,
-                           browse_thumbnail_template_path, theme, native_forms, zoom, browse,
-                           thumbnail_size, generation, default_action);
+                           browse_thumbnail_template_path, theme, native_forms, zoom,
+                           reading_width, browse, thumbnail_size, generation, default_action);
         free(default_action);
     }
 }
@@ -7964,6 +8072,8 @@ static int run_page(const DEngineRequest *request)
     const char *theme = request->theme ? request->theme : "warm";
     bool native_forms = request->native_forms;
     int zoom = request->zoom;
+    int reading_width = request->reading_width > 0 ? request->reading_width
+                                                   : D_ENGINE_READING_WIDTH_DEFAULT;
     const char *request_method = request->request_method;
     const char *request_data = request->request_data, *session_file = request->session_file;
     const char *request_content_type = request->request_content_type;
@@ -8381,11 +8491,13 @@ static int run_page(const DEngineRequest *request)
 #ifdef DISTILL_RENDER
         char *json = selected_json;
         selected_json = NULL;
-        char *template = reader_template(&engine, json, theme, native_forms, zoom, browse, NULL, 0);
+        char *template = reader_template(&engine, json, theme, native_forms, zoom,
+                                         reading_width, browse, NULL, 0);
         bool template_ok = !template_path || write_file_bytes(template_path, template, strlen(template));
         if (template_ok && browse_template_path)
             template_ok = write_browse_templates(&engine, json, theme, native_forms, zoom,
-                                                 browse_template_path, NULL, thumbnail_size);
+                                                 reading_width, browse_template_path, NULL,
+                                                 thumbnail_size);
         /* Height 0 means "as tall as the content". Measure here rather than
            inside the renderer so the caller is told what it actually got: the
            desktop shell sizes its scroll area from this. */
@@ -8416,7 +8528,8 @@ static int run_page(const DEngineRequest *request)
            shows, and a change to the template carries into it untold. */
         char *json = selected_json;
         selected_json = NULL;
-        char *template = reader_template(&engine, json, theme, native_forms, zoom, browse, NULL, 0);
+        char *template = reader_template(&engine, json, theme, native_forms, zoom,
+                                         reading_width, browse, NULL, 0);
         char *markdown = *template ? reader_markdown(template, engine.source_url)
                                    : d_strdup("");
         if (!*markdown || !write_file_bytes(markdown_path, markdown, strlen(markdown))) {
@@ -8435,7 +8548,8 @@ static int run_page(const DEngineRequest *request)
 #ifdef DISTILL_READER
         char *json = selected_json;
         selected_json = NULL;
-        char *template = reader_template(&engine, json, theme, native_forms, zoom, browse, NULL, 0);
+        char *template = reader_template(&engine, json, theme, native_forms, zoom,
+                                         reading_width, browse, NULL, 0);
         if (!*template || !write_cells(template, cell_columns, cell_rows, cells_path)) {
             note("unable to write cells %s\n", cells_path);
             result = 3;
@@ -8451,7 +8565,8 @@ static int run_page(const DEngineRequest *request)
 #ifdef DISTILL_READER
         char *json = selected_json;
         selected_json = NULL;
-        char *template = reader_template(&engine, json, theme, native_forms, zoom, browse, NULL, 0);
+        char *template = reader_template(&engine, json, theme, native_forms, zoom,
+                                         reading_width, browse, NULL, 0);
         bool template_ok = *template && write_file_bytes(template_path, template, strlen(template));
         if (!template_ok) {
             note("unable to write reader template %s\n", template_path);
@@ -8459,7 +8574,7 @@ static int run_page(const DEngineRequest *request)
         }
         if (template_ok && (browse_template_path || browse_thumbnail_template_path)) {
             bool browse_ok = write_browse_templates(&engine, json, theme, native_forms, zoom,
-                                                    browse_template_path,
+                                                    reading_width, browse_template_path,
                                                     browse_thumbnail_template_path,
                                                     thumbnail_size);
             if (!browse_ok) {
@@ -8498,8 +8613,8 @@ static int run_page(const DEngineRequest *request)
         free(initial_json); initial_json = NULL;
         free(serialized); serialized = NULL;
         persistent_session(&engine, initial_html, template_path, browse_template_path,
-                           browse_thumbnail_template_path, theme, native_forms, zoom, browse,
-                           thumbnail_size, engine.challenge != NULL);
+                           browse_thumbnail_template_path, theme, native_forms, zoom,
+                           reading_width, browse, thumbnail_size, engine.challenge != NULL);
     }
 #endif
     free(selected_json);
@@ -8568,6 +8683,7 @@ void d_engine_request_init(DEngineRequest *request)
         .fetch_kind = "image",
         .theme = "warm",
         .zoom = 100,
+        .reading_width = D_ENGINE_READING_WIDTH_DEFAULT,
         .render_width = 760,
         .render_height = 1100,
         .cell_columns = 80,

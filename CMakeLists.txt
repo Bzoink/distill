@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 # The release version. This is the only place it is set: every binary reads it
 # from the generated distill_version.h and reports it with --version.
-project(distill VERSION 1.2 LANGUAGES C CXX)
+project(distill VERSION 1.3 LANGUAGES C CXX)
 
 include(GNUInstallDirs)
 
@@ -338,6 +338,12 @@ if(DISTILL_TEST_GLIB_FOUND)
 endif()
 distill_enable_assertions(distill-settings-test)
 add_test(NAME distill-settings COMMAND distill-settings-test)
+
+add_executable(distill-theme-test tests/theme_test.c)
+target_include_directories(distill-theme-test PRIVATE src)
+target_link_libraries(distill-theme-test PRIVATE m)
+distill_enable_assertions(distill-theme-test)
+add_test(NAME distill-theme COMMAND distill-theme-test)
 
 add_executable(distill-app-state-test tests/app_state_test.c src/app_state.c)
 target_include_directories(distill-app-state-test PRIVATE src)

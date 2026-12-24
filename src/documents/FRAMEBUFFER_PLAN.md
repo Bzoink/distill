@@ -260,6 +260,7 @@ fixed-shape controls drawn at known places.
   - Theme;
   - Zoom, at the desktop's eight levels, so both shells agree on
     `settings.ini`;
+  - Width, from Standard to Widest, alongside the zoom;
   - Start page.
 - **Keys:** F10 opens the settings menu. The arrows, Right, Enter and Esc
   move through the menus. Every earlier key still works.

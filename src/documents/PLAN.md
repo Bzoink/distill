@@ -436,7 +436,8 @@ back/forward history, and a URI-validated `xdg-open` hand-off. The shell asks
 the litehtml C++ boundary for form and link box geometry, overlays native GTK
 entries/buttons on the rendered reader, and dispatches simple GET forms and
 URL-encoded POST forms back through the engine. Warm, night, and paper themes
-are selectable through the reader template, as are eight zoom levels from 75%
+(joined later by graphite, ember, mist, and blossom) are selectable through
+the reader template, as are eight zoom levels from 75%
 to 200% (`--zoom`, Ctrl+plus/minus/0), laid out by the engine rather than
 scaled after the fact so the type stays sharp and the native controls keep
 their geometry. The page follows the window between a floor and the width the
@@ -585,7 +586,7 @@ What this project is actually building, once the borrowed parts are set aside.
 - GTK3 — desktop window shell; at most a thin host window once Phase 7 lands
 - miniaudio — audio decoding; device output only where the platform has no `daudio` backend of its own
 - termbox2 — terminal output for the TUI
-- libpng / libjpeg / libwebp — image decoding, linked directly
+- libpng / libjpeg / libwebp — image decoding, linked directly; GIF first-frame decoding is internal
 - SIL OFL font faces — bundled, three or four
 - linkedom or domino — the JS-side DOM surface, embedded as QuickJS bytecode
 

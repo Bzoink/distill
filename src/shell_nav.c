@@ -131,6 +131,10 @@ bool d_nav_start(DShellNav *nav, const DNavOptions *options, const char *url,
     d_request_file_add(&request, "theme", options->theme);
     snprintf(number, sizeof(number), "%d", options->zoom);
     d_request_file_add(&request, "zoom", number);
+    if (options->reading_width > 0) {
+        snprintf(number, sizeof(number), "%d", options->reading_width);
+        d_request_file_add(&request, "reading-width", number);
+    }
     if (options->width > 0) {
         snprintf(number, sizeof(number), "%d", options->width);
         d_request_file_add(&request, "width", number);

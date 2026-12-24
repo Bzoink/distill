@@ -30,6 +30,17 @@ typedef enum {
     D_THUMBNAIL_LARGE = 2
 } DThumbnailSize;
 
+/* The reading measure. Standard is the original 760 design-pixel page; the
+   wider choices grow the page and its text column together, and zoom still
+   scales the whole layout as before. */
+typedef enum {
+    D_READER_WIDTH_STANDARD = 0,
+    D_READER_WIDTH_WIDE = 1,
+    D_READER_WIDTH_WIDER = 2,
+    D_READER_WIDTH_WIDEST = 3,
+    D_READER_WIDTH_COUNT = 4
+} DReaderWidth;
+
 /* Load `path`, or the default location when NULL. A missing file is an empty
    settings object, not an error. */
 DSettings *d_settings_load(const char *path);
@@ -62,11 +73,13 @@ char *d_settings_storage_path(void);
    interactive shells; the directory is created when possible. Caller frees. */
 char *d_settings_cookies_path(void);
 
-/* The saved View mode and Thumbnail size, with safe defaults. */
+/* The saved View mode, Thumbnail size and reading width, with safe defaults. */
 DViewMode d_settings_view_mode(const DSettings *settings);
 DThumbnailSize d_settings_thumbnail_size(const DSettings *settings);
+DReaderWidth d_settings_reader_width(const DSettings *settings);
 void d_settings_set_view_mode(DSettings *settings, DViewMode mode);
 void d_settings_set_thumbnail_size(DSettings *settings, DThumbnailSize size);
+void d_settings_set_reader_width(DSettings *settings, DReaderWidth width);
 
 /* Stable settings keys and display labels. */
 const char *d_view_mode_name(DViewMode mode);
@@ -75,6 +88,12 @@ DViewMode d_view_mode_parse(const char *value, DViewMode fallback);
 const char *d_thumbnail_size_name(DThumbnailSize size);
 const char *d_thumbnail_size_label(DThumbnailSize size);
 DThumbnailSize d_thumbnail_size_parse(const char *value, DThumbnailSize fallback);
+const char *d_reader_width_name(DReaderWidth width);
+const char *d_reader_width_label(DReaderWidth width);
+DReaderWidth d_reader_width_parse(const char *value, DReaderWidth fallback);
+/* Design pixels at 100% zoom: the page surface and its text column. */
+int d_reader_width_page_px(DReaderWidth width);
+int d_reader_width_column_px(DReaderWidth width);
 
 /* True when [browser] private-session is enabled. */
 bool d_settings_private_session(const DSettings *settings);

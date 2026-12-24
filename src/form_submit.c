@@ -47,12 +47,19 @@ char *d_form_encode(const char *text)
 
 char *d_form_append_query(const char *action, const char *data)
 {
+    /* A GET form submission replaces the action URL's query component rather
+       than appending to it. Appending turned a search from a results page
+       (?q=old) into ?q=old&q=new, and servers reading the first q kept the old
+       results. */
     const char *hash = strchr(action, '#');
-    size_t prefix_length = hash ? (size_t)(hash - action) : strlen(action);
-    char *prefix = d_strndup(action, prefix_length);
-    const char *separator = strchr(prefix, '?') ? (data && *data ? "&" : "") : (data && *data ? "?" : "");
-    char *out = d_cat4(prefix, separator, data ? data : "", hash ? hash : "");
-    free(prefix);
+    size_t length = hash ? (size_t)(hash - action) : strlen(action);
+    const char *question = memchr(action, '?', length);
+    size_t base_length = question ? (size_t)(question - action) : length;
+    char *base = d_strndup(action, base_length);
+    const char *suffix = hash ? hash : "";
+    char *out = data && *data ? d_cat4(base, "?", data, suffix)
+                              : d_cat2(base, suffix);
+    free(base);
     return out;
 }
 

@@ -473,8 +473,8 @@ def run(binary, base, defect=None):
         items = {i["label"]: i for i in menu.get("items", [])}
         check(s[0].get("menu") is None and menu.get("open") == "settings" and
               [i["label"] for i in menu.get("items", [])] ==
-              ["Open externally", "Export page", "Theme", "Zoom", "View mode", "Thumbnail size",
-               "Private session", "Clear cookies", "Start page", "Search engine"] and
+              ["Open externally", "Export page", "Theme", "Zoom", "Width", "View mode",
+               "Thumbnail size", "Private session", "Clear cookies", "Start page", "Search engine"] and
               not items.get("Thumbnail size", {}).get("enabled") and
               menu["items"][0]["selected"],
               "F10 opens the settings menu with the desktop's items, the first selected", menu)
@@ -486,7 +486,9 @@ def run(binary, base, defect=None):
         sub = s[2].get("menu") or {}
         check(sub.get("submenu") == "theme" and sub.get("in_submenu") and
               [i["label"] for i in sub.get("subitems", []) if i["checked"]] ==
-              [{"warm": "Warm (Light)", "night": "Night (Dark)", "paper": "Paper (Light)"}[s[2]["theme"]]],
+              [{"warm": "Warm (Light)", "night": "Night (Dark)", "paper": "Paper (Light)",
+                "graphite": "Graphite (Dark)", "ember": "Ember (Dark)", "mist": "Mist (Light)",
+                "blossom": "Blossom (Light)"}[s[2]["theme"]]],
               "Right opens Theme with the current theme chosen", sub)
         check((s[3].get("menu") or {}).get("submenu") is None and (s[3].get("menu") or {}).get("open") == "settings"
               and s[4].get("menu") is None, "Esc closes the submenu, then the menu",
@@ -498,13 +500,40 @@ def run(binary, base, defect=None):
         check(s[7].get("zoom") == 150 and "zoom=150" in open(config, encoding="utf-8").read(),
               "+ steps through the menu's levels, and the zoom is saved", s[7].get("zoom"))
 
+    # Width is a submenu of the reader's measure, from the original page out to
+    # wider choices. Changing it reflows the page and keeps the zoom setting.
+    r = fb(f"{base}/09-article.html", [
+        "wait", "STATE", "SHOT standard", "send \\e[21~",
+        "send \\e[B", "send \\e[B", "send \\e[B", "send \\e[B", "send \\e[C", "STATE",
+        "send \\e[B", "send \\e[B", "send \\r", "wait", "STATE", "SHOT wider", "quit"])
+    s = r.states
+    if check(len(s) == 3, "the width script ran", r.process.stderr[-300:]):
+        sub = s[1].get("menu") or {}
+        check(sub.get("submenu") == "width" and sub.get("in_submenu") and
+              [i["label"] for i in sub.get("subitems", [])] ==
+              ["Standard", "Wide", "Wider", "Widest"] and
+              [i["label"] for i in sub.get("subitems", []) if i["checked"]] == ["Standard"],
+              "Width offers Standard through Widest and starts on Standard", sub)
+        standard, wider = r.shot("standard"), r.shot("wider")
+        check(s[2].get("reading_width") == "wider" and s[2].get("zoom") == s[0].get("zoom") and
+              s[2].get("page_height", 0) <= s[0].get("page_height", 0) and
+              standard and wider and standard[2] != wider[2] and
+              "width=wider" in open(config, encoding="utf-8").read(),
+              "choosing Wider reflows the page, keeps zoom, and is saved",
+              (s[2].get("reading_width"), s[0].get("page_height"), s[2].get("page_height")))
+    # Leave the shared settings on Standard so later menu-geometry checks use
+    # the original page height; the zoom is reset by their own 0 key.
+    fb(f"{base}/09-article.html", [
+        "wait", "send \\e[21~", "send \\e[B", "send \\e[B", "send \\e[B", "send \\e[B",
+        "send \\e[C", "send \\e[H", "send \\r", "wait", "quit"])
+
     # The same by the pointer: a click opens a menu, resting on an item
     # opens its submenu, a click chooses, and a click elsewhere closes.
     r = fb(f"{base}/09-article.html", ["wait", "send \\e[21~", "STATE", "send \\e", "send 0", "wait", "quit"])
     geometry = r.state(0)
     menu = geometry.get("menu") or {}
     buttons = geometry.get("buttons") or {}
-    if check(len(menu.get("items", [])) == 10 and buttons.get("settings"), "the menu geometry was read", geometry):
+    if check(len(menu.get("items", [])) == 11 and buttons.get("settings"), "the menu geometry was read", geometry):
         sx, sy, sw, sh = buttons["settings"]
         cx, cy, cw, ch = buttons["sections"]
         theme = menu["items"][2]

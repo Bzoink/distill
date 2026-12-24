@@ -135,6 +135,52 @@ static void test_webp_round_trip(void)
     WebPFree(bytes);
 }
 
+static void test_gif_decode(void)
+{
+    /* A 2x2 GIF89a with a 128-colour global table, a transparent index, and
+       literal LZW codes so the first frame decodes without needing an encoder. */
+    unsigned char bytes[6 + 7 + 128 * 3 + 8 + 10 + 9 + 1];
+    size_t at = 0;
+    memcpy(bytes + at, "GIF89a", 6); at += 6;
+    bytes[at++] = 2; bytes[at++] = 0;             /* logical width */
+    bytes[at++] = 2; bytes[at++] = 0;             /* logical height */
+    bytes[at++] = 0xF6;                            /* global table, 128 entries */
+    bytes[at++] = 0; bytes[at++] = 0;             /* background, aspect */
+    memset(bytes + at, 0, 128 * 3); at += 128 * 3;
+    bytes[at - 128 * 3 + 0] = 255; bytes[at - 128 * 3 + 1] = 0; bytes[at - 128 * 3 + 2] = 0;
+    bytes[at - 128 * 3 + 3] = 0; bytes[at - 128 * 3 + 4] = 255; bytes[at - 128 * 3 + 5] = 0;
+    bytes[at - 128 * 3 + 6] = 0; bytes[at - 128 * 3 + 7] = 0; bytes[at - 128 * 3 + 8] = 255;
+    bytes[at - 128 * 3 + 9] = 0; bytes[at - 128 * 3 + 10] = 0; bytes[at - 128 * 3 + 11] = 255;
+    /* Graphic control extension: transparent index 2. */
+    bytes[at++] = 0x21; bytes[at++] = 0xF9; bytes[at++] = 4;
+    bytes[at++] = 1; bytes[at++] = 0; bytes[at++] = 0; bytes[at++] = 2; bytes[at++] = 0;
+    /* Image descriptor: full 2x2 frame, no local table, not interlaced. */
+    bytes[at++] = 0x2C;
+    bytes[at++] = 0; bytes[at++] = 0; bytes[at++] = 0; bytes[at++] = 0;
+    bytes[at++] = 2; bytes[at++] = 0; bytes[at++] = 2; bytes[at++] = 0;
+    bytes[at++] = 0;
+    /* Min code size 7: clear, pixels 0,1,2,3, end. */
+    bytes[at++] = 7; bytes[at++] = 6;
+    bytes[at++] = 0x80; bytes[at++] = 0x00; bytes[at++] = 0x01;
+    bytes[at++] = 0x02; bytes[at++] = 0x03; bytes[at++] = 0x81;
+    bytes[at++] = 0; bytes[at++] = 0x3B;
+    assert(at == sizeof(bytes));
+
+    assert(strcmp(d_image_format_name(bytes, at), "gif") == 0);
+    DImage decoded;
+    assert(d_image_decode(bytes, at, &decoded));
+    assert(decoded.width == 2 && decoded.height == 2);
+    expect_pixel(decoded.pixels[0], 255, 255, 0, 0);
+    expect_pixel(decoded.pixels[1], 255, 0, 255, 0);
+    assert(decoded.pixels[2] == 0);
+    expect_pixel(decoded.pixels[3], 255, 0, 0, 255);
+    d_image_free(&decoded);
+
+    /* Truncation must fail rather than decode whatever follows. */
+    assert(!d_image_decode(bytes, at - 6, &decoded));
+    assert(decoded.pixels == NULL);
+}
+
 static void test_format_sniffing(void)
 {
     /* The format comes from the bytes, never from a name or a served content
@@ -152,10 +198,9 @@ static void test_failures_are_reported(void)
     assert(!d_image_decode(NULL, 0, &decoded));
     assert(!d_image_decode((const unsigned char *)"", 0, &decoded));
 
-    /* A recognised format with no decoder must say which format it is. An
-       empty box tells the reader nothing about why. */
+    /* A truncated recognised format must name itself and fail cleanly. */
     assert(!d_image_decode((const unsigned char *)"GIF89a\0\0\0\0", 10, &decoded));
-    assert(strstr(d_image_last_error(), "gif"));
+    assert(strstr(d_image_last_error(), "GIF") || strstr(d_image_last_error(), "gif"));
     assert(decoded.pixels == NULL);
 
     assert(!d_image_decode((const unsigned char *)"nonsense bytes here", 19, &decoded));
@@ -223,6 +268,7 @@ int main(void)
     test_png_round_trip();
     test_jpeg_round_trip();
     test_webp_round_trip();
+    test_gif_decode();
     test_format_sniffing();
     test_failures_are_reported();
     test_thumbnail_round_trip();

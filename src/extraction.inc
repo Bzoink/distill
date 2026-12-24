@@ -1579,14 +1579,23 @@ static char *block_href(Engine *engine, lxb_dom_node_t *root, lxb_dom_node_t *no
         break;
     }
     NodeVec inner = find_selector(node, "a");
+    char *block_text = compact_text(node);
     char *found = d_strdup("");
     for (size_t i = 0; i < inner.length; ++i) {
+        /* Only a block that is entirely one link gets the block-level href.
+           A paragraph mentioning several links must stay text with its own
+           inline links, not become one large link to the first of them. */
+        char *link_text = compact_text(inner.items[i]);
+        bool whole_block = d_eq(block_text, link_text);
+        free(link_text);
+        if (!whole_block) continue;
         char *raw = attr_value(lxb_dom_interface_element(inner.items[i]), "href");
         char *url = safe_uri(engine, raw, rejected);
         free(raw);
         if (*url) { free(found); found = url; break; }
         free(url);
     }
+    free(block_text);
     free(inner.items);
     (void)root;
     return found;
@@ -2177,6 +2186,11 @@ typedef struct {
 } SequenceBuild;
 
 typedef struct {
+    bool ordered;
+    int counter;
+} ListContext;
+
+typedef struct {
     Engine *engine;
     lxb_dom_node_t *root;
     ImageReferences *images;
@@ -2189,6 +2203,12 @@ typedef struct {
     size_t chars;
     SequenceBuild *sequence;
     size_t block_index;
+    ListContext lists[16];
+    int list_depth;
+    bool emit_list_metadata;
+    bool emit_list_ordered;
+    int emit_list_level;
+    int emit_list_number;
 } BlockWalk;
 
 static bool block_skip_subtree(const char *tag)
@@ -2203,6 +2223,252 @@ static bool block_skip_subtree(const char *tag)
     for (size_t i = 0; i < sizeof(tags) / sizeof(tags[0]); ++i)
         if (d_eq(tag, tags[i])) return true;
     return false;
+}
+
+/* SVG <title>/<desc> nodes are accessibility metadata, not visible prose.
+   Text extraction skips the whole svg subtree so an icon-only button does not
+   turn into a button labelled by its icon's internal title. */
+static void collect_text_without_svg(lxb_dom_node_t *node, DBuffer *out, bool skip_lists)
+{
+    if (!node) return;
+    if (!is_element(node)) {
+        if (node->type == LXB_DOM_NODE_TYPE_TEXT) {
+            char *text = node_text(node);
+            dbuf_puts(out, text);
+            free(text);
+        } else {
+            for (lxb_dom_node_t *child = node->first_child; child; child = child->next)
+                collect_text_without_svg(child, out, skip_lists);
+        }
+        return;
+    }
+    char *tag = node_tag(node);
+    bool skip = d_eq(tag, "svg") || d_eq(tag, "script") || d_eq(tag, "style") ||
+                d_eq(tag, "noscript") || d_eq(tag, "template") ||
+                (skip_lists && (d_eq(tag, "ul") || d_eq(tag, "ol") || d_eq(tag, "dl")));
+    free(tag);
+    if (skip) return;
+    for (lxb_dom_node_t *child = node->first_child; child; child = child->next)
+        collect_text_without_svg(child, out, skip_lists);
+}
+
+static char *compact_raw_text(const char *raw)
+{
+    DBuffer out;
+    dbuf_init(&out);
+    bool space = false;
+    size_t length = strlen(raw ? raw : "");
+    for (size_t i = 0; i < length;) {
+        size_t whitespace = 0;
+        const unsigned char *current = (const unsigned char *)raw + i;
+        if (d_isspace((char)*current)) whitespace = 1;
+        else if (i + 1 < length && current[0] == 0xc2 && current[1] == 0xa0) whitespace = 2;
+        else if (i + 2 < length && current[0] == 0xe2 && current[1] == 0x80 &&
+                 ((current[2] >= 0x80 && current[2] <= 0x8a) || current[2] == 0xaf)) whitespace = 3;
+        else if (i + 2 < length && current[0] == 0xe3 && current[1] == 0x80 && current[2] == 0x80) whitespace = 3;
+        if (whitespace) { if (out.length) space = true; i += whitespace; continue; }
+        if (space && out.length) dbuf_puts(&out, " ");
+        space = false;
+        dbuf_append(&out, raw + i, 1);
+        ++i;
+    }
+    return dbuf_take(&out);
+}
+
+static char *compact_text_without_svg(lxb_dom_node_t *node)
+{
+    DBuffer raw;
+    dbuf_init(&raw);
+    collect_text_without_svg(node, &raw, false);
+    if (!raw.data) dbuf_puts(&raw, "");
+    char *text = compact_raw_text(raw.data);
+    dbuf_free(&raw);
+    return text;
+}
+
+static char *compact_list_item_text(lxb_dom_node_t *node)
+{
+    DBuffer raw;
+    dbuf_init(&raw);
+    collect_text_without_svg(node, &raw, true);
+    if (!raw.data) dbuf_puts(&raw, "");
+    char *text = compact_raw_text(raw.data);
+    dbuf_free(&raw);
+    return text;
+}
+
+typedef struct {
+    DBuffer parts;
+    bool first;
+    bool has_link;
+    bool has_style;
+} CellParts;
+
+static char *compact_part_text(const char *raw, bool keep_leading)
+{
+    DBuffer out; dbuf_init(&out);
+    bool space = false;
+    size_t length = strlen(raw ? raw : "");
+    for (size_t i = 0; i < length;) {
+        size_t whitespace = 0;
+        const unsigned char *current = (const unsigned char *)raw + i;
+        if (d_isspace((char)*current)) whitespace = 1;
+        else if (i + 1 < length && current[0] == 0xc2 && current[1] == 0xa0) whitespace = 2;
+        else if (i + 2 < length && current[0] == 0xe2 && current[1] == 0x80 &&
+                 ((current[2] >= 0x80 && current[2] <= 0x8a) || current[2] == 0xaf)) whitespace = 3;
+        else if (i + 2 < length && current[0] == 0xe3 && current[1] == 0x80 && current[2] == 0x80) whitespace = 3;
+        if (whitespace) { space = true; i += whitespace; continue; }
+        if (space) {
+            if (out.length || keep_leading) dbuf_puts(&out, " ");
+            space = false;
+        }
+        dbuf_append(&out, raw + i, 1);
+        ++i;
+    }
+    if (space && out.length) dbuf_puts(&out, " ");
+    return dbuf_take(&out);
+}
+
+static void cell_parts_flush_text(CellParts *parts, DBuffer *run, unsigned style)
+{
+    char *raw = run->data ? dbuf_take(run) : d_strdup("");
+    char *text = compact_part_text(raw, !parts->first);
+    free(raw);
+    dbuf_init(run);
+    if (*text) {
+        if (!parts->first) dbuf_puts(&parts->parts, ",");
+        parts->first = false;
+        char *q = json_quote(text);
+        dbuf_printf(&parts->parts, "{\"text\":%s", q);
+        free(q);
+        static const struct { unsigned bit; const char *name; } styles[] = {
+            {1u, "strong"}, {2u, "em"}, {4u, "code"}, {8u, "underline"},
+            {16u, "strike"}, {32u, "sub"}, {64u, "sup"},
+        };
+        for (size_t i = 0; i < sizeof(styles) / sizeof(styles[0]); ++i) {
+            if (style & styles[i].bit) {
+                dbuf_printf(&parts->parts, ",\"%s\":true", styles[i].name);
+                parts->has_style = true;
+            }
+        }
+        dbuf_puts(&parts->parts, "}");
+    }
+    free(text);
+}
+
+static unsigned link_descendant_style_bits(lxb_dom_node_t *node)
+{
+    static const struct { const char *tag; unsigned bit; } tags[] = {
+        {"strong", 1u}, {"b", 1u}, {"em", 2u}, {"i", 2u}, {"cite", 2u},
+        {"var", 2u}, {"dfn", 2u}, {"code", 4u}, {"tt", 4u}, {"kbd", 4u},
+        {"samp", 4u}, {"u", 8u}, {"ins", 8u}, {"s", 16u}, {"strike", 16u},
+        {"del", 16u}, {"sub", 32u}, {"sup", 64u},
+    };
+    unsigned bits = 0;
+    for (size_t i = 0; i < sizeof(tags) / sizeof(tags[0]); ++i) {
+        if (bits & tags[i].bit) continue;
+        NodeVec found = find_selector(node, tags[i].tag);
+        if (found.length) bits |= tags[i].bit;
+        free(found.items);
+    }
+    return bits;
+}
+
+static void collect_cell_parts(Engine *engine, lxb_dom_node_t *node, CellParts *parts,
+                               DBuffer *run, unsigned style, bool skip_lists, size_t *rejected)
+{
+    if (!node) return;
+    if (!is_element(node)) {
+        if (node->type == LXB_DOM_NODE_TYPE_TEXT) {
+            char *text = node_text(node);
+            dbuf_puts(run, text);
+            free(text);
+        } else {
+            for (lxb_dom_node_t *child = node->first_child; child; child = child->next)
+                collect_cell_parts(engine, child, parts, run, style, skip_lists, rejected);
+        }
+        return;
+    }
+    char *tag = node_tag(node);
+    bool skip = d_eq(tag, "svg") || d_eq(tag, "script") || d_eq(tag, "style") ||
+                d_eq(tag, "noscript") || d_eq(tag, "template") || d_eq(tag, "table") ||
+                (skip_lists && (d_eq(tag, "ul") || d_eq(tag, "ol") || d_eq(tag, "dl")));
+    if (skip) { free(tag); return; }
+    if (d_eq(tag, "br")) {
+        dbuf_puts(run, " ");
+        free(tag);
+        return;
+    }
+    unsigned inner_style = style;
+    if (d_eq(tag, "strong") || d_eq(tag, "b")) inner_style |= 1u;
+    else if (d_eq(tag, "em") || d_eq(tag, "i") || d_eq(tag, "cite") ||
+             d_eq(tag, "var") || d_eq(tag, "dfn")) inner_style |= 2u;
+    else if (d_eq(tag, "code") || d_eq(tag, "tt") || d_eq(tag, "kbd") ||
+             d_eq(tag, "samp")) inner_style |= 4u;
+    else if (d_eq(tag, "u") || d_eq(tag, "ins")) inner_style |= 8u;
+    else if (d_eq(tag, "s") || d_eq(tag, "strike") || d_eq(tag, "del")) inner_style |= 16u;
+    else if (d_eq(tag, "sub")) inner_style |= 32u;
+    else if (d_eq(tag, "sup")) inner_style |= 64u;
+    if (inner_style != style) {
+        cell_parts_flush_text(parts, run, style);
+        for (lxb_dom_node_t *child = node->first_child; child; child = child->next)
+            collect_cell_parts(engine, child, parts, run, inner_style, skip_lists, rejected);
+        cell_parts_flush_text(parts, run, inner_style);
+        free(tag);
+        return;
+    }
+    if (d_eq(tag, "a")) {
+        char *raw = attr_value(lxb_dom_interface_element(node), "href");
+        char *url = safe_uri(engine, raw, rejected);
+        free(raw);
+        char *text = compact_text_without_svg(node);
+        if (*url && *text) {
+            cell_parts_flush_text(parts, run, style);
+            if (!parts->first) dbuf_puts(&parts->parts, ",");
+            parts->first = false;
+            unsigned link_style = style | link_descendant_style_bits(node);
+            char *qt = json_quote(text), *qu = json_quote(url);
+            dbuf_printf(&parts->parts, "{\"text\":%s,\"url\":%s", qt, qu);
+            free(qt); free(qu);
+            static const struct { unsigned bit; const char *name; } styles[] = {
+                {1u, "strong"}, {2u, "em"}, {4u, "code"}, {8u, "underline"},
+                {16u, "strike"}, {32u, "sub"}, {64u, "sup"},
+            };
+            for (size_t s = 0; s < sizeof(styles) / sizeof(styles[0]); ++s) {
+                if (link_style & styles[s].bit) {
+                    dbuf_printf(&parts->parts, ",\"%s\":true", styles[s].name);
+                    parts->has_style = true;
+                }
+            }
+            dbuf_puts(&parts->parts, "}");
+            parts->has_link = true;
+        } else {
+            dbuf_puts(run, text);
+        }
+        free(url); free(text); free(tag);
+        return;
+    }
+    free(tag);
+    for (lxb_dom_node_t *child = node->first_child; child; child = child->next)
+        collect_cell_parts(engine, child, parts, run, style, skip_lists, rejected);
+}
+
+/* A search-result blockquote (Wiby and similar old-web engines) keeps the
+   title link, a p.url and a p summary as siblings. Compacting the whole quote
+   into one block made the URL and summary part of the title link; walking its
+   children instead keeps each line separate and only the title clickable. */
+static bool blockquote_is_search_result(lxb_dom_node_t *node)
+{
+    NodeVec paragraphs = find_selector(node, "p");
+    bool found = false;
+    for (size_t i = 0; i < paragraphs.length; ++i) {
+        if (class_contains(lxb_dom_interface_element(paragraphs.items[i]), "url")) {
+            found = true;
+            break;
+        }
+    }
+    free(paragraphs.items);
+    return found;
 }
 
 static bool block_container_tag(const char *tag)
@@ -2287,19 +2553,23 @@ static void sequence_walk_links(BlockWalk *walk, lxb_dom_node_t *node)
 }
 
 static void block_walk_emit(BlockWalk *walk, const char *type, const char *text,
-                            const char *href, lxb_dom_node_t *node)
+                            const char *href, const char *parts, lxb_dom_node_t *node)
 {
     if (!text || !*text) return;
     if (!walk->first) dbuf_puts(walk->out, ",");
     walk->first = false;
     char *qt = json_quote(type), *qx = json_quote(text), *qh = json_quote(href ? href : "");
-    if (walk->include_main_flag) {
-        dbuf_printf(walk->out, "{\"type\":%s,\"text\":%s,\"href\":%s,\"main\":%s}",
-                    qt, qx, qh,
+    dbuf_printf(walk->out, "{\"type\":%s,\"text\":%s,\"href\":%s", qt, qx, qh);
+    if (parts && *parts) dbuf_printf(walk->out, ",\"parts\":[%s]", parts);
+    if (d_eq(type, "li") && walk->emit_list_metadata)
+        dbuf_printf(walk->out, ",\"list\":\"%s\",\"level\":%d,\"number\":%d",
+                    walk->emit_list_ordered ? "ordered" : "bullet",
+                    walk->emit_list_level, walk->emit_list_number);
+    if (walk->include_main_flag)
+        dbuf_printf(walk->out, ",\"main\":%s}",
                     main_content_holds(walk->main_item, node) ? "true" : "false");
-    } else {
-        dbuf_printf(walk->out, "{\"type\":%s,\"text\":%s,\"href\":%s}", qt, qx, qh);
-    }
+    else
+        dbuf_puts(walk->out, "}");
     walk->chars += strlen(text);
     free(qt); free(qx); free(qh);
     if (walk->sequence) {
@@ -2324,7 +2594,7 @@ static void block_walk_flush(BlockWalk *walk, BlockInlineRun *run)
     run->node = NULL;
     dbuf_free(&run->text);
     dbuf_init(&run->text);
-    if (*text) block_walk_emit(walk, "p", text, href ? href : "", node);
+    if (*text) block_walk_emit(walk, "p", text, href ? href : "", NULL, node);
     free(text);
     free(href);
 }
@@ -2384,17 +2654,21 @@ static void block_walk_node(BlockWalk *walk, lxb_dom_node_t *node, bool at_item_
         bool action_button = d_eq(tag, "button");
         if (!action_button) {
             char *role = attr_value(element, "role");
-            action_button = d_eq(role, "button");
+            /* A role=button with a popup/disclosure attribute is a page
+               popover trigger, not a standalone action the reader can replay. */
+            action_button = d_eq(role, "button") &&
+                            !has_attr(element, "aria-haspopup") &&
+                            !has_attr(element, "aria-expanded");
             free(role);
         }
         if (action_button) {
             char *node_id = attr_value(element, "data-distill-node");
             if (*node_id) {
-                char *text = compact_text(node);
+                char *text = compact_text_without_svg(node);
                 if (*text) {
                     char *href = d_cat2("distill-action:", node_id);
                     block_walk_flush(walk, run);
-                    block_walk_emit(walk, "button", text, href, node);
+                    block_walk_emit(walk, "button", text, href, NULL, node);
                     free(href);
                 }
                 free(text);
@@ -2406,12 +2680,22 @@ static void block_walk_node(BlockWalk *walk, lxb_dom_node_t *node, bool at_item_
         }
     }
     if (walk->sequence && (d_eq(tag, "form") || d_eq(tag, "table"))) {
+        size_t index = SIZE_MAX;
         if (d_eq(tag, "form")) {
-            size_t index = node_index_in_vec(walk->sequence->forms, node);
+            index = node_index_in_vec(walk->sequence->forms, node);
             if (index != SIZE_MAX) sequence_emit(walk, "form", index, node);
         } else {
-            size_t index = node_index_in_vec(walk->sequence->tables, node);
+            index = node_index_in_vec(walk->sequence->tables, node);
             if (index != SIZE_MAX) sequence_emit(walk, "table", index, node);
+        }
+        if (index == SIZE_MAX && d_eq(tag, "table")) {
+            /* A layout table is not a table entry of its own; walk through it
+               so its text and any real inner data table still appear. */
+            for (lxb_dom_node_t *child = node->first_child; child; child = child->next)
+                block_walk_node(walk, child, false, run);
+            block_walk_flush(walk, run);
+            free(tag);
+            return;
         }
         sequence_walk_links(walk, node);
         block_walk_flush(walk, run);
@@ -2439,16 +2723,97 @@ static void block_walk_node(BlockWalk *walk, lxb_dom_node_t *node, bool at_item_
         free(tag);
         return;
     }
+    if (d_eq(tag, "ul") || d_eq(tag, "ol")) {
+        block_walk_flush(walk, run);
+        bool pushed = walk->list_depth < (int)(sizeof(walk->lists) / sizeof(walk->lists[0]));
+        if (pushed) {
+            int start = 1;
+            if (d_eq(tag, "ol")) {
+                char *raw = attr_value(lxb_dom_interface_element(node), "start");
+                char *end = NULL;
+                long value = *raw ? strtol(raw, &end, 10) : 0;
+                if (end && end != raw && value >= 0 && value <= 1000000) start = (int)value;
+                free(raw);
+            }
+            walk->lists[walk->list_depth++] =
+                (ListContext){.ordered = d_eq(tag, "ol"), .counter = start - 1};
+        }
+        for (lxb_dom_node_t *child = node->first_child; child; child = child->next)
+            block_walk_node(walk, child, false, run);
+        if (pushed) --walk->list_depth;
+        block_walk_flush(walk, run);
+        free(tag);
+        return;
+    }
+    if (d_eq(tag, "li") && walk->list_depth > 0) {
+        block_walk_flush(walk, run);
+        ListContext *list = &walk->lists[walk->list_depth - 1];
+        lxb_dom_element_t *element = lxb_dom_interface_element(node);
+        char *raw_value = attr_value(element, "value");
+        if (*raw_value) {
+            char *end = NULL;
+            long value = strtol(raw_value, &end, 10);
+            if (end && end != raw_value && value >= 0 && value <= 1000000)
+                list->counter = (int)value - 1;
+        }
+        free(raw_value);
+        ++list->counter;
+        walk->emit_list_metadata = true;
+        walk->emit_list_ordered = list->ordered;
+        walk->emit_list_level = walk->list_depth;
+        walk->emit_list_number = list->ordered ? list->counter : 0;
+        char *text = compact_list_item_text(node);
+        if (*text) {
+            char *href = block_href(walk->engine, walk->root, node, walk->rejected);
+            CellParts parts = {0};
+            dbuf_init(&parts.parts);
+            parts.first = true;
+            DBuffer part_run; dbuf_init(&part_run);
+            collect_cell_parts(walk->engine, node, &parts, &part_run, 0, true, walk->rejected);
+            cell_parts_flush_text(&parts, &part_run, 0);
+            dbuf_free(&part_run);
+            block_walk_emit(walk, "li", text, href,
+                            (parts.has_link || parts.has_style) && parts.parts.data
+                                ? parts.parts.data : NULL,
+                            node);
+            dbuf_free(&parts.parts);
+            free(href);
+        }
+        free(text);
+        walk->emit_list_metadata = false;
+        for (lxb_dom_node_t *child = node->first_child; child; child = child->next) {
+            if (!is_element(child)) continue;
+            char *child_tag = node_tag(child);
+            bool nested_list = d_eq(child_tag, "ul") || d_eq(child_tag, "ol");
+            free(child_tag);
+            if (nested_list) block_walk_node(walk, child, false, run);
+        }
+        block_walk_flush(walk, run);
+        free(tag);
+        return;
+    }
     /* An entry wrapper can itself be a <li>. Do not collapse that wrapper
        into one reader-list-item; its heading and paragraphs are the readable
        blocks the promoted item is meant to preserve. */
     bool entry_list_wrapper = at_item_root && d_eq(tag, "li");
-    if (block_tag(tag) && !entry_list_wrapper) {
+    bool result_quote = d_eq(tag, "blockquote") && blockquote_is_search_result(node);
+    if (block_tag(tag) && !entry_list_wrapper && !result_quote) {
         block_walk_flush(walk, run);
-        char *text = compact_text(node);
+        char *text = compact_text_without_svg(node);
         if (*text) {
             char *href = block_href(walk->engine, walk->root, node, walk->rejected);
-            block_walk_emit(walk, tag, text, href, node);
+            CellParts parts = {0};
+            dbuf_init(&parts.parts);
+            parts.first = true;
+            DBuffer part_run; dbuf_init(&part_run);
+            collect_cell_parts(walk->engine, node, &parts, &part_run, 0, false, walk->rejected);
+            cell_parts_flush_text(&parts, &part_run, 0);
+            dbuf_free(&part_run);
+            block_walk_emit(walk, tag, text, href,
+                            (parts.has_link || parts.has_style) && parts.parts.data
+                                ? parts.parts.data : NULL,
+                            node);
+            dbuf_free(&parts.parts);
             free(href);
         }
         free(text);
@@ -2467,7 +2832,7 @@ static void block_walk_node(BlockWalk *walk, lxb_dom_node_t *node, bool at_item_
         free(tag);
         return;
     }
-    if (block_container_tag(tag) || entry_list_wrapper) {
+    if (block_container_tag(tag) || entry_list_wrapper || result_quote) {
         for (lxb_dom_node_t *child = node->first_child; child; child = child->next)
             block_walk_node(walk, child, false, run);
         block_walk_flush(walk, run);
@@ -2570,23 +2935,190 @@ static char *document_title(lxb_dom_node_t *root)
     return text;
 }
 
-static char *table_json(lxb_dom_node_t *root)
+static lxb_dom_node_t *nearest_ancestor_tag(lxb_dom_node_t *node, const char *wanted)
+{
+    for (lxb_dom_node_t *up = node ? node->parent : NULL; up; up = up->parent) {
+        if (!is_element(up)) continue;
+        char *tag = node_tag(up);
+        bool match = d_eq(tag, wanted);
+        free(tag);
+        if (match) return up;
+    }
+    return NULL;
+}
+
+static void collect_row_cells(lxb_dom_node_t *node, lxb_dom_node_t *row, NodeVec *out)
+{
+    for (lxb_dom_node_t *child = node ? node->first_child : NULL; child; child = child->next) {
+        if (!is_element(child)) continue;
+        char *tag = node_tag(child);
+        bool cell = d_eq(tag, "th") || d_eq(tag, "td");
+        free(tag);
+        if (cell && nearest_ancestor_tag(child, "tr") == row) {
+            node_vec_push(out, child);
+            continue;
+        }
+        collect_row_cells(child, row, out);
+    }
+}
+
+static int table_span_value(lxb_dom_element_t *element, const char *name)
+{
+    char *raw = attr_value(element, name);
+    if (!*raw) { free(raw); return 1; }
+    char *end = NULL;
+    long value = strtol(raw, &end, 10);
+    bool valid = end && end != raw;
+    free(raw);
+    if (!valid || value < 1) return 1;
+    if (value > 1000) value = 1000;
+    return (int)value;
+}
+
+static bool table_is_layout(lxb_dom_node_t *table)
+{
+    if (!is_element(table)) return true;
+    lxb_dom_element_t *element = lxb_dom_interface_element(table);
+    char *role = attr_value(element, "role");
+    bool presentational = d_ieq(role, "presentation") || d_ieq(role, "none");
+    free(role);
+    if (presentational) return true;
+    /* An outer table wrapping another table is a layout frame, not data. */
+    NodeVec nested = find_selector(table, "table");
+    bool has_nested = nested.length > 1;
+    free(nested.items);
+    if (has_nested) return true;
+    NodeVec rows = find_selector(table, "tr");
+    size_t row_count = 0, max_columns = 0;
+    bool has_th = false;
+    for (size_t r = 0; r < rows.length; ++r) {
+        lxb_dom_node_t *row = rows.items[r];
+        if (nearest_ancestor_tag(row, "table") != table) continue;
+        ++row_count;
+        NodeVec cells = {0};
+        collect_row_cells(row, row, &cells);
+        size_t columns = 0;
+        for (size_t c = 0; c < cells.length; ++c) {
+            lxb_dom_element_t *cell = lxb_dom_interface_element(cells.items[c]);
+            columns += (size_t)table_span_value(cell, "colspan");
+            char *cell_tag = node_tag(cells.items[c]);
+            if (d_eq(cell_tag, "th")) has_th = true;
+            free(cell_tag);
+        }
+        if (columns > max_columns) max_columns = columns;
+        free(cells.items);
+    }
+    free(rows.items);
+    NodeVec captions = find_selector(table, "caption");
+    bool has_caption = captions.length > 0;
+    free(captions.items);
+    if (row_count < 2 || max_columns < 2) return true;
+    char *border_raw = attr_value(element, "border");
+    char *border = d_trim(border_raw);
+    bool zero_border = d_eq(border, "0");
+    bool has_border_attr = has_attr(element, "border");
+    free(border);
+    free(border_raw);
+    bool legacy_layout = has_attr(element, "align") || has_attr(element, "bgcolor") ||
+                         has_attr(element, "cellpadding") || has_attr(element, "cellspacing") ||
+                         has_attr(element, "width");
+    if (!has_th && !has_caption &&
+        (zero_border || (!has_border_attr && legacy_layout)))
+        return true;
+    return false;
+}
+
+static bool table_is_extractable(lxb_dom_node_t *root, lxb_dom_node_t *table)
+{
+    if (hidden_node(root, table)) return false;
+    if (table_is_layout(table)) return false;
+    NodeVec rows = find_selector(table, "tr");
+    bool has_content = false;
+    for (size_t r = 0; r < rows.length && !has_content; ++r) {
+        if (nearest_ancestor_tag(rows.items[r], "table") != table) continue;
+        NodeVec cells = {0};
+        collect_row_cells(rows.items[r], rows.items[r], &cells);
+        for (size_t c = 0; c < cells.length; ++c) {
+            char *text = compact_text_without_svg(cells.items[c]);
+            if (*text) has_content = true;
+            free(text);
+            if (has_content) break;
+        }
+        free(cells.items);
+    }
+    free(rows.items);
+    return has_content;
+}
+
+static char *table_json(Engine *engine, lxb_dom_node_t *root, size_t *rejected)
 {
     DBuffer out; dbuf_init(&out); dbuf_puts(&out, "["); bool first_table = true;
     NodeVec tables = find_selector(root, "table");
     for (size_t i = 0; i < tables.length; ++i) {
-        NodeVec captions = find_selector(tables.items[i], "caption"); NodeVec rows = find_selector(tables.items[i], "tr");
-        if (!first_table) dbuf_puts(&out, ","); first_table = false;
-        char *caption = captions.length ? compact_text(captions.items[0]) : d_strdup(""); char *qc = json_quote(caption);
-        dbuf_printf(&out, "{\"caption\":%s,\"rows\":[", qc); free(qc); free(caption);
+        lxb_dom_node_t *table = tables.items[i];
+        if (!table_is_extractable(root, table)) continue;
+
+        NodeVec captions = find_selector(table, "caption");
+        NodeVec rows = find_selector(table, "tr");
+        DBuffer row_out; dbuf_init(&row_out);
+        bool first_row = true, has_content = false;
         for (size_t r = 0; r < rows.length; ++r) {
-            NodeVec cells = find_selector(rows.items[r], "th"); NodeVec td = find_selector(rows.items[r], "td");
-            for (size_t j = 0; j < td.length; ++j) node_vec_push(&cells, td.items[j]);
-            if (r) dbuf_puts(&out, ","); dbuf_puts(&out, "[");
-            for (size_t c = 0; c < cells.length; ++c) { if (c) dbuf_puts(&out, ","); char *text = compact_text(cells.items[c]); char *q = json_quote(text); dbuf_puts(&out, q); free(q); free(text); }
-            dbuf_puts(&out, "]"); free(cells.items); free(td.items);
+            lxb_dom_node_t *row = rows.items[r];
+            if (nearest_ancestor_tag(row, "table") != table) continue;
+            NodeVec cells = {0};
+            collect_row_cells(row, row, &cells);
+            if (!cells.length) { free(cells.items); continue; }
+            if (!first_row) dbuf_puts(&row_out, ",");
+            first_row = false;
+            dbuf_puts(&row_out, "[");
+            for (size_t c = 0; c < cells.length; ++c) {
+                if (c) dbuf_puts(&row_out, ",");
+                lxb_dom_element_t *element = lxb_dom_interface_element(cells.items[c]);
+                int colspan = table_span_value(element, "colspan");
+                int rowspan = table_span_value(element, "rowspan");
+                char *text = compact_text_without_svg(cells.items[c]);
+                if (*text) has_content = true;
+                CellParts parts = {0};
+                dbuf_init(&parts.parts);
+                parts.first = true;
+                DBuffer run; dbuf_init(&run);
+                collect_cell_parts(engine, cells.items[c], &parts, &run, 0, false, rejected);
+                cell_parts_flush_text(&parts, &run, 0);
+                dbuf_free(&run);
+                if (colspan > 1 || rowspan > 1 || parts.has_link || parts.has_style) {
+                    char *q = json_quote(text);
+                    dbuf_printf(&row_out, "{\"text\":%s,\"colspan\":%d,\"rowspan\":%d,\"parts\":[",
+                                q, colspan, rowspan);
+                    free(q);
+                    if (parts.parts.data) dbuf_puts(&row_out, parts.parts.data);
+                    dbuf_puts(&row_out, "]}");
+                } else {
+                    char *q = json_quote(text);
+                    dbuf_puts(&row_out, q);
+                    free(q);
+                }
+                dbuf_free(&parts.parts);
+                free(text);
+            }
+            dbuf_puts(&row_out, "]");
+            free(cells.items);
         }
-        dbuf_puts(&out, "]}"); free(captions.items); free(rows.items);
+        free(rows.items);
+        if (!has_content) {
+            dbuf_free(&row_out);
+            free(captions.items);
+            continue;
+        }
+        if (!first_table) dbuf_puts(&out, ",");
+        first_table = false;
+        char *caption = captions.length ? compact_text(captions.items[0]) : d_strdup("");
+        char *qc = json_quote(caption);
+        dbuf_printf(&out, "{\"caption\":%s,\"rows\":[", qc);
+        dbuf_puts(&out, row_out.data ? row_out.data : "");
+        dbuf_puts(&out, "]}");
+        free(qc); free(caption);
+        dbuf_free(&row_out);
+        free(captions.items);
     }
     free(tables.items); dbuf_puts(&out, "]"); return dbuf_take(&out);
 }
@@ -2730,6 +3262,17 @@ typedef struct {
     size_t form;
 } FormControlRef;
 
+/* A form with neither an action nor a method declares no submission target or
+   transport of its own; on modern pages it is usually a signup or search box
+   wired entirely by script. Rendering it as a GET back to the current article
+   would only produce a dead control. */
+static bool form_has_submission(lxb_dom_node_t *node)
+{
+    if (!is_element(node)) return false;
+    lxb_dom_element_t *form = lxb_dom_interface_element(node);
+    return has_attr(form, "action") || has_attr(form, "method");
+}
+
 /* Forms are emitted in document order, and each form's fields follow the
    document's control order rather than grouping by tag. A control's form
    attribute names its owner even when the control sits outside that form. */
@@ -2742,7 +3285,8 @@ static char *forms_json(Engine *engine, lxb_dom_node_t *root, size_t *rejected)
     FormRecord *records = d_xcalloc(form_nodes.length ? form_nodes.length : 1, sizeof(*records));
     size_t record_count = 0;
     for (size_t i = 0; i < form_nodes.length; ++i) {
-        if (hidden_node(root, form_nodes.items[i])) continue;
+        if (hidden_node(root, form_nodes.items[i]) ||
+            !form_has_submission(form_nodes.items[i])) continue;
         FormRecord *record = &records[record_count++];
         lxb_dom_element_t *form = lxb_dom_interface_element(form_nodes.items[i]);
         record->node = form_nodes.items[i];
@@ -3769,7 +4313,7 @@ static char *run_extraction(Engine *engine, const char *serialized, bool include
                        main_content_is_a_minority(root, &item));
     lxb_dom_node_t *content_root = main_found && item.article_only ? item.nodes.items[0] : root;
     char *content = sanitize_content(readability.content);
-    char *tables = table_json(content_root);
+    char *tables = table_json(engine, content_root, &rejected);
     if (!google_results) {
         free(search);
         search = search_json(engine, content_root, &rejected);
@@ -3783,10 +4327,16 @@ static char *run_extraction(Engine *engine, const char *serialized, bool include
     NodeVec visible_forms = {0};
     NodeVec form_nodes = find_selector(content_root, "form");
     for (size_t i = 0; i < form_nodes.length; ++i)
-        if (!hidden_node(content_root, form_nodes.items[i]))
+        if (!hidden_node(content_root, form_nodes.items[i]) &&
+            form_has_submission(form_nodes.items[i]))
             node_vec_push(&visible_forms, form_nodes.items[i]);
     free(form_nodes.items);
-    NodeVec table_nodes = find_selector(content_root, "table");
+    NodeVec all_tables = find_selector(content_root, "table");
+    NodeVec table_nodes = {0};
+    for (size_t i = 0; i < all_tables.length; ++i)
+        if (table_is_extractable(content_root, all_tables.items[i]))
+            node_vec_push(&table_nodes, all_tables.items[i]);
+    free(all_tables.items);
     NodeVec visible_links = {0};
     NodeVec link_nodes = find_selector(root, "a");
     for (size_t i = 0; i < link_nodes.length; ++i) {

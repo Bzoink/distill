@@ -29,11 +29,21 @@ static void test_get_and_encoding(void)
     assert(!strcmp(request.method, "GET"));
     assert(!request.body);
     assert(!strcmp(request.target,
-                   "https://example.com/find?lang=en&q=a+b%26c%2F%C3%A5&token=T&go=Search#top"));
+                   "https://example.com/find?q=a+b%26c%2F%C3%A5&token=T&go=Search#top"));
     d_form_request_free(&request);
 
     assert(build(fields, 7, 2, "https://example.com/find", "GET", &request) == D_FORM_OK);
     assert(!strcmp(request.target, "https://example.com/find?q=a+b%26c%2F%C3%A5&token=T&go=Search"));
+    d_form_request_free(&request);
+
+    /* Re-submitting from a results page replaces its q instead of compounding
+       it into ?q=old&q=new. */
+    DFormField search[] = {
+        {.form_index = 0, .tag = "input", .type = "text", .name = "q", .value = "star research"},
+        {.form_index = 0, .tag = "input", .type = "submit", .name = "", .value = "Search"},
+    };
+    assert(build(search, 2, 1, "https://wiby.me/?q=monkeys", "get", &request) == D_FORM_OK);
+    assert(!strcmp(request.target, "https://wiby.me/?q=star+research"));
     d_form_request_free(&request);
 }
 

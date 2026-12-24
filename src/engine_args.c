@@ -1,6 +1,7 @@
 #include "engine_args.h"
 
 #include "cutil.h"
+#include "theme.h"
 
 #include <errno.h>
 
@@ -173,6 +174,8 @@ int d_engine_args_parse(DEngineArgs *args, int argc, const char *const *argv, ch
         else if (d_eq(t[i], "--font-dir") && more) r->font_dir = t[++i];
         else if (d_eq(t[i], "--theme") && more) r->theme = t[++i];
         else if (d_eq(t[i], "--zoom") && more) r->zoom = (int)strtol(t[++i], NULL, 10);
+        else if (d_eq(t[i], "--reading-width") && more)
+            r->reading_width = (int)strtol(t[++i], NULL, 10);
         else if (d_eq(t[i], "--native-forms")) r->native_forms = true;
         else if (d_eq(t[i], "--progress")) r->progress = true;
         else if (d_eq(t[i], "--persistent")) r->persistent = true;
@@ -253,6 +256,8 @@ int d_engine_args_parse(DEngineArgs *args, int argc, const char *const *argv, ch
         (r->fetch_media_path && (r->dump_dom || r->extract || r->render_path || r->template_path || r->viewer_path)) ||
         r->render_width <= 0 || r->render_height < 0 ||
         r->zoom < D_ENGINE_ZOOM_MIN || r->zoom > D_ENGINE_ZOOM_MAX ||
+        r->reading_width < D_ENGINE_READING_WIDTH_MIN ||
+        r->reading_width > D_ENGINE_READING_WIDTH_MAX ||
         (r->progress && (r->dump_dom || r->extract)) ||
         ((request_data || request_data_file) && (!r->request_method || !d_ieq(r->request_method, "post"))) ||
         (r->request_content_type && (!r->request_method || !d_ieq(r->request_method, "post"))) ||
@@ -306,7 +311,11 @@ void d_engine_args_free(DEngineArgs *args)
 
 void d_engine_args_usage(FILE *out, const char *program)
 {
-    fprintf(out, "usage: %s --url URL [--dump-dom|--extract|--render FILE|--template FILE|--browse-template FILE|--browse-thumbnail-template FILE|--markdown FILE|--dump-cells FILE|--viewer FILE|--fetch-media FILE] [--browse] [--thumbnail-size small|medium|large] [--media-index N] [--save-media FILE] [--width N] [--height N|0] [--font-dir DIR] [--theme warm|night|paper] [--zoom PERCENT] [--native-forms] [--progress] [--https-optional] [--request-method GET|POST] [--request-data DATA|--request-data-file FILE|-] [--request-content-type TYPE] [--auth-user USER] [--auth-password-file FILE] [--window-open-policy same-window|external|block] [--session-file FILE] [--storage-file FILE] [--script-cap-ms N] [--memory-limit-mb N] [--max-scripts N] [--max-fetches N] [--js-stack-kib N] [--request FILE|-] [--version]\n", program);
+    fprintf(out, "usage: %s --url URL [--dump-dom|--extract|--render FILE|--template FILE|--browse-template FILE|--browse-thumbnail-template FILE|--markdown FILE|--dump-cells FILE|--viewer FILE|--fetch-media FILE] [--browse] [--thumbnail-size small|medium|large] [--media-index N] [--save-media FILE] [--width N] [--height N|0] [--font-dir DIR] [--theme NAME] [--zoom PERCENT] [--reading-width N] [--native-forms] [--progress] [--https-optional] [--request-method GET|POST] [--request-data DATA|--request-data-file FILE|-] [--request-content-type TYPE] [--auth-user USER] [--auth-password-file FILE] [--window-open-policy same-window|external|block] [--session-file FILE] [--storage-file FILE] [--script-cap-ms N] [--memory-limit-mb N] [--max-scripts N] [--max-fetches N] [--js-stack-kib N] [--request FILE|-] [--version]\n", program);
+    fprintf(out, "  --theme NAME          reader theme:");
+    for (size_t i = 0; i < D_THEME_COUNT; ++i)
+        fprintf(out, " %s", d_themes[i].id);
+    fprintf(out, " (default %s).\n", d_theme_default()->id);
     fprintf(out, "  --request FILE        read the options from FILE, or stdin when FILE is \"-\": one per\n"
         "                        line, the name without its dashes and then its value, so a\n"
         "                        request never has to go on the command line.\n");
@@ -321,6 +330,10 @@ void d_engine_args_usage(FILE *out, const char *program)
         "                        served content type, and a non-image is refused.\n");
     fprintf(out, "  --zoom PERCENT        reader type size, 50 to 300, default 100. The column and the\n"
         "                        gutters scale with it; the surface width caps both.\n");
+    fprintf(out, "  --reading-width N     reader text column at 100%% zoom, %d to %d design pixels,\n"
+        "                        default %d. Zoom scales it; the page surface still caps it.\n",
+        D_ENGINE_READING_WIDTH_MIN, D_ENGINE_READING_WIDTH_MAX,
+        D_ENGINE_READING_WIDTH_DEFAULT);
     fprintf(out, "  --persistent          keep the page runtime alive and read SNAPSHOT, CLICK,\n"
         "                        INPUT, CHANGE or CLOSE commands from stdin.\n");
     fprintf(out, "  --progress            report \"progress PERCENT PHASE\" on stdout as the run moves\n"

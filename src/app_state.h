@@ -16,6 +16,8 @@ typedef struct {
        that was written at one size, so the setting travels with the page
        rather than with the window. */
     int zoom;
+    /* The reading width the template was laid out at, for the same reason. */
+    DReaderWidth reading_width;
     DViewMode view_mode;         /* selected presentation mode */
     DThumbnailSize thumbnail_size; /* size used by the thumbnail template */
 } DAppPage;
@@ -35,15 +37,15 @@ bool d_app_history_push(DAppHistory *history, const char *url,
                         const char *template_path,
                         const char *browse_template_path,
                         const char *browse_thumbnail_template_path,
-                        const char *theme, int zoom, DViewMode view_mode,
-                        DThumbnailSize thumbnail_size,
+                        const char *theme, int zoom, DReaderWidth reading_width,
+                        DViewMode view_mode, DThumbnailSize thumbnail_size,
                         DAppPageDisposer disposer);
 bool d_app_history_replace_current(DAppHistory *history, const char *url,
                                    const char *template_path,
                                    const char *browse_template_path,
                                    const char *browse_thumbnail_template_path,
-                                   const char *theme, int zoom, DViewMode view_mode,
-                                   DThumbnailSize thumbnail_size,
+                                   const char *theme, int zoom, DReaderWidth reading_width,
+                                   DViewMode view_mode, DThumbnailSize thumbnail_size,
                                    DAppPageDisposer disposer);
 bool d_app_history_set_view_mode(DAppHistory *history, DViewMode view_mode);
 bool d_app_history_back(DAppHistory *history);

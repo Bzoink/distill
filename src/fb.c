@@ -33,6 +33,7 @@
 #include "settings.h"
 #include "shell_nav.h"
 #include "search.h"
+#include "theme.h"
 
 #include <limits.h>
 #include <math.h>
@@ -91,13 +92,13 @@ typedef enum {
 
 /* The desktop's two menu buttons and their submenus, in its order. */
 typedef enum {
-    MENU_NONE, MENU_SECTIONS, MENU_SETTINGS, MENU_EXPORT, MENU_THEME, MENU_ZOOM, MENU_VIEW_MODE,
-    MENU_THUMBNAIL_SIZE, MENU_START, MENU_SEARCH,
+    MENU_NONE, MENU_SECTIONS, MENU_SETTINGS, MENU_EXPORT, MENU_THEME, MENU_ZOOM, MENU_WIDTH,
+    MENU_VIEW_MODE, MENU_THUMBNAIL_SIZE, MENU_START, MENU_SEARCH,
 } MenuId;
 
 typedef enum {
     ITEM_SUBMENU, ITEM_SECTION, ITEM_OPEN_EXTERNAL, ITEM_EXPORT, ITEM_THEME, ITEM_ZOOM,
-    ITEM_VIEW_MODE, ITEM_THUMBNAIL_SIZE, ITEM_START, ITEM_SEARCH,
+    ITEM_WIDTH, ITEM_VIEW_MODE, ITEM_THUMBNAIL_SIZE, ITEM_START, ITEM_SEARCH,
     ITEM_PRIVATE_SESSION, ITEM_CLEAR_COOKIES,
 } ItemKind;
 
@@ -187,6 +188,7 @@ static struct {
     char *theme;
     DSearchProviders search_providers;
     int zoom;
+    DReaderWidth reading_width;
     DViewMode view_mode;
     DThumbnailSize thumbnail_size;
     bool mode_status_pending;
@@ -675,6 +677,7 @@ static bool show_history_page(const DAppPage *page)
     if (!page) return false;
     fb.view_mode = page->view_mode;
     fb.thumbnail_size = page->thumbnail_size;
+    fb.reading_width = page->reading_width;
     return show_page_file(page->url, d_app_page_template_path(page));
 }
 
@@ -758,6 +761,7 @@ static void start_navigation_auth(const char *url, const char *method, const cha
                                   bool https_guessed, DNavKind kind)
 {
     DNavOptions options = {.engine = fb.engine, .theme = fb.theme, .zoom = fb.zoom,
+                           .reading_width = d_reader_width_column_px(fb.reading_width),
                            .thumbnail_size = fb.view_mode == D_VIEW_BROWSE_THUMBNAILS
                                                  ? d_thumbnail_size_name(fb.thumbnail_size) : NULL,
                            .session_file = fb.session_file, .storage_file = fb.storage_file,
@@ -926,10 +930,12 @@ static void nav_service(void)
         bool ok = replace
             ? d_app_history_replace_current(&fb.history, url, template_path, browse_template_path,
                                             browse_thumbnail_template_path, fb.theme, fb.zoom,
-                                            view_mode, fb.thumbnail_size, dispose_history_page)
+                                            fb.reading_width, view_mode, fb.thumbnail_size,
+                                            dispose_history_page)
             : d_app_history_push(&fb.history, url, template_path, browse_template_path,
                                  browse_thumbnail_template_path, fb.theme, fb.zoom,
-                                 view_mode, fb.thumbnail_size, dispose_history_page);
+                                 fb.reading_width, view_mode, fb.thumbnail_size,
+                                 dispose_history_page);
         bool shown = ok && show_history_page(d_app_history_current(&fb.history));
         if (shown) {
             restore_after_action();
@@ -983,21 +989,10 @@ static void reload(void)
 
 /* ---- settings ------------------------------------------------------------- */
 
-static const char *const theme_ids[] = {"warm", "night", "paper"};
-static const char *const theme_labels[] = {"Warm (Light)", "Night (Dark)", "Paper (Light)"};
-enum { THEME_COUNT = sizeof(theme_ids) / sizeof(theme_ids[0]) };
-
 /* The desktop's levels, so a zoom saved by one shell is valid in the other. */
 static const int zoom_levels[] = {75, 90, 100, 110, 125, 150, 175, 200};
 static const char *const zoom_labels[] = {"75%", "90%", "100%", "110%", "125%", "150%", "175%", "200%"};
 enum { ZOOM_COUNT = sizeof(zoom_levels) / sizeof(zoom_levels[0]), ZOOM_DEFAULT = 100 };
-
-static bool valid_theme(const char *theme)
-{
-    for (size_t i = 0; theme && i < THEME_COUNT; ++i)
-        if (!strcmp(theme, theme_ids[i])) return true;
-    return false;
-}
 
 static int zoom_index(int zoom)
 {
@@ -1021,9 +1016,10 @@ static void load_settings(char **start)
 {
     DSettings *settings = d_settings_load(NULL);
     const char *theme = d_settings_get(settings, "browser", "theme");
-    fb.theme = d_strdup(valid_theme(theme) ? theme : "warm");
+    fb.theme = d_strdup(d_theme_valid(theme) ? theme : d_theme_default()->id);
     int zoom = d_settings_get_int(settings, "browser", "zoom", 100);
     fb.zoom = zoom_index(zoom) >= 0 ? zoom : ZOOM_DEFAULT;
+    fb.reading_width = d_settings_reader_width(settings);
     fb.view_mode = d_settings_view_mode(settings);
     fb.thumbnail_size = d_settings_thumbnail_size(settings);
     const char *value = d_settings_get(settings, "browser", "start-page");
@@ -1039,6 +1035,7 @@ static void save_settings(void)
     DSettings *settings = d_settings_load(NULL);
     d_settings_set(settings, "browser", "theme", fb.theme);
     d_settings_set_int(settings, "browser", "zoom", fb.zoom);
+    d_settings_set_reader_width(settings, fb.reading_width);
     d_settings_set_view_mode(settings, fb.view_mode);
     d_settings_set_thumbnail_size(settings, fb.thumbnail_size);
     if (!d_settings_save(settings)) set_status("Could not save the settings file");
@@ -1089,19 +1086,18 @@ static void clear_cookies(void)
 
 static void set_theme(size_t index)
 {
-    if (index >= THEME_COUNT || !strcmp(fb.theme, theme_ids[index])) return;
+    if (index >= D_THEME_COUNT || !strcmp(fb.theme, d_themes[index].id)) return;
     free(fb.theme);
-    fb.theme = d_strdup(theme_ids[index]);
+    fb.theme = d_strdup(d_themes[index].id);
     save_settings();
-    set_status("Theme: %s", theme_labels[index]);
+    set_status("Theme: %s", d_themes[index].label);
     reload();
 }
 
 static void cycle_theme(void)
 {
-    size_t at = 0;
-    while (at < THEME_COUNT && strcmp(fb.theme, theme_ids[at])) ++at;
-    set_theme(at + 1 < THEME_COUNT ? at + 1 : 0);
+    const DTheme *next = d_theme_next(fb.theme);
+    set_theme((size_t)(next - d_themes));
 }
 
 static void set_zoom(int zoom)
@@ -1110,6 +1106,16 @@ static void set_zoom(int zoom)
     fb.zoom = zoom;
     save_settings();
     set_status("Zoom %d%%", fb.zoom);
+    reload();
+}
+
+static void set_reader_width(DReaderWidth width)
+{
+    if (width < D_READER_WIDTH_STANDARD || width >= D_READER_WIDTH_COUNT ||
+        width == fb.reading_width) return;
+    fb.reading_width = width;
+    save_settings();
+    set_status("Width: %s", d_reader_width_label(width));
     reload();
 }
 
@@ -1875,7 +1881,7 @@ static void activate_focus(void)
    what they did before; the menus are the way to find them. */
 
 static const char *const menu_names[] = {"", "sections", "settings", "export", "theme", "zoom",
-                                         "view mode", "thumbnail size", "start", "search"};
+                                         "width", "view mode", "thumbnail size", "start", "search"};
 
 static size_t menu_items(MenuId menu, MenuItem *items)
 {
@@ -1894,6 +1900,7 @@ static size_t menu_items(MenuId menu, MenuItem *items)
         ITEM("Export page", NULL, ITEM_SUBMENU, MENU_EXPORT, true, -1);
         ITEM("Theme", "t", ITEM_SUBMENU, MENU_THEME, true, -1);
         ITEM("Zoom", "+ \xe2\x88\x92", ITEM_SUBMENU, MENU_ZOOM, true, -1);
+        ITEM("Width", NULL, ITEM_SUBMENU, MENU_WIDTH, true, -1);
         ITEM("View mode", "m", ITEM_SUBMENU, MENU_VIEW_MODE, true, -1);
         ITEM("Thumbnail size", NULL, ITEM_SUBMENU, MENU_THUMBNAIL_SIZE,
              fb.view_mode == D_VIEW_BROWSE_THUMBNAILS, -1);
@@ -1907,13 +1914,18 @@ static size_t menu_items(MenuId menu, MenuItem *items)
         ITEM("As Markdown\xe2\x80\xa6", NULL, ITEM_EXPORT, 1, true, -1);
         break;
     case MENU_THEME:
-        for (int i = 0; i < THEME_COUNT; ++i)
-            ITEM(theme_labels[i], NULL, ITEM_THEME, i, true, !strcmp(fb.theme, theme_ids[i]));
+        for (size_t i = 0; i < D_THEME_COUNT; ++i)
+            ITEM(d_themes[i].label, NULL, ITEM_THEME, (int)i, true, !strcmp(fb.theme, d_themes[i].id));
         break;
     case MENU_ZOOM:
         for (int i = 0; i < ZOOM_COUNT; ++i)
             ITEM(zoom_labels[i], zoom_levels[i] == ZOOM_DEFAULT ? "0" : NULL, ITEM_ZOOM, i, true,
                  zoom_levels[i] == fb.zoom);
+        break;
+    case MENU_WIDTH:
+        for (int i = 0; i < D_READER_WIDTH_COUNT; ++i)
+            ITEM(d_reader_width_label((DReaderWidth)i), NULL, ITEM_WIDTH, i, true,
+                 (int)fb.reading_width == i);
         break;
     case MENU_VIEW_MODE:
         for (int mode = D_VIEW_READER; mode <= D_VIEW_BROWSE_THUMBNAILS; ++mode)
@@ -2005,6 +2017,7 @@ static void menu_run(const MenuItem *item)
     case ITEM_EXPORT: export_page(item->arg == 1); break;
     case ITEM_THEME: set_theme((size_t)item->arg); break;
     case ITEM_ZOOM: set_zoom(zoom_levels[item->arg]); break;
+    case ITEM_WIDTH: set_reader_width((DReaderWidth)item->arg); break;
     case ITEM_VIEW_MODE: set_view_mode((DViewMode)item->arg); break;
     case ITEM_THUMBNAIL_SIZE: set_thumbnail_size((DThumbnailSize)item->arg); break;
     case ITEM_START: set_start_page(item->arg); break;
@@ -2978,7 +2991,8 @@ static char *state_line(void)
     json_string(&out, fb.status);
     dbuf_printf(&out, ",\"scroll\":%d,\"page_height\":%d,\"view_top\":%d,\"viewport\":%d,\"width\":%d,\"height\":%d",
                 page->scroll, page->height, view_top(), view_height(), fb.mode.width, fb.mode.height);
-    dbuf_printf(&out, ",\"theme\":\"%s\",\"zoom\":%d,\"back\":%s,\"forward\":%s", fb.theme, fb.zoom,
+    dbuf_printf(&out, ",\"theme\":\"%s\",\"zoom\":%d,\"reading_width\":\"%s\",\"back\":%s,\"forward\":%s",
+                fb.theme, fb.zoom, d_reader_width_name(fb.reading_width),
                 d_app_history_can_back(&fb.history) ? "true" : "false",
                 d_app_history_can_forward(&fb.history) ? "true" : "false");
     dbuf_printf(&out, ",\"links\":%zu,\"focusable\":%zu", fb.has_page ? page->link_count : 0,

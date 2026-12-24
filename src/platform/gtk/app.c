@@ -22,6 +22,7 @@
 #include "page.h"
 #include "search.h"
 #include "settings.h"
+#include "theme.h"
 
 #include <cairo.h>
 #include <gtk/gtk.h>
@@ -65,11 +66,10 @@ static const char *shell_font_dir(void)
 
 enum {
     /* The page follows the window between these two, in design pixels that
-       zoom then scales. The upper end is the width the reader was drawn at:
-       the measure is capped for readability, so a wider window buys margin
-       and nothing else. The lower end is where a measure stops being one --
-       a narrower window scrolls the page rather than squeezing it further. */
-    PAGE_WIDTH_DESIGN = 760,
+       zoom then scales. The upper end is the chosen reading width: the
+       measure is capped for readability, so a wider window buys margin and
+       nothing else. The lower end is where a measure stops being one -- a
+       narrower window scrolls the page rather than squeezing it further. */
     PAGE_WIDTH_FLOOR = 480,
     PAGE_HEIGHT = 1400,
     /* A resize drag delivers a width per frame and laying the page out again
@@ -112,9 +112,9 @@ static bool valid_zoom(int zoom)
 
 /* Zoom moves both ends of the span with the design it scales: at 175% the
    page wants 175% of the room before more of it stops helping. */
-static int clamp_page_width(int available, int zoom)
+static int clamp_page_width(int available, int zoom, DReaderWidth width)
 {
-    int maximum = (PAGE_WIDTH_DESIGN * zoom + 50) / 100;
+    int maximum = (d_reader_width_page_px(width) * zoom + 50) / 100;
     int minimum = (PAGE_WIDTH_FLOOR * zoom + 50) / 100;
     if (minimum > maximum) minimum = maximum;
     if (available < minimum) return minimum;
@@ -202,6 +202,7 @@ typedef struct {
     char *auth_password;
     char *theme;
     int zoom;
+    DReaderWidth reading_width;
     DViewMode view_mode;
     DThumbnailSize thumbnail_size;
     int width;
@@ -220,6 +221,7 @@ typedef struct {
     char *browse_thumbnail_template_path;
     char *theme;
     int zoom;
+    DReaderWidth reading_width;
     DViewMode view_mode;
     DThumbnailSize thumbnail_size;
     char *error;
@@ -247,8 +249,9 @@ struct App {
     GtkWidget *section_button;
     GtkWidget *section_items[PAGE_SECTION_COUNT];
     GtkWidget *settings_button;
-    GtkWidget *theme_items[3];
+    GtkWidget *theme_items[D_THEME_COUNT];
     GtkWidget *zoom_items[ZOOM_LEVEL_COUNT];
+    GtkWidget *width_items[D_READER_WIDTH_COUNT];
     GtkWidget *view_mode_items[3];
     GtkWidget *thumbnail_size_items[3];
     GtkWidget *thumbnail_size_item;
@@ -329,6 +332,7 @@ struct App {
     bool loading;
     bool updating_theme;
     bool updating_zoom;
+    bool updating_width;
     bool updating_view_mode;
     bool updating_thumbnail_size;
     bool pending_view_mode_set;
@@ -467,8 +471,7 @@ static void stop_load_feedback(App *app)
 
 static const char *active_theme_id(const App *app)
 {
-    static const char *fallback = "warm";
-    if (!app) return fallback;
+    if (!app) return d_theme_default()->id;
     for (size_t i = 0; i < sizeof(app->theme_items) / sizeof(app->theme_items[0]); ++i) {
         if (app->theme_items[i] &&
             gtk_check_menu_item_get_active(GTK_CHECK_MENU_ITEM(app->theme_items[i]))) {
@@ -477,7 +480,7 @@ static const char *active_theme_id(const App *app)
             if (theme && *theme) return theme;
         }
     }
-    return fallback;
+    return d_theme_default()->id;
 }
 
 static void select_theme_id(App *app, const char *theme)
@@ -489,7 +492,7 @@ static void select_theme_id(App *app, const char *theme)
                                      ? g_object_get_data(G_OBJECT(app->theme_items[i]),
                                                          "distill-theme-id")
                                      : NULL;
-        if (item_theme && strcmp(item_theme, theme ? theme : "warm") == 0)
+        if (item_theme && strcmp(item_theme, theme ? theme : d_theme_default()->id) == 0)
             gtk_check_menu_item_set_active(GTK_CHECK_MENU_ITEM(app->theme_items[i]), TRUE);
     }
     app->updating_theme = false;
@@ -515,6 +518,34 @@ static void select_zoom(App *app, int zoom)
     app->updating_zoom = true;
     gtk_check_menu_item_set_active(GTK_CHECK_MENU_ITEM(app->zoom_items[index]), TRUE);
     app->updating_zoom = false;
+}
+
+static DReaderWidth active_reader_width(const App *app)
+{
+    if (!app) return D_READER_WIDTH_STANDARD;
+    for (int i = 0; i < D_READER_WIDTH_COUNT; ++i) {
+        if (app->width_items[i] &&
+            gtk_check_menu_item_get_active(GTK_CHECK_MENU_ITEM(app->width_items[i])))
+            return (DReaderWidth)GPOINTER_TO_INT(g_object_get_data(
+                G_OBJECT(app->width_items[i]), "distill-reader-width"));
+    }
+    return D_READER_WIDTH_STANDARD;
+}
+
+static void select_reader_width(App *app, DReaderWidth width)
+{
+    if (!app) return;
+    if (width < D_READER_WIDTH_STANDARD || width >= D_READER_WIDTH_COUNT)
+        width = D_READER_WIDTH_STANDARD;
+    app->updating_width = true;
+    for (int i = 0; i < D_READER_WIDTH_COUNT; ++i) {
+        if (!app->width_items[i]) continue;
+        int item_width = GPOINTER_TO_INT(g_object_get_data(
+            G_OBJECT(app->width_items[i]), "distill-reader-width"));
+        if (item_width == (int)width)
+            gtk_check_menu_item_set_active(GTK_CHECK_MENU_ITEM(app->width_items[i]), TRUE);
+    }
+    app->updating_width = false;
 }
 
 static DViewMode active_view_mode(const App *app)
@@ -572,13 +603,14 @@ static void select_thumbnail_size(App *app, DThumbnailSize size)
 /* The width to draw at now: what the window offers, held inside the span. */
 static int reader_page_width(const App *app)
 {
-    if (!app) return PAGE_WIDTH_DESIGN;
-    int available = PAGE_WIDTH_DESIGN;
+    DReaderWidth width = active_reader_width(app);
+    if (!app) return d_reader_width_page_px(width);
+    int available = d_reader_width_page_px(width);
     if (app->horizontal_adjustment) {
         double size = gtk_adjustment_get_page_size(app->horizontal_adjustment);
         if (size > 1.0) available = (int)size;
     }
-    return clamp_page_width(available, active_zoom(app));
+    return clamp_page_width(available, active_zoom(app), width);
 }
 
 static void set_surface_size(App *app, int width, int height)
@@ -593,9 +625,7 @@ static void set_surface_size(App *app, int width, int height)
 
 static bool valid_theme_id(const char *theme)
 {
-    return theme && (strcmp(theme, "warm") == 0 ||
-                     strcmp(theme, "night") == 0 ||
-                     strcmp(theme, "paper") == 0);
+    return d_theme_valid(theme);
 }
 
 /* Native controls are the one part of the reader GTK draws, so the zoom the
@@ -613,32 +643,15 @@ static void update_form_style(App *app, const char *theme, int zoom)
                 GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
     }
 
-    const char *entry_text = "#282622";
-    const char *entry_background = "#ffffff";
-    const char *border = "#cfc7bb";
-    const char *focus_border = "#165d7a";
-    const char *button_text = "#ffffff";
-    const char *button_background = "#165d7a";
-    const char *button_border = "#0f4a63";
-    const char *button_hover = "#1d708f";
-    if (theme && strcmp(theme, "night") == 0) {
-        entry_text = "#e7e2d8";
-        entry_background = "#202326";
-        border = "#454b50";
-        focus_border = "#78b9cf";
-        button_text = "#17191b";
-        button_background = "#78b9cf";
-        button_border = "#9ed1df";
-        button_hover = "#9ed1df";
-    } else if (theme && strcmp(theme, "paper") == 0) {
-        entry_text = "#332d24";
-        entry_background = "#ffffff";
-        border = "#d1c1a8";
-        focus_border = "#79533b";
-        button_background = "#79533b";
-        button_border = "#5f402d";
-        button_hover = "#936b4f";
-    }
+    const DTheme *palette = d_theme_get(theme);
+    const char *entry_text = palette->entry_text;
+    const char *entry_background = palette->entry_background;
+    const char *border = palette->field_border;
+    const char *focus_border = palette->focus_border;
+    const char *button_text = palette->button_text;
+    const char *button_background = palette->button_background;
+    const char *button_border = palette->button_border;
+    const char *button_hover = palette->button_hover;
 
     if (!valid_zoom(zoom)) zoom = ZOOM_DEFAULT;
 
@@ -740,7 +753,7 @@ static char *load_saved_theme(void)
     char *theme = g_key_file_get_string(settings, "browser", "theme", NULL);
     if (!valid_theme_id(theme)) {
         g_free(theme);
-        theme = g_strdup("warm");
+        theme = g_strdup(d_theme_default()->id);
     }
     g_key_file_free(settings);
     return theme;
@@ -780,6 +793,16 @@ static DThumbnailSize load_saved_thumbnail_size(void)
     return size;
 }
 
+static DReaderWidth load_saved_reader_width(void)
+{
+    GKeyFile *settings = load_browser_settings();
+    char *value = g_key_file_get_string(settings, "browser", "width", NULL);
+    DReaderWidth width = d_reader_width_parse(value, D_READER_WIDTH_STANDARD);
+    g_free(value);
+    g_key_file_free(settings);
+    return width;
+}
+
 static void save_view_mode(DViewMode mode)
 {
     GKeyFile *settings = load_browser_settings();
@@ -792,6 +815,14 @@ static void save_thumbnail_size(DThumbnailSize size)
 {
     GKeyFile *settings = load_browser_settings();
     g_key_file_set_string(settings, "browser", "thumbnail-size", d_thumbnail_size_name(size));
+    save_browser_settings(settings);
+    g_key_file_free(settings);
+}
+
+static void save_reader_width(DReaderWidth width)
+{
+    GKeyFile *settings = load_browser_settings();
+    g_key_file_set_string(settings, "browser", "width", d_reader_width_name(width));
     save_browser_settings(settings);
     g_key_file_free(settings);
 }
@@ -1201,6 +1232,7 @@ static void load_worker(GTask *task, gpointer source_object, gpointer task_data,
     result->url = g_strdup(request->url);
     result->theme = g_strdup(request->theme);
     result->zoom = request->zoom;
+    result->reading_width = request->reading_width;
     result->view_mode = request->view_mode;
     result->thumbnail_size = request->thumbnail_size;
     result->serial = request->serial;
@@ -1211,6 +1243,7 @@ static void load_worker(GTask *task, gpointer source_object, gpointer task_data,
         .engine = engine ? engine : "distill",
         .theme = request->theme,
         .zoom = request->zoom,
+        .reading_width = d_reader_width_column_px(request->reading_width),
         .thumbnail_size = request->view_mode == D_VIEW_BROWSE_THUMBNAILS
                               ? d_thumbnail_size_name(request->thumbnail_size) : NULL,
         .session_file = session_file_path(),
@@ -1593,10 +1626,9 @@ static void draw_selection(App *app, cairo_t *cairo)
     DTextPoint start, end;
     selection_range(app, &start, &end);
     if (d_text_point_compare(start, end) == 0) return;
-    const char *theme = active_theme_id(app);
-    if (strcmp(theme, "night") == 0) cairo_set_source_rgba(cairo, 0.47, 0.73, 0.81, 0.32);
-    else if (strcmp(theme, "paper") == 0) cairo_set_source_rgba(cairo, 0.47, 0.33, 0.23, 0.26);
-    else cairo_set_source_rgba(cairo, 0.09, 0.36, 0.48, 0.24);
+    const DTheme *theme = d_theme_get(active_theme_id(app));
+    cairo_set_source_rgba(cairo, theme->selection_red, theme->selection_green,
+                          theme->selection_blue, theme->selection_alpha);
     for (size_t i = start.run; i <= end.run && i < app->text_count; ++i) {
         const DTextBox *box = &app->text_boxes[i];
         int from = 0;
@@ -2045,6 +2077,8 @@ static void transport_cancel_clicked(GtkButton *button, gpointer data)
     media_transfer_cancel((App *)data);
 }
 
+static void set_clickable_cursor(GtkWidget *widget);
+
 /* Built once and hidden until there is something to play. */
 static GtkWidget *build_transport_row(App *app)
 {
@@ -2052,9 +2086,11 @@ static GtkWidget *build_transport_row(App *app)
     gtk_widget_set_margin_start(row, 10);
     gtk_widget_set_margin_end(row, 10);
     app->transport_play = gtk_button_new_with_label("Play");
+    set_clickable_cursor(app->transport_play);
     g_signal_connect(app->transport_play, "clicked", G_CALLBACK(transport_play_clicked), app);
     gtk_box_pack_start(GTK_BOX(row), app->transport_play, FALSE, FALSE, 0);
     app->transport_stop = gtk_button_new_with_label("Stop");
+    set_clickable_cursor(app->transport_stop);
     g_signal_connect(app->transport_stop, "clicked", G_CALLBACK(transport_stop_clicked), app);
     gtk_box_pack_start(GTK_BOX(row), app->transport_stop, FALSE, FALSE, 0);
     app->transport_scale = gtk_scale_new_with_range(GTK_ORIENTATION_HORIZONTAL, 0, 1000, 1);
@@ -2091,6 +2127,7 @@ static GtkWidget *build_transfer_row(App *app)
     gtk_widget_set_halign(app->transfer_label, GTK_ALIGN_START);
     gtk_box_pack_start(GTK_BOX(row), app->transfer_label, TRUE, TRUE, 0);
     GtkWidget *cancel = gtk_button_new_with_label("Cancel");
+    set_clickable_cursor(cancel);
     g_signal_connect(cancel, "clicked", G_CALLBACK(transport_cancel_clicked), app);
     gtk_box_pack_start(GTK_BOX(row), cancel, FALSE, FALSE, 0);
     /* Show the children first: gtk_widget_show_all respects no-show-all, so
@@ -2173,6 +2210,22 @@ static void set_cursor_shape(GtkWidget *widget, GdkCursorType shape)
     if (!cursor) return;
     gdk_window_set_cursor(window, cursor);
     g_object_unref(cursor);
+}
+
+static void realize_cursor(GtkWidget *widget, gpointer opaque)
+{
+    set_cursor_shape(widget, (GdkCursorType)GPOINTER_TO_INT(opaque));
+}
+
+/* Clickable controls get a hand cursor even when they sit on the reader
+   surface: the surface's own I-beam over text otherwise follows the pointer
+   onto a native button or choice. */
+static void set_clickable_cursor(GtkWidget *widget)
+{
+    if (!widget) return;
+    g_signal_connect(widget, "realize", G_CALLBACK(realize_cursor),
+                     GINT_TO_POINTER(GDK_HAND2));
+    set_cursor_shape(widget, GDK_HAND2);
 }
 
 static bool text_present_at(App *app, double x, double y)
@@ -2319,7 +2372,7 @@ static char *viewer_html(App *app, const char *url, const char *file,
         g_string_append_printf(out, "<img src=\"%s\">", escaped);
         g_free(escaped);
     } else {
-        /* Saying why beats an empty frame: "no decoder for gif images" and
+        /* Saying why beats an empty frame: "no decoder for svg images" and
            "404" are different problems and a reader can act on the difference. */
         const char *reason = failure && *failure ? failure
                                                  : (file ? d_image_last_error() : "the image could not be fetched");
@@ -2966,7 +3019,9 @@ static void add_native_controls(App *app)
                                                          (box->value[0] ? box->value : "Submit"));
             gtk_style_context_add_class(gtk_widget_get_style_context(control->widget),
                                          "distill-form-button");
-            if (form_type_is(box, "submit"))
+            if (form_type_is(box, "submit") ||
+                (form_type_is(box, "button") && !box->in_form &&
+                 *box->action_kind && *box->node))
                 g_signal_connect(control->widget, "clicked", G_CALLBACK(submit_clicked), control);
             else if (form_type_is(box, "reset"))
                 g_signal_connect(control->widget, "clicked", G_CALLBACK(reset_clicked), control);
@@ -3011,6 +3066,10 @@ static void add_native_controls(App *app)
                                          "distill-form-entry");
             g_signal_connect(control->widget, "activate", G_CALLBACK(submit_clicked), control);
         }
+        if (form_type_is(box, "submit") || form_type_is(box, "reset") ||
+            form_type_is(box, "button") || form_control_is_choice(control) ||
+            form_type_is(box, "select") || form_type_is(box, "file"))
+            set_clickable_cursor(control->widget);
         gtk_widget_set_can_focus(control->widget, TRUE);
         gtk_widget_set_focus_on_click(control->widget, TRUE);
         g_signal_connect(control->widget, "button-press-event",
@@ -3233,6 +3292,14 @@ static void collect_page_media(App *app)
 static void load_surface(App *app, const DAppPage *page)
 {
     cancel_reader_scroll_restore(app);
+    /* The page's own zoom and width decide its surface before it is laid
+       out, so a history entry written at another size is not squeezed into
+       whatever the menu happened to show a moment ago. */
+    select_theme_id(app, page->theme);
+    select_zoom(app, page->zoom);
+    select_reader_width(app, page->reading_width);
+    select_view_mode(app, page->view_mode);
+    select_thumbnail_size(app, page->thumbnail_size);
     char *template = d_read_file(d_app_page_template_path(page), NULL);
     build_document(app, template ? template : "");
     free(template);
@@ -3242,10 +3309,6 @@ static void load_surface(App *app, const DAppPage *page)
     forget_viewer_image(app);
     collect_page_media(app);
     gtk_entry_set_text(GTK_ENTRY(app->url_entry), page->url);
-    select_theme_id(app, page->theme);
-    select_zoom(app, page->zoom);
-    select_view_mode(app, page->view_mode);
-    select_thumbnail_size(app, page->thumbnail_size);
     gtk_widget_set_sensitive(app->back_button, d_app_history_can_back(&app->history));
     gtk_widget_set_sensitive(app->forward_button, d_app_history_can_forward(&app->history));
 }
@@ -3477,16 +3540,16 @@ static void load_done(GObject *source_object, GAsyncResult *result, gpointer opa
                                                     loaded->browse_template_path,
                                                     loaded->browse_thumbnail_template_path,
                                                     loaded->theme, loaded->zoom,
-                                                    view_mode, loaded->thumbnail_size,
-                                                    page_dispose);
+                                                    loaded->reading_width, view_mode,
+                                                    loaded->thumbnail_size, page_dispose);
     } else {
         history_ok = d_app_history_push(&app->history, loaded->url,
                                         loaded->template_path,
                                         loaded->browse_template_path,
                                         loaded->browse_thumbnail_template_path,
                                         loaded->theme, loaded->zoom,
-                                        view_mode, loaded->thumbnail_size,
-                                        page_dispose);
+                                        loaded->reading_width, view_mode,
+                                        loaded->thumbnail_size, page_dispose);
     }
     if (!history_ok) {
         free_load_result(loaded);
@@ -3555,6 +3618,7 @@ static void app_begin_load_body(App *app, const char *uri, const char *method,
     request->auth_password = g_strdup(auth_password ? auth_password : "");
     request->theme = g_strdup(active_theme_id(app));
     request->zoom = active_zoom(app);
+    request->reading_width = active_reader_width(app);
     const DAppPage *previous_page = d_app_history_current(&app->history);
     if (app->pending_view_mode_set) {
         request->view_mode = app->pending_view_mode;
@@ -3970,6 +4034,32 @@ static void zoom_changed(GtkCheckMenuItem *item, gpointer opaque)
     apply_zoom(app, zoom);
 }
 
+/* Width is a template setting like zoom, so changing it reloads the current
+   page in place. The zoom stays where it is; the two multiply in the layout. */
+static void apply_reader_width(App *app, DReaderWidth width, bool persist)
+{
+    if (!app || width < D_READER_WIDTH_STANDARD || width >= D_READER_WIDTH_COUNT ||
+        app->loading) return;
+    if (width != active_reader_width(app)) select_reader_width(app, width);
+    if (persist) save_reader_width(width);
+    char *message = g_strdup_printf("Width: %s", d_reader_width_label(width));
+    set_status(app, message);
+    g_free(message);
+    const DAppPage *page = d_app_history_current(&app->history);
+    if (!page || page->reading_width == width) return;
+    app_begin_load(app, page->url, NULL, NULL, NULL, true, false);
+}
+
+static void reader_width_changed(GtkCheckMenuItem *item, gpointer opaque)
+{
+    if (!gtk_check_menu_item_get_active(item)) return;
+    App *app = opaque;
+    if (app->updating_width || app->loading) return;
+    DReaderWidth width = (DReaderWidth)GPOINTER_TO_INT(g_object_get_data(
+        G_OBJECT(item), "distill-reader-width"));
+    apply_reader_width(app, width, true);
+}
+
 /* Ctrl+= and Ctrl+- move through the offered levels rather than by a fixed
    percentage, so the keys and the menu can never disagree about where the
    reader is. The ends hold rather than wrap: zooming in past the largest step
@@ -4035,6 +4125,7 @@ static GtkWidget *make_sections_button(App *app)
     }
 
     GtkWidget *button = gtk_menu_button_new();
+    set_clickable_cursor(button);
     GtkWidget *icon = gtk_image_new_from_icon_name("view-list-symbolic",
                                                    GTK_ICON_SIZE_BUTTON);
     gtk_button_set_image(GTK_BUTTON(button), icon);
@@ -4105,9 +4196,6 @@ static void clear_cookies_clicked(GtkMenuItem *item, gpointer opaque)
 
 static GtkWidget *make_settings_button(App *app)
 {
-    static const char *theme_ids[] = {"warm", "night", "paper"};
-    static const char *theme_labels[] = {"Warm (Light)", "Night (Dark)", "Paper (Light)"};
-
     GtkWidget *menu = gtk_menu_new();
     GtkWidget *external = gtk_menu_item_new_with_label("Open externally");
     g_signal_connect(external, "activate", G_CALLBACK(external_clicked), app);
@@ -4150,10 +4238,10 @@ static GtkWidget *make_settings_button(App *app)
     GtkWidget *theme_item = gtk_menu_item_new_with_label("Theme");
     GtkWidget *theme_menu = gtk_menu_new();
     GSList *group = NULL;
-    for (size_t i = 0; i < sizeof(theme_ids) / sizeof(theme_ids[0]); ++i) {
-        GtkWidget *item = gtk_radio_menu_item_new_with_label(group, theme_labels[i]);
+    for (size_t i = 0; i < D_THEME_COUNT; ++i) {
+        GtkWidget *item = gtk_radio_menu_item_new_with_label(group, d_themes[i].label);
         group = gtk_radio_menu_item_get_group(GTK_RADIO_MENU_ITEM(item));
-        g_object_set_data(G_OBJECT(item), "distill-theme-id", (gpointer)theme_ids[i]);
+        g_object_set_data(G_OBJECT(item), "distill-theme-id", (gpointer)d_themes[i].id);
         app->theme_items[i] = item;
         g_signal_connect(item, "toggled", G_CALLBACK(theme_changed), app);
         gtk_menu_shell_append(GTK_MENU_SHELL(theme_menu), item);
@@ -4220,6 +4308,25 @@ static GtkWidget *make_settings_button(App *app)
     gtk_menu_item_set_submenu(GTK_MENU_ITEM(zoom_item), zoom_menu);
     gtk_menu_shell_append(GTK_MENU_SHELL(menu), zoom_item);
 
+    GtkWidget *width_item = gtk_menu_item_new_with_label("Width");
+    GtkWidget *width_menu = gtk_menu_new();
+    GSList *width_group = NULL;
+    for (int i = 0; i < D_READER_WIDTH_COUNT; ++i) {
+        GtkWidget *item = gtk_radio_menu_item_new_with_label(
+            width_group, d_reader_width_label((DReaderWidth)i));
+        width_group = gtk_radio_menu_item_get_group(GTK_RADIO_MENU_ITEM(item));
+        g_object_set_data(G_OBJECT(item), "distill-reader-width", GINT_TO_POINTER(i));
+        app->width_items[i] = item;
+        g_signal_connect(item, "toggled", G_CALLBACK(reader_width_changed), app);
+        gtk_menu_shell_append(GTK_MENU_SHELL(width_menu), item);
+    }
+    app->updating_width = true;
+    gtk_check_menu_item_set_active(GTK_CHECK_MENU_ITEM(app->width_items[D_READER_WIDTH_STANDARD]),
+                                   TRUE);
+    app->updating_width = false;
+    gtk_menu_item_set_submenu(GTK_MENU_ITEM(width_item), width_menu);
+    gtk_menu_shell_append(GTK_MENU_SHELL(menu), width_item);
+
     GtkWidget *start_item = gtk_menu_item_new_with_label("Start page");
     GtkWidget *start_menu = gtk_menu_new();
     struct { const char *label; GCallback callback; } start_items[] = {
@@ -4245,6 +4352,7 @@ static GtkWidget *make_settings_button(App *app)
     gtk_menu_shell_append(GTK_MENU_SHELL(menu), clear_item);
 
     GtkWidget *button = gtk_menu_button_new();
+    set_clickable_cursor(button);
     GtkWidget *icon = gtk_image_new_from_icon_name("preferences-system-symbolic",
                                                    GTK_ICON_SIZE_BUTTON);
     gtk_button_set_image(GTK_BUTTON(button), icon);
@@ -4259,6 +4367,7 @@ static GtkWidget *make_navigation_button(const char *icon_name, const char *tool
                                          GCallback callback, App *app)
 {
     GtkWidget *button = gtk_button_new();
+    set_clickable_cursor(button);
     GtkWidget *icon = gtk_image_new_from_icon_name(icon_name, GTK_ICON_SIZE_LARGE_TOOLBAR);
     gtk_image_set_pixel_size(GTK_IMAGE(icon), 26);
     gtk_button_set_image(GTK_BUTTON(button), icon);
@@ -4338,6 +4447,7 @@ static void app_activate(GtkApplication *application, gpointer opaque)
     refresh_profile_paths();
     char *saved_theme = load_saved_theme();
     int saved_zoom = load_saved_zoom();
+    DReaderWidth saved_width = load_saved_reader_width();
     DViewMode saved_view_mode = load_saved_view_mode();
     DThumbnailSize saved_thumbnail_size = load_saved_thumbnail_size();
     App *app = g_new0(App, 1);
@@ -4390,6 +4500,9 @@ static void app_activate(GtkApplication *application, gpointer opaque)
     GtkWidget *find_previous = gtk_button_new_with_label("Previous");
     GtkWidget *find_next = gtk_button_new_with_label("Next");
     GtkWidget *find_close_button = gtk_button_new_with_label("Close");
+    set_clickable_cursor(find_previous);
+    set_clickable_cursor(find_next);
+    set_clickable_cursor(find_close_button);
     gtk_box_pack_start(GTK_BOX(app->find_bar), app->find_entry, TRUE, TRUE, 0);
     gtk_box_pack_start(GTK_BOX(app->find_bar), app->find_status, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(app->find_bar), find_previous, FALSE, FALSE, 0);
@@ -4407,6 +4520,7 @@ static void app_activate(GtkApplication *application, gpointer opaque)
     gtk_widget_set_no_show_all(app->find_bar, TRUE);
     gtk_widget_hide(app->find_bar);
     select_zoom(app, saved_zoom);
+    select_reader_width(app, saved_width);
     update_form_style(app, saved_theme, saved_zoom);
     select_theme_id(app, saved_theme);
     select_view_mode(app, saved_view_mode);
@@ -4847,7 +4961,9 @@ static bool run_media_self_test(void)
         if (write_solid_test_png(source, 600, 400)) {
             char *html = viewer_html(&probe, "https://example.test/photo.png", source, NULL);
             const char *font_dir = shell_font_dir();
-            int height = d_page_measure_height(html, PAGE_WIDTH_DESIGN, font_dir);
+            int height = d_page_measure_height(html,
+                                                d_reader_width_page_px(D_READER_WIDTH_STANDARD),
+                                                font_dir);
             checked = true;
             if (height < 400) {
                 fprintf(stderr, "viewer: a 600x400 image laid out %d tall\n", height);
@@ -4908,33 +5024,48 @@ static bool run_zoom_self_test(void)
     return ok;
 }
 
-/* The span is the whole feature: a window wider than the design width must
-   stop the page growing, a much narrower one must stop it shrinking, and
-   between the two the page is the window. */
+/* The span is the whole feature: a window wider than the chosen page width
+   must stop the page growing, a much narrower one must stop it shrinking, and
+   between the two the page is the window. Zoom scales the span; width moves
+   only its upper end, from the original page out to the widest choice. */
 static bool run_width_self_test(void)
 {
     bool ok = true;
-    if (clamp_page_width(1920, 100) != PAGE_WIDTH_DESIGN ||
-        clamp_page_width(PAGE_WIDTH_DESIGN, 100) != PAGE_WIDTH_DESIGN) {
+    int standard = d_reader_width_page_px(D_READER_WIDTH_STANDARD);
+    int widest = d_reader_width_page_px(D_READER_WIDTH_WIDEST);
+    if (clamp_page_width(1920, 100, D_READER_WIDTH_STANDARD) != standard ||
+        clamp_page_width(standard, 100, D_READER_WIDTH_STANDARD) != standard) {
         fprintf(stderr, "width: a wide window does not stop at the design width\n");
         ok = false;
     }
-    if (clamp_page_width(320, 100) != PAGE_WIDTH_FLOOR ||
-        clamp_page_width(0, 100) != PAGE_WIDTH_FLOOR) {
+    if (clamp_page_width(320, 100, D_READER_WIDTH_STANDARD) != PAGE_WIDTH_FLOOR ||
+        clamp_page_width(0, 100, D_READER_WIDTH_STANDARD) != PAGE_WIDTH_FLOOR) {
         fprintf(stderr, "width: a narrow window shrinks the page past the floor\n");
         ok = false;
     }
-    if (clamp_page_width(600, 100) != 600) {
+    if (clamp_page_width(600, 100, D_READER_WIDTH_STANDARD) != 600) {
         fprintf(stderr, "width: a window inside the span does not set the width\n");
         ok = false;
     }
-    if (clamp_page_width(1920, 200) != 2 * PAGE_WIDTH_DESIGN ||
-        clamp_page_width(320, 200) != 2 * PAGE_WIDTH_FLOOR) {
+    if (clamp_page_width(1920, 200, D_READER_WIDTH_STANDARD) != 2 * standard ||
+        clamp_page_width(320, 200, D_READER_WIDTH_STANDARD) != 2 * PAGE_WIDTH_FLOOR) {
         fprintf(stderr, "width: zoom does not move both ends of the span\n");
         ok = false;
     }
-    if (clamp_page_width(1920, 50) >= clamp_page_width(1920, 100)) {
+    if (clamp_page_width(1920, 50, D_READER_WIDTH_STANDARD) >=
+        clamp_page_width(1920, 100, D_READER_WIDTH_STANDARD)) {
         fprintf(stderr, "width: zooming out does not narrow the page\n");
+        ok = false;
+    }
+    if (widest <= standard ||
+        clamp_page_width(1920, 100, D_READER_WIDTH_WIDEST) != widest ||
+        clamp_page_width(1920, 100, D_READER_WIDTH_WIDE) <= standard ||
+        clamp_page_width(1920, 100, D_READER_WIDTH_WIDER) >= widest) {
+        fprintf(stderr, "width: the wider choices do not widen the page in order\n");
+        ok = false;
+    }
+    if (clamp_page_width(4096, 200, D_READER_WIDTH_WIDEST) != 2 * widest) {
+        fprintf(stderr, "width: zoom does not scale a wider page\n");
         ok = false;
     }
     return ok;
@@ -5144,9 +5275,11 @@ static int run_state_self_test(void)
     DAppHistory history;
     d_app_history_init(&history);
     bool ok = d_app_history_push(&history, "one", "one", "one-browse", "one-thumb",
-                                 "warm", 100, D_VIEW_READER, D_THUMBNAIL_MEDIUM, NULL) &&
+                                 "warm", 100, D_READER_WIDTH_STANDARD, D_VIEW_READER,
+                                 D_THUMBNAIL_MEDIUM, NULL) &&
               d_app_history_push(&history, "two", "two", "two-browse", "two-thumb",
-                                 "night", 125, D_VIEW_BROWSE_THUMBNAILS, D_THUMBNAIL_LARGE, NULL) &&
+                                 "night", 125, D_READER_WIDTH_WIDE, D_VIEW_BROWSE_THUMBNAILS,
+                                 D_THUMBNAIL_LARGE, NULL) &&
               d_app_history_back(&history) &&
               d_app_history_current(&history) &&
               strcmp(d_app_history_current(&history)->url, "one") == 0 &&

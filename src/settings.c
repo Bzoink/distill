@@ -270,6 +270,56 @@ DThumbnailSize d_thumbnail_size_parse(const char *value, DThumbnailSize fallback
     return fallback;
 }
 
+/* The original page is 760 design pixels with a 612-pixel text column; each
+   wider step adds the same amount to both, keeping the gutters and margins
+   unchanged. */
+static const struct {
+    const char *name;
+    const char *label;
+    int page_px;
+    int column_px;
+} reader_widths[D_READER_WIDTH_COUNT] = {
+    [D_READER_WIDTH_STANDARD] = {"standard", "Standard", 760, 612},
+    [D_READER_WIDTH_WIDE] = {"wide", "Wide", 920, 772},
+    [D_READER_WIDTH_WIDER] = {"wider", "Wider", 1080, 932},
+    [D_READER_WIDTH_WIDEST] = {"widest", "Widest", 1240, 1092},
+};
+
+static DReaderWidth reader_width_clamp(DReaderWidth width)
+{
+    if (width < D_READER_WIDTH_STANDARD || width >= D_READER_WIDTH_COUNT)
+        return D_READER_WIDTH_STANDARD;
+    return width;
+}
+
+const char *d_reader_width_name(DReaderWidth width)
+{
+    return reader_widths[reader_width_clamp(width)].name;
+}
+
+const char *d_reader_width_label(DReaderWidth width)
+{
+    return reader_widths[reader_width_clamp(width)].label;
+}
+
+DReaderWidth d_reader_width_parse(const char *value, DReaderWidth fallback)
+{
+    if (!value || !*value) return fallback;
+    for (size_t i = 0; i < D_READER_WIDTH_COUNT; ++i)
+        if (d_ieq(value, reader_widths[i].name)) return (DReaderWidth)i;
+    return fallback;
+}
+
+int d_reader_width_page_px(DReaderWidth width)
+{
+    return reader_widths[reader_width_clamp(width)].page_px;
+}
+
+int d_reader_width_column_px(DReaderWidth width)
+{
+    return reader_widths[reader_width_clamp(width)].column_px;
+}
+
 DViewMode d_settings_view_mode(const DSettings *settings)
 {
     return d_view_mode_parse(d_settings_get(settings, "browser", "view-mode"),
@@ -282,6 +332,12 @@ DThumbnailSize d_settings_thumbnail_size(const DSettings *settings)
                                   D_THUMBNAIL_MEDIUM);
 }
 
+DReaderWidth d_settings_reader_width(const DSettings *settings)
+{
+    return d_reader_width_parse(d_settings_get(settings, "browser", "width"),
+                                D_READER_WIDTH_STANDARD);
+}
+
 void d_settings_set_view_mode(DSettings *settings, DViewMode mode)
 {
     d_settings_set(settings, "browser", "view-mode", d_view_mode_name(mode));
@@ -290,6 +346,11 @@ void d_settings_set_view_mode(DSettings *settings, DViewMode mode)
 void d_settings_set_thumbnail_size(DSettings *settings, DThumbnailSize size)
 {
     d_settings_set(settings, "browser", "thumbnail-size", d_thumbnail_size_name(size));
+}
+
+void d_settings_set_reader_width(DSettings *settings, DReaderWidth width)
+{
+    d_settings_set(settings, "browser", "width", d_reader_width_name(width));
 }
 
 bool d_settings_private_session(const DSettings *settings)

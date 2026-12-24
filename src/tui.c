@@ -33,6 +33,7 @@
 #include "search.h"
 #include "shell_nav.h"
 #include "term_image.h"
+#include "theme.h"
 #include "tui_screen.h"
 
 #include "termbox2.h"
@@ -122,6 +123,7 @@ typedef struct {
     DAppHistory history;
     char *theme;
     int zoom;
+    DReaderWidth reading_width;
     DViewMode default_view_mode;
     DThumbnailSize thumbnail_size;
     char *engine;
@@ -341,18 +343,14 @@ static char *welcome_page(void)
 
 /* ---- settings ------------------------------------------------------------ */
 
-static bool valid_theme(const char *theme)
-{
-    return theme && (!strcmp(theme, "warm") || !strcmp(theme, "night") || !strcmp(theme, "paper"));
-}
-
 static void load_settings(char **start)
 {
     DSettings *settings = d_settings_load(NULL);
     const char *theme = d_settings_get(settings, "browser", "theme");
-    tui.theme = d_strdup(valid_theme(theme) ? theme : "warm");
+    tui.theme = d_strdup(d_theme_valid(theme) ? theme : d_theme_default()->id);
     int zoom = d_settings_get_int(settings, "browser", "zoom", 100);
     tui.zoom = zoom >= 50 && zoom <= 300 ? zoom : 100;
+    tui.reading_width = d_settings_reader_width(settings);
     tui.default_view_mode = d_settings_view_mode(settings);
     if (tui.default_view_mode == D_VIEW_BROWSE_THUMBNAILS)
         tui.default_view_mode = D_VIEW_BROWSE; /* the cell layout has no inline images */
@@ -369,6 +367,14 @@ static void save_theme(void)
 {
     DSettings *settings = d_settings_load(NULL);
     d_settings_set(settings, "browser", "theme", tui.theme);
+    if (!d_settings_save(settings)) set_status("Could not save the settings file");
+    d_settings_free(settings);
+}
+
+static void save_reader_width(void)
+{
+    DSettings *settings = d_settings_load(NULL);
+    d_settings_set_reader_width(settings, tui.reading_width);
     if (!d_settings_save(settings)) set_status("Could not save the settings file");
     d_settings_free(settings);
 }
@@ -610,7 +616,9 @@ static void dispose_history_page(DAppPage *page)
 
 static bool show_history_page(const DAppPage *page)
 {
-    return page && show_page_file(page->url, d_app_page_template_path(page));
+    if (!page) return false;
+    tui.reading_width = page->reading_width;
+    return show_page_file(page->url, d_app_page_template_path(page));
 }
 
 static void toggle_mode(void)
@@ -662,6 +670,7 @@ static void start_navigation_auth(const char *url, const char *method, const cha
                                   bool https_guessed, DNavKind kind)
 {
     DNavOptions options = {.engine = tui.engine, .theme = tui.theme, .zoom = tui.zoom,
+                           .reading_width = d_reader_width_column_px(tui.reading_width),
                            .session_file = tui.session_file, .storage_file = tui.storage_file,
                            .request_content_type = content_type,
                            .request_body_length = body_length,
@@ -823,11 +832,11 @@ static void nav_service(void)
         if (view_mode == D_VIEW_BROWSE_THUMBNAILS) view_mode = D_VIEW_BROWSE;
         bool ok = replace
             ? d_app_history_replace_current(&tui.history, url, template_path, browse_template_path,
-                                            NULL, tui.theme, tui.zoom, view_mode,
-                                            tui.thumbnail_size, dispose_history_page)
+                                            NULL, tui.theme, tui.zoom, tui.reading_width,
+                                            view_mode, tui.thumbnail_size, dispose_history_page)
             : d_app_history_push(&tui.history, url, template_path, browse_template_path,
-                                 NULL, tui.theme, tui.zoom, view_mode,
-                                 tui.thumbnail_size, dispose_history_page);
+                                 NULL, tui.theme, tui.zoom, tui.reading_width,
+                                 view_mode, tui.thumbnail_size, dispose_history_page);
         bool shown = ok && show_history_page(d_app_history_current(&tui.history));
         if (shown) {
             restore_after_action();
@@ -1783,6 +1792,7 @@ static const HelpGroup help_groups[] = {
                   {"d", "save"},
                   {"Esc", "close"}}},
     {"Distill", {{"t", "change the theme"},
+                 {"w", "change the reading width"},
                  {"e", "change the search engine"},
                  {"p", "private session"},
                  {"C", "clear cookies"},
@@ -2296,11 +2306,19 @@ static void page_key(const struct tb_event *event)
     case '<': scroll_table(-1); break;
     case '>': scroll_table(1); break;
     case 't': {
-        const char *next = !strcmp(tui.theme, "warm") ? "night" : !strcmp(tui.theme, "night") ? "paper" : "warm";
+        const DTheme *next = d_theme_next(tui.theme);
         free(tui.theme);
-        tui.theme = d_strdup(next);
+        tui.theme = d_strdup(next->id);
         save_theme();
-        set_status("Theme: %s", tui.theme);
+        set_status("Theme: %s", next->label);
+        reload();
+        break;
+    }
+    case 'w': {
+        DReaderWidth next = (DReaderWidth)((tui.reading_width + 1) % D_READER_WIDTH_COUNT);
+        tui.reading_width = next;
+        save_reader_width();
+        set_status("Width: %s", d_reader_width_label(next));
         reload();
         break;
     }

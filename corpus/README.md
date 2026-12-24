@@ -73,7 +73,8 @@ open a page in the GTK reader, or run `./check.py --app` for the display-free
 history/form-geometry/address-bar shell gate. The window provides an address bar, cached
 back/forward history, a software-painted reader surface, native GTK form controls placed
 from reader geometry, simple GET/POST submission, URI-validated external
-hand-off, three reader themes, eight zoom levels, and a reading-list toggle.
+hand-off, seven reader themes, eight zoom levels, four reading widths, and a
+reading-list toggle.
 
 Zoom is a layout setting, not a scale applied to the finished surface: the
 shell passes `--zoom` to the engine and the page is laid out again at the new
@@ -127,7 +128,8 @@ distrusts still fails as one. The default `check.py` mode gates it against the
 corpus server, which speaks http and nothing else and so has exactly that
 shape; `--self-test` gates which inputs count as a guess.
 
-The page width follows the window between 480 and 760 design pixels, both
+The page width follows the window between 480 design pixels and the chosen
+reading width — Standard is 760, with Wide, Wider and Widest up to 1240 — both
 scaled by zoom, and the page is centred on the dark desk either side of it.
 Above the span a wider window only adds margin, since the measure is capped;
 below it the window scrolls. Resizing re-lays out the template the shell

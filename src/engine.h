@@ -37,9 +37,11 @@ typedef struct {
     const char *save_media_path;    /* with viewer_path: the original bytes */
     int media_index;
 
-    /* How the reader page looks. */
+    /* How the reader page looks. reading_width is the text column in design
+       pixels at 100% zoom; zoom scales it like every other reader length. */
     const char *theme;
     int zoom;
+    int reading_width;
     bool native_forms;
     int render_width, render_height;
     int cell_columns, cell_rows;
@@ -104,6 +106,10 @@ enum {
 /* Reader zoom, as a percentage of the design size. */
 #define D_ENGINE_ZOOM_MIN 50
 #define D_ENGINE_ZOOM_MAX 300
+/* Reader text-column width in design pixels at 100% zoom. */
+#define D_ENGINE_READING_WIDTH_DEFAULT 612
+#define D_ENGINE_READING_WIDTH_MIN 360
+#define D_ENGINE_READING_WIDTH_MAX 1400
 
 /* The defaults the command line starts from. */
 void d_engine_request_init(DEngineRequest *request);

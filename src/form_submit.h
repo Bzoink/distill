@@ -54,7 +54,8 @@ DFormStatus d_form_build(const DFormField *fields, size_t count, size_t submitte
                          DFormRequest *out);
 void d_form_request_free(DFormRequest *request);
 
-/* application/x-www-form-urlencoded, as the desktop shell has always sent it. */
+/* application/x-www-form-urlencoded, as the desktop shell has always sent it.
+   For GET, the encoded data replaces the action URL's query component. */
 char *d_form_encode(const char *text);
 char *d_form_append_query(const char *action, const char *data);
 

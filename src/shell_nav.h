@@ -23,6 +23,7 @@ typedef struct {
     const char *engine;        /* the engine binary */
     const char *theme;
     int zoom;
+    int reading_width;         /* reader text column in design pixels; 0 for default */
     const char *thumbnail_size; /* small/medium/large; NULL for no thumbnail template */
     const char *session_file;  /* NULL for none */
     const char *storage_file;  /* persistent localStorage, NULL for memory only */

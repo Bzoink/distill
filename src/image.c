@@ -85,6 +85,347 @@ const char *d_image_format_name(const unsigned char *bytes, size_t length)
     return "";
 }
 
+typedef struct {
+    const unsigned char *data;
+    size_t length;
+    size_t pos;
+} GifReader;
+
+static bool gif_u8(GifReader *reader, unsigned char *value)
+{
+    if (reader->pos >= reader->length) {
+        set_error("truncated GIF");
+        return false;
+    }
+    *value = reader->data[reader->pos++];
+    return true;
+}
+
+static bool gif_u16(GifReader *reader, unsigned *value)
+{
+    if (reader->pos + 2 > reader->length) {
+        set_error("truncated GIF");
+        return false;
+    }
+    *value = (unsigned)reader->data[reader->pos] |
+             ((unsigned)reader->data[reader->pos + 1] << 8);
+    reader->pos += 2;
+    return true;
+}
+
+static bool gif_skip_subblocks(GifReader *reader)
+{
+    for (;;) {
+        unsigned char count;
+        if (!gif_u8(reader, &count)) return false;
+        if (!count) return true;
+        if (reader->pos + count > reader->length) {
+            set_error("truncated GIF");
+            return false;
+        }
+        reader->pos += count;
+    }
+}
+
+typedef struct {
+    GifReader *reader;
+    unsigned char block[256];
+    size_t block_length, block_pos;
+    uint32_t bits;
+    int bit_count;
+} GifBits;
+
+static bool gif_bits_fill(GifBits *bits, int need)
+{
+    while (bits->bit_count < need) {
+        if (bits->block_pos == bits->block_length) {
+            unsigned char count;
+            if (!gif_u8(bits->reader, &count)) return false;
+            if (!count) {
+                set_error("truncated GIF image data");
+                return false;
+            }
+            if (bits->reader->pos + count > bits->reader->length) {
+                set_error("truncated GIF");
+                return false;
+            }
+            memcpy(bits->block, bits->reader->data + bits->reader->pos, count);
+            bits->reader->pos += count;
+            bits->block_length = count;
+            bits->block_pos = 0;
+        }
+        bits->bits |= (uint32_t)bits->block[bits->block_pos++] << bits->bit_count;
+        bits->bit_count += 8;
+    }
+    return true;
+}
+
+static bool gif_bits_read(GifBits *bits, int count, unsigned *value)
+{
+    if (!gif_bits_fill(bits, count)) return false;
+    *value = bits->bits & ((1u << count) - 1u);
+    bits->bits >>= count;
+    bits->bit_count -= count;
+    return true;
+}
+
+typedef struct {
+    uint16_t prefix[4096];
+    unsigned char suffix[4096];
+    unsigned char stack[4096];
+} GifLzw;
+
+static bool gif_decode_lzw(GifReader *reader, int min_code_size,
+                           unsigned char *indices, size_t pixel_count)
+{
+    if (min_code_size < 1 || min_code_size > 8) {
+        set_error("unsupported GIF LZW code size");
+        return false;
+    }
+    GifLzw *table = malloc(sizeof(*table));
+    if (!table) {
+        set_error("out of memory decoding a GIF");
+        return false;
+    }
+    GifBits bits = {.reader = reader};
+    int clear = 1 << min_code_size;
+    int end = clear + 1;
+    int next = clear + 2;
+    int code_size = min_code_size + 1;
+    int previous = -1;
+    size_t produced = 0;
+    bool ok = false;
+    for (;;) {
+        unsigned code_value = 0;
+        if (!gif_bits_read(&bits, code_size, &code_value)) goto done;
+        int code = (int)code_value;
+        if (code == clear) {
+            next = clear + 2;
+            code_size = min_code_size + 1;
+            previous = -1;
+            continue;
+        }
+        if (code == end) {
+            if (produced < pixel_count) set_error("truncated GIF image data");
+            else ok = true;
+            goto done;
+        }
+        if (previous < 0) {
+            if (code >= clear) {
+                set_error("invalid GIF image data");
+                goto done;
+            }
+            if (produced < pixel_count) indices[produced++] = (unsigned char)code;
+            if (produced >= pixel_count) { ok = true; goto done; }
+            previous = code;
+            continue;
+        }
+        int current = code;
+        size_t stack_count = 0;
+        unsigned char first_char = 0;
+        if (current < next) {
+            while (current >= clear) {
+                if (stack_count >= sizeof(table->stack)) {
+                    set_error("invalid GIF image data");
+                    goto done;
+                }
+                table->stack[stack_count++] = table->suffix[current];
+                current = table->prefix[current];
+            }
+            if (current >= clear) {
+                set_error("invalid GIF image data");
+                goto done;
+            }
+            if (stack_count >= sizeof(table->stack)) {
+                set_error("invalid GIF image data");
+                goto done;
+            }
+            table->stack[stack_count++] = (unsigned char)current;
+            first_char = table->stack[stack_count - 1];
+            for (size_t i = stack_count; i-- > 0;) {
+                if (produced < pixel_count) indices[produced++] = table->stack[i];
+            }
+        } else if (current == next) {
+            int walk = previous;
+            while (walk >= clear) {
+                if (stack_count >= sizeof(table->stack)) {
+                    set_error("invalid GIF image data");
+                    goto done;
+                }
+                table->stack[stack_count++] = table->suffix[walk];
+                walk = table->prefix[walk];
+            }
+            if (walk >= clear || stack_count >= sizeof(table->stack)) {
+                set_error("invalid GIF image data");
+                goto done;
+            }
+            table->stack[stack_count++] = (unsigned char)walk;
+            first_char = table->stack[stack_count - 1];
+            for (size_t i = stack_count; i-- > 0;) {
+                if (produced < pixel_count) indices[produced++] = table->stack[i];
+            }
+            if (produced < pixel_count) indices[produced++] = first_char;
+        } else {
+            set_error("invalid GIF image data");
+            goto done;
+        }
+        if (produced >= pixel_count) { ok = true; goto done; }
+        if (next < 4096) {
+            table->prefix[next] = (uint16_t)previous;
+            table->suffix[next] = first_char;
+            ++next;
+            if (next == (1 << code_size) && code_size < 12) ++code_size;
+        }
+        previous = code;
+    }
+done:
+    free(table);
+    return ok;
+}
+
+static bool decode_gif(const unsigned char *bytes, size_t length, DImage *out)
+{
+    if (length < 13) {
+        set_error("truncated GIF header");
+        return false;
+    }
+    GifReader reader = {bytes, length, 6};
+    unsigned canvas_width = 0, canvas_height = 0;
+    unsigned char packed = 0, background = 0, aspect = 0;
+    if (!gif_u16(&reader, &canvas_width) || !gif_u16(&reader, &canvas_height) ||
+        !gif_u8(&reader, &packed) || !gif_u8(&reader, &background) ||
+        !gif_u8(&reader, &aspect)) return false;
+    (void)background; (void)aspect;
+    if (!dimensions_ok((long)canvas_width, (long)canvas_height)) return false;
+
+    const unsigned char *global_table = NULL;
+    size_t global_count = 0;
+    if (packed & 0x80) {
+        global_count = (size_t)1 << ((packed & 7) + 1);
+        if (reader.pos + global_count * 3 > length) {
+            set_error("truncated GIF color table");
+            return false;
+        }
+        global_table = bytes + reader.pos;
+        reader.pos += global_count * 3;
+    }
+    size_t pixel_count = (size_t)canvas_width * (size_t)canvas_height;
+    uint32_t *pixels = calloc(pixel_count, sizeof(*pixels));
+    if (!pixels) {
+        set_error("out of memory decoding a GIF");
+        return false;
+    }
+
+    bool has_transparency = false;
+    unsigned transparent_index = 0;
+    bool ok = false;
+    for (;;) {
+        unsigned char marker;
+        if (!gif_u8(&reader, &marker)) goto done;
+        if (marker == 0x3B) break;
+        if (marker == 0x21) {
+            unsigned char label;
+            if (!gif_u8(&reader, &label)) goto done;
+            unsigned char first_size;
+            if (!gif_u8(&reader, &first_size)) goto done;
+            if (first_size) {
+                if (reader.pos + first_size > length) {
+                    set_error("truncated GIF");
+                    goto done;
+                }
+                if (label == 0xF9 && first_size >= 4) {
+                    unsigned char control = reader.data[reader.pos];
+                    has_transparency = (control & 1) != 0;
+                    transparent_index = reader.data[reader.pos + 3];
+                }
+                reader.pos += first_size;
+                if (!gif_skip_subblocks(&reader)) goto done;
+            }
+            continue;
+        }
+        if (marker != 0x2C) {
+            set_error("invalid GIF block");
+            goto done;
+        }
+        unsigned left = 0, top = 0, frame_width = 0, frame_height = 0;
+        unsigned char image_packed = 0;
+        if (!gif_u16(&reader, &left) || !gif_u16(&reader, &top) ||
+            !gif_u16(&reader, &frame_width) || !gif_u16(&reader, &frame_height) ||
+            !gif_u8(&reader, &image_packed)) goto done;
+        if (!dimensions_ok((long)frame_width, (long)frame_height)) goto done;
+        const unsigned char *table = global_table;
+        size_t table_count = global_count;
+        if (image_packed & 0x80) {
+            table_count = (size_t)1 << ((image_packed & 7) + 1);
+            if (reader.pos + table_count * 3 > length) {
+                set_error("truncated GIF color table");
+                goto done;
+            }
+            table = bytes + reader.pos;
+            reader.pos += table_count * 3;
+        }
+        if (!table || !table_count) {
+            set_error("GIF has no color table");
+            goto done;
+        }
+        unsigned char min_code_size;
+        if (!gif_u8(&reader, &min_code_size)) goto done;
+        size_t frame_pixels = (size_t)frame_width * (size_t)frame_height;
+        unsigned char *indices = malloc(frame_pixels);
+        if (!indices) {
+            set_error("out of memory decoding a GIF");
+            goto done;
+        }
+        bool decoded = gif_decode_lzw(&reader, min_code_size, indices, frame_pixels);
+        if (!decoded) {
+            free(indices);
+            goto done;
+        }
+        int *row_map = NULL;
+        if (image_packed & 0x40) {
+            row_map = malloc((size_t)frame_height * sizeof(*row_map));
+            if (!row_map) {
+                free(indices);
+                set_error("out of memory decoding a GIF");
+                goto done;
+            }
+            size_t row = 0;
+            static const int starts[4] = {0, 4, 2, 1};
+            static const int steps[4] = {8, 8, 4, 2};
+            for (int pass = 0; pass < 4; ++pass)
+                for (int y = starts[pass]; y < (int)frame_height; y += steps[pass])
+                    row_map[row++] = y;
+        }
+        for (size_t seq = 0; seq < frame_height; ++seq) {
+            int y = row_map ? row_map[seq] : (int)seq;
+            unsigned target_y = top + (unsigned)y;
+            if (target_y >= canvas_height) continue;
+            for (size_t x = 0; x < frame_width; ++x) {
+                unsigned target_x = left + (unsigned)x;
+                if (target_x >= canvas_width) continue;
+                unsigned index = indices[seq * frame_width + x];
+                if (has_transparency && index == transparent_index) continue;
+                if (index >= table_count) continue;
+                const unsigned char *color = table + index * 3;
+                pixels[(size_t)target_y * canvas_width + target_x] =
+                    pack(color[0], color[1], color[2], 255);
+            }
+        }
+        free(row_map);
+        free(indices);
+        out->width = (int)canvas_width;
+        out->height = (int)canvas_height;
+        out->pixels = pixels;
+        pixels = NULL;
+        ok = true;
+        goto done;
+    }
+    set_error("GIF has no image");
+done:
+    free(pixels);
+    return ok;
+}
+
 static bool decode_png(const unsigned char *bytes, size_t length, DImage *out)
 {
     png_image image;
@@ -231,7 +572,8 @@ bool d_image_decode(const unsigned char *bytes, size_t length, DImage *out)
     if (!strcmp(format, "png")) return decode_png(bytes, length, out);
     if (!strcmp(format, "jpeg")) return decode_jpeg(bytes, length, out);
     if (!strcmp(format, "webp")) return decode_webp(bytes, length, out);
-    /* Naming the format is the useful half of the failure: "no GIF decoder"
+    if (!strcmp(format, "gif")) return decode_gif(bytes, length, out);
+    /* Naming the format is the useful half of the failure: "no SVG decoder"
        is something a reader can act on, an empty box is not. */
     if (*format) {
         char message[64];

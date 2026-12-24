@@ -25,9 +25,10 @@ typedef struct {
 #define DISTILL_IMAGE_MAX_DIMENSION 16384
 #define DISTILL_IMAGE_MAX_PIXELS (50 * 1000 * 1000)
 
-/* Decode PNG, JPEG or WebP bytes. The format is taken from the leading bytes,
-   never from a file name or a served content type, both of which are page
-   controlled. Returns false and leaves *out zeroed on any failure. */
+/* Decode PNG, JPEG, WebP or the first frame of GIF bytes. The format is taken
+   from the leading bytes, never from a file name or a served content type,
+   both of which are page controlled. Returns false and leaves *out zeroed on
+   any failure. */
 bool d_image_decode(const unsigned char *bytes, size_t length, DImage *out);
 
 /* Decode a local file. The renderer never fetches: whatever is drawn was put
@@ -35,7 +36,7 @@ bool d_image_decode(const unsigned char *bytes, size_t length, DImage *out);
    the network. */
 bool d_image_load_file(const char *path, DImage *out);
 
-/* Decode a base64 PNG/JPEG/WebP data: URI. Browse thumbnails travel inside
+/* Decode a base64 PNG/JPEG/WebP/GIF data: URI. Browse thumbnails travel inside
    the reader template this way, so a template is still one self-contained
    file with nothing extra to clean up. */
 bool d_image_decode_data_uri(const char *uri, DImage *out);

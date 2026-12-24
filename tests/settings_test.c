@@ -22,6 +22,24 @@
 
 static char directory[] = "/tmp/distill-settings-XXXXXX";
 
+static void set_test_environment(const char *name, const char *value)
+{
+#ifdef _WIN32
+    assert(_putenv_s(name, value) == 0);
+#else
+    assert(setenv(name, value, 1) == 0);
+#endif
+}
+
+static void unset_test_environment(const char *name)
+{
+#ifdef _WIN32
+    assert(_putenv_s(name, "") == 0);
+#else
+    assert(unsetenv(name) == 0);
+#endif
+}
+
 static char *path_in(const char *name)
 {
     char *path = malloc(strlen(directory) + strlen(name) + 2);
@@ -140,7 +158,7 @@ static void test_against_gkeyfile(void)
 static void test_profile_paths(void)
 {
     char *previous = getenv("XDG_CONFIG_HOME") ? strdup(getenv("XDG_CONFIG_HOME")) : NULL;
-    setenv("XDG_CONFIG_HOME", directory, 1);
+    set_test_environment("XDG_CONFIG_HOME", directory);
     char *storage = d_settings_storage_path();
     char *cookies = d_settings_cookies_path();
     char expected_storage[512], expected_cookies[512];
@@ -153,14 +171,14 @@ static void test_profile_paths(void)
     assert(stat(expected_storage, &info) != 0);
     free(storage);
     free(cookies);
-    if (previous) { setenv("XDG_CONFIG_HOME", previous, 1); free(previous); }
-    else unsetenv("XDG_CONFIG_HOME");
+    if (previous) { set_test_environment("XDG_CONFIG_HOME", previous); free(previous); }
+    else unset_test_environment("XDG_CONFIG_HOME");
 }
 
 static void test_profile_controls(void)
 {
     char *previous = getenv("XDG_CONFIG_HOME") ? strdup(getenv("XDG_CONFIG_HOME")) : NULL;
-    setenv("XDG_CONFIG_HOME", directory, 1);
+    set_test_environment("XDG_CONFIG_HOME", directory);
     char *cookies = d_settings_cookies_path();
     FILE *file = fopen(cookies, "w");
     assert(file);
@@ -186,25 +204,40 @@ static void test_profile_controls(void)
     assert(d_settings_private_session(settings));
     assert(d_settings_view_mode(settings) == D_VIEW_READER);
     assert(d_settings_thumbnail_size(settings) == D_THUMBNAIL_MEDIUM);
+    assert(d_settings_reader_width(settings) == D_READER_WIDTH_STANDARD);
     d_settings_set_view_mode(settings, D_VIEW_BROWSE_THUMBNAILS);
     d_settings_set_thumbnail_size(settings, D_THUMBNAIL_LARGE);
+    d_settings_set_reader_width(settings, D_READER_WIDTH_WIDER);
     assert(d_settings_view_mode(settings) == D_VIEW_BROWSE_THUMBNAILS);
     assert(d_settings_thumbnail_size(settings) == D_THUMBNAIL_LARGE);
+    assert(d_settings_reader_width(settings) == D_READER_WIDTH_WIDER);
     d_settings_set(settings, "browser", "view-mode", "browse");
     d_settings_set(settings, "browser", "thumbnail-size", "small");
+    d_settings_set(settings, "browser", "width", "wide");
     assert(d_settings_view_mode(settings) == D_VIEW_BROWSE);
     assert(d_settings_thumbnail_size(settings) == D_THUMBNAIL_SMALL);
+    assert(d_settings_reader_width(settings) == D_READER_WIDTH_WIDE);
     d_settings_set(settings, "browser", "view-mode", "nonsense");
     d_settings_set(settings, "browser", "thumbnail-size", "nonsense");
+    d_settings_set(settings, "browser", "width", "nonsense");
     assert(d_settings_view_mode(settings) == D_VIEW_READER);
     assert(d_settings_thumbnail_size(settings) == D_THUMBNAIL_MEDIUM);
+    assert(d_settings_reader_width(settings) == D_READER_WIDTH_STANDARD);
     assert(!strcmp(d_view_mode_name(D_VIEW_BROWSE_THUMBNAILS), "browse-thumbnails"));
     assert(!strcmp(d_view_mode_label(D_VIEW_BROWSE), "Browse"));
     assert(!strcmp(d_thumbnail_size_name(D_THUMBNAIL_LARGE), "large"));
+    assert(!strcmp(d_reader_width_name(D_READER_WIDTH_WIDEST), "widest"));
+    assert(!strcmp(d_reader_width_label(D_READER_WIDTH_WIDE), "Wide"));
+    assert(d_reader_width_page_px(D_READER_WIDTH_STANDARD) == 760);
+    assert(d_reader_width_column_px(D_READER_WIDTH_STANDARD) == 612);
+    assert(d_reader_width_page_px(D_READER_WIDTH_WIDEST) >
+           d_reader_width_page_px(D_READER_WIDTH_STANDARD));
+    assert(d_reader_width_column_px(D_READER_WIDTH_WIDEST) >
+           d_reader_width_column_px(D_READER_WIDTH_STANDARD));
     d_settings_free(settings);
     free(path);
-    if (previous) { setenv("XDG_CONFIG_HOME", previous, 1); free(previous); }
-    else unsetenv("XDG_CONFIG_HOME");
+    if (previous) { set_test_environment("XDG_CONFIG_HOME", previous); free(previous); }
+    else unset_test_environment("XDG_CONFIG_HOME");
 }
 
 int main(void)

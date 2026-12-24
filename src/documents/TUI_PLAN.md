@@ -92,8 +92,8 @@ history the GTK shell navigates, and its header includes only `<stdbool.h>` and
 `<stddef.h>`. Its unit test links no libraries at all. The TUI reuses it as is.
 
 **Image decoding is already free of cairo.** `src/image.c` includes only
-libpng, libjpeg and libwebp, and produces a plain buffer through
-`d_image_decode`. A sixel or kitty encoder consumes that directly; nothing in
+libpng, libjpeg and libwebp plus its own GIF reader, and produces a plain
+buffer through `d_image_decode`. A sixel or kitty encoder consumes that directly; nothing in
 the image path needs a rasterizer.
 
 **The audio core has no front end in it.** `media_audio.h` deliberately exposes
@@ -408,7 +408,7 @@ front end should be the easiest target to gate honestly, not the hardest.
 - Reflowing tables to fit narrow terminals rather than scrolling them.
 - Reimplementing the reader's layout decisions; the TUI renders the reader page
   and holds no opinion about shapes.
-- Terminal themes beyond the reader's existing three.
+- Terminal themes beyond the reader's own theme set.
 - Bidirectional reordering; the direction metadata is carried and the base
   direction is set, and the rest waits on a decision for the reader as a whole.
 
